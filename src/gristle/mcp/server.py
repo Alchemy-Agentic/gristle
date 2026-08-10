@@ -903,16 +903,21 @@ async def gristle_flag_analysis(
     checks them — retire candidates), orphan_checks (checked in code but defined
     nowhere), config_gap (default-off + DB-controlled + no seed row, so they can't
     be flipped from the admin panel), superseded_families (version pairs), retired,
-    and an interactions map (flag -> flags it depends on, from registry docs).
+    an interactions map (flag -> flags it depends on, from registry docs), and
+    client_only_gated (UI-gated with no server-side check found = possible bypass) —
+    with the ones the repo's own data explains split out into client_only_downgraded
+    (presentation-only gates, own-accessor, or a declared server-side counterpart).
 
     With a `key`, returns that flag's facts, the functions it gates, and its
-    reach/blast radius: the user-facing routes, data models, and co-gating flags
-    reachable from the gated functions — the safety check before retiring it
-    ("what does this flag's code touch, and is it still gated by something else?").
+    reach/blast radius: the user-facing routes, data models, and co-gating flags.
+    Two model sets: models_directly_gated (what the gated functions themselves touch —
+    rank retire-risk by this) and models_in_reach (the wider depth-N call-closure upper
+    bound, which scales with component size — a review boundary, not fact).
 
     Requires an app whose flag convention matches the configured profile
     (GRISTLE_FLAG_* settings; defaults to the Supabase/`useFeatureFlag` shape).
-    "dead_candidates" is code-derived — verify before removing, and note the
+    "dead_candidates" is code-derived — verify before removing. counts.in_seed is
+    the count seeded in migration *source*, not the live table; the
     "fully rolled out -> safe to retire" signal needs the live flag table.
 
     Args:

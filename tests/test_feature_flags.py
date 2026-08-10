@@ -323,6 +323,22 @@ def _engine(side_effect):
     return QueryEngine(graph, repo_path=None)
 
 
+def _flag_row(key, **kw):
+    base = {
+        "key": key,
+        "in_registry": False,
+        "in_db": False,
+        "retired": False,
+        "orphan": False,
+        "registry_default": None,
+        "gates_count": 0,
+        "description": "",
+        "gate_files": [],
+    }
+    base.update(kw)
+    return base
+
+
 class TestAnalyzeFlags:
     def _rows(self):
         def row(key, **kw):
@@ -355,7 +371,8 @@ class TestAnalyzeFlags:
         ]
 
     def test_categorization(self):
-        engine = _engine([_qr(self._rows())])
+        # Second result feeds _classify_client_only (CLIENTONLY is a candidate).
+        engine = _engine([_qr(self._rows()), _qr([])])
         r = engine.analyze_flags()
         assert r["dead_candidates"] == ["DEAD"]
         assert [o["key"] for o in r["orphan_checks"]] == ["ORPH"]
@@ -365,11 +382,77 @@ class TestAnalyzeFlags:
         assert r["superseded_families"].get("FEAT") == ["FEAT", "FEAT_V2"]
 
     def test_client_only_gated_is_enforcement_gap(self):
-        engine = _engine([_qr(self._rows())])
+        engine = _engine(
+            [
+                _qr(self._rows()),
+                # CLIENTONLY gated by a non-accessor, non-component fn -> survives as real.
+                _qr(
+                    [
+                        {
+                            "key": "CLIENTONLY",
+                            "file": "src/components/X.tsx",
+                            "is_component": False,
+                            "home": "src/lib/featureFlags.ts",
+                        }
+                    ]
+                ),
+            ]
+        )
         r = engine.analyze_flags()
         keys = {c["key"] for c in r["client_only_gated"]}
-        assert "CLIENTONLY" in keys  # gated only in src/ -> client-only
+        assert "CLIENTONLY" in keys  # gated only in src/ -> client-only, no explanation -> real
         assert "SERVERGATED" not in keys  # gated in supabase/functions/ -> server-enforced
+
+    def test_client_only_downgrades_accessor_and_presentation(self):
+        rows = [
+            _flag_row("ACCESSOR_ONLY", in_registry=True, gates_count=1, gate_files=["src/lib/featureFlags.ts"]),
+            _flag_row("PRESENTATION", in_registry=True, gates_count=1, gate_files=["src/components/Panel.tsx"]),
+            _flag_row("REAL_BYPASS", in_registry=True, gates_count=1, gate_files=["src/lib/guard.ts"]),
+        ]
+        gate_info = [
+            {
+                "key": "ACCESSOR_ONLY",
+                "file": "src/lib/featureFlags.ts",
+                "is_component": False,
+                "home": "src/lib/featureFlags.ts",
+            },
+            {
+                "key": "PRESENTATION",
+                "file": "src/components/Panel.tsx",
+                "is_component": True,
+                "home": "src/lib/featureFlags.ts",
+            },
+            {
+                "key": "REAL_BYPASS",
+                "file": "src/lib/guard.ts",
+                "is_component": False,
+                "home": "src/lib/featureFlags.ts",
+            },
+        ]
+        engine = _engine([_qr(rows), _qr(gate_info)])
+        r = engine.analyze_flags()
+        assert {c["key"] for c in r["client_only_gated"]} == {"REAL_BYPASS"}
+        reasons = {d["key"]: d["reason"] for d in r["client_only_downgraded"]}
+        assert reasons["ACCESSOR_ONLY"] == "gates only its own accessor"
+        assert reasons["PRESENTATION"] == "gates only presentation components"
+
+    def test_client_only_downgrades_server_counterpart(self):
+        rows = [
+            _flag_row(
+                "CLIENT_HALF",
+                in_registry=True,
+                gates_count=1,
+                gate_files=["src/lib/x.ts"],
+                description="Client read gate; pairs with the worker-side ENABLE_X producer flag.",
+            )
+        ]
+        gate_info = [
+            {"key": "CLIENT_HALF", "file": "src/lib/x.ts", "is_component": False, "home": "src/lib/featureFlags.ts"}
+        ]
+        engine = _engine([_qr(rows), _qr(gate_info)])
+        r = engine.analyze_flags()
+        assert r["client_only_gated"] == []
+        assert r["client_only_downgraded"][0]["reason"] == "declares a server-side counterpart"
 
     def test_surfaces_classification(self):
         from gristle.query.engine import QueryEngine
@@ -410,15 +493,18 @@ class TestFlagReach:
                 _qr([{"f.key": "F"}]),  # existence
                 _qr([{"function": "gateFn", "file": "a.ts"}]),  # gated
                 _qr([{"method": "GET", "path": "/x"}]),  # routes
-                _qr([{"model": "User", "access": "read"}]),  # direct models
-                _qr([{"model": "User", "access": "write"}]),  # rpc models (write beats read)
+                _qr([{"model": "User", "access": "read"}]),  # reach: direct models
+                _qr([{"model": "User", "access": "write"}]),  # reach: rpc models (write beats read)
+                _qr([{"model": "Account", "access": "read"}]),  # directly-gated: own models
+                _qr([]),  # directly-gated: own rpc models
                 _qr([{"flag": "OTHER", "shared_functions": 1}]),  # co-gating
             ]
         )
         r = engine.flag_reach("F")
         assert r["gated_functions_count"] == 1
         assert r["routes_behind_flag"] == [{"method": "GET", "path": "/x"}]
-        assert r["models_touched"] == [{"model": "User", "access": "write"}]  # write won
+        assert r["models_in_reach"] == [{"model": "User", "access": "write"}]  # write won
+        assert r["models_directly_gated"] == [{"model": "Account", "access": "read"}]
         assert r["co_gating_flags"] == [{"flag": "OTHER", "shared_functions": 1}]
 
     def test_reach_missing_flag(self):

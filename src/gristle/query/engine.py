@@ -1578,6 +1578,10 @@ class QueryEngine:
         re.IGNORECASE,
     )
 
+    # A description that names a server/worker-side counterpart — this flag is the
+    # client half of a deliberate client+server pair, not an unenforced bypass.
+    _FLAG_SERVER_COUNTERPART_RE = re.compile(r"worker-side|server-side|server-enforced|producer flag", re.IGNORECASE)
+
     def analyze_flags(self) -> dict[str, Any]:
         """Feature-flag health report from Flag nodes + GATES edges.
 
@@ -1606,10 +1610,14 @@ class QueryEngine:
 
         dead, orphan, config_gap, retired, client_only = [], [], [], [], []
         deps: dict[str, list[str]] = {}
+        surfaces_by_key: dict[str, list[str]] = {}
+        descriptions: dict[str, str] = {}
         for r in rows:
             key = r["key"]
             gates = r["gates_count"] or 0
             surfaces = self._flag_surfaces(r.get("gate_files") or [])
+            surfaces_by_key[key] = surfaces
+            descriptions[key] = r["description"] or ""
             if r["retired"]:
                 retired.append(key)
             if r["in_registry"] and gates == 0 and not r["retired"]:
@@ -1638,23 +1646,94 @@ class QueryEngine:
                         deps[key].append(target)
 
         keys = [r["key"] for r in rows]
+        client_only_real, client_only_downgraded = self._classify_client_only(
+            client_only, deps, surfaces_by_key, descriptions
+        )
         return {
             "counts": {
                 "total": len(rows),
                 "in_registry": sum(1 for r in rows if r["in_registry"]),
-                "in_db": sum(1 for r in rows if r["in_db"]),
+                "in_seed": sum(1 for r in rows if r["in_db"]),
                 "retired": len(retired),
                 "orphan": len(orphan),
             },
             "dead_candidates": dead,
             "orphan_checks": orphan,
             "config_gap": config_gap,
-            "client_only_gated": client_only,
+            "client_only_gated": client_only_real,
+            "client_only_downgraded": client_only_downgraded,
             "superseded_families": self._flag_version_families(keys),
             "retired": sorted(retired),
             "interactions": deps,
-            "note": "dead_candidates and config_gap are code-derived; confirm 'fully rolled out' against the live flag table before retiring. client_only_gated = gated in the UI but not server-side (possible bypass) — verify, some flags are presentation-only.",
+            "note": (
+                "in_seed = flags seeded in migration source, NOT the live flag table; "
+                "reconcile against the live feature_flags table for rollout state. "
+                "dead_candidates and config_gap are code-derived; confirm 'fully rolled "
+                "out' before retiring. client_only_gated = gated in the UI with no "
+                "server-side check found (possible bypass); client_only_downgraded are "
+                "the ones the repo's own data explains (presentation-only gates, "
+                "own-accessor, or a declared server-side counterpart)."
+            ),
         }
+
+    def _classify_client_only(
+        self,
+        candidates: list[dict[str, Any]],
+        deps: dict[str, list[str]],
+        surfaces_by_key: dict[str, list[str]],
+        descriptions: dict[str, str],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Split ``client_only`` candidates into likely-real bypass surfaces vs. ones
+        the repo's own data explains away — a flag gating only its own accessor, only
+        presentation components, or one that declares a server-side counterpart.
+
+        Nothing is dropped: "no server-side check" stays a signal; it's just relabelled
+        so a genuine bypass isn't buried under presentation noise. Returns
+        ``(real, downgraded)``.
+        """
+        if not candidates:
+            return [], []
+        keys = [c["key"] for c in candidates]
+        rows = self.graph.execute(
+            """
+            MATCH (f:Flag)-[:GATES]->(fn:Function)
+            WHERE f.key IN $keys
+            OPTIONAL MATCH (df:File)-[:CONTAINS]->(f)
+            RETURN f.key AS key, fn.file_path AS file,
+                   coalesce(fn.is_component, false) AS is_component, df.path AS home
+            """,
+            {"keys": keys},
+        ).records
+        gate_info: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            info = gate_info.setdefault(r["key"], {"home": None, "funcs": []})
+            if r.get("home"):
+                info["home"] = r["home"]
+            info["funcs"].append((r.get("file"), bool(r.get("is_component"))))
+
+        real: list[dict[str, Any]] = []
+        downgraded: list[dict[str, Any]] = []
+        for c in candidates:
+            key = c["key"]
+            info = gate_info.get(key, {"home": None, "funcs": []})
+            home = info["home"]
+            # Gates in the flag's own definition file are its accessor/getter, not an
+            # enforcement surface — set them aside before judging the rest.
+            enforcing = [(fp, comp) for fp, comp in info["funcs"] if not (home and fp == home)]
+            reason: str | None = None
+            if info["funcs"] and not enforcing:
+                reason = "gates only its own accessor"
+            elif enforcing and all(comp for _, comp in enforcing):
+                reason = "gates only presentation components"
+            elif self._FLAG_SERVER_COUNTERPART_RE.search(descriptions.get(key) or ""):
+                reason = "declares a server-side counterpart"
+            elif any("server" in surfaces_by_key.get(p, []) for p in deps.get(key, [])):
+                reason = "paired with a server-gated flag"
+            if reason:
+                downgraded.append({"key": key, "gates_count": c["gates_count"], "reason": reason})
+            else:
+                real.append({**c, "reason": "no server-side check found"})
+        return real, downgraded
 
     @staticmethod
     def _flag_surfaces(file_paths: list[str]) -> list[str]:
@@ -1696,7 +1775,7 @@ class QueryEngine:
         """What a single flag gates: its node facts + the functions that check it."""
         node = self.graph.execute(
             "MATCH (f:Flag {key: $key}) RETURN f.key AS key, f.in_registry AS in_registry, "
-            "f.in_db AS in_db, f.retired AS retired, f.orphan AS orphan, "
+            "f.in_db AS in_seed, f.retired AS retired, f.orphan AS orphan, "
             "f.registry_default AS registry_default, f.gates_count AS gates_count, "
             "f.description AS description",
             {"key": key},
@@ -1724,6 +1803,14 @@ class QueryEngine:
         Reach is at FUNCTION granularity (the graph doesn't model which *branch* a
         flag gates), so it is the subsystem a flag's checking functions can reach — an
         upper bound. Read it as "what to review before removing", not "what dies".
+
+        Two model sets, deliberately separated: ``models_directly_gated`` is what the
+        gated functions themselves read/write (plus RPCs they call directly) — the
+        honest "what this flag's own code touches." ``models_in_reach`` is the depth-N
+        call-closure superset; it scales with the size of the components a flag sits in,
+        so a presentation flag on a large page can surface dozens of unrelated models.
+        Rank retire-risk by ``models_directly_gated``; use ``models_in_reach`` as the
+        review boundary, not as fact.
         """
         if not self.graph.execute("MATCH (f:Flag {key: $key}) RETURN f.key", {"key": key}).records:
             return {"error": f"No flag '{key}' in the graph."}
@@ -1774,6 +1861,30 @@ class QueryEngine:
                 model_access[name] = access
         models = [{"model": n, "access": a} for n, a in sorted(model_access.items())]
 
+        # Models the gated functions touch DIRECTLY — their own reads/writes plus RPCs
+        # they call directly — with no depth-N call closure. This is "what this flag's
+        # code touches", the number that doesn't inflate with component size.
+        own_models = self.graph.execute(
+            "MATCH (:Flag {key: $key})-[:GATES]->(g:Function)-[um:USES_MODEL]->(m:Model) "
+            "RETURN DISTINCT m.name AS model, um.access AS access",
+            {"key": key},
+        ).records
+        own_rpc_models = self.graph.execute(
+            "MATCH (:Flag {key: $key})-[:GATES]->(g:Function)-[:CALLS_RPC]->(:DBFunction)"
+            "-[dr:USES_MODEL]->(m:Model) RETURN DISTINCT m.name AS model, dr.access AS access",
+            {"key": key},
+        ).records
+        direct_access: dict[str, str] = {}  # write beats read
+        for r in own_models + own_rpc_models:
+            name = r.get("model")
+            if not isinstance(name, str):
+                continue
+            access = r.get("access")
+            access = access if isinstance(access, str) else "read"
+            if access == "write" or name not in direct_access:
+                direct_access[name] = access
+        models_directly_gated = [{"model": n, "access": a} for n, a in sorted(direct_access.items())]
+
         # Other flags gating the same functions — if you remove this one, is the code
         # still gated? (A shared gate means the removal is safe only after both go.)
         cogating = self.graph.execute(
@@ -1791,11 +1902,19 @@ class QueryEngine:
             "gated_functions_count": len(gated),
             "routes_behind_flag": routes,
             "routes_behind_flag_count": len(routes),
-            "models_touched": models,
-            "models_touched_count": len(models),
+            "models_directly_gated": models_directly_gated,
+            "models_directly_gated_count": len(models_directly_gated),
+            "models_in_reach": models,
+            "models_in_reach_count": len(models),
             "co_gating_flags": cogating,
         }
-        for field in ("gated_functions", "routes_behind_flag", "models_touched", "co_gating_flags"):
+        for field in (
+            "gated_functions",
+            "routes_behind_flag",
+            "models_directly_gated",
+            "models_in_reach",
+            "co_gating_flags",
+        ):
             self._cap_list(result, field)
         return result
 

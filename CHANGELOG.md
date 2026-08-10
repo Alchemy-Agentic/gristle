@@ -6,6 +6,27 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
+### Changed
+- **`gristle_flag_analysis` precision (labelling fixes, no schema change).** These change the
+  tool's **output fields only** — the graph schema is unchanged, so **no re-ingest is needed**
+  (stays schema version 9). Consumers reading the affected keys must update:
+  - **`client_only_gated` no longer over-reports.** It previously listed every flag gated only
+    in the UI as a possible server-side bypass — on a real repo, 32 entries, mostly noise. It now
+    returns only candidates with no in-graph explanation (each tagged `reason: "no server-side
+    check found"`) and moves the rest to a new **`client_only_downgraded`** list, each with a
+    `reason` — gates only its own accessor, gates only presentation components, or declares a
+    server-side counterpart. (32 → 4 real on the pig-knuckle graph.)
+  - **`flag_reach`: `models_touched` → `models_in_reach`, plus a new `models_directly_gated`**
+    (both with `_count`). `models_in_reach` is the depth-N call-closure superset — it scales with
+    the size of the components a flag sits in, so a presentation flag on a large page surfaced 23
+    unrelated models. `models_directly_gated` is what the gated functions themselves read/write
+    (plus RPCs they call directly) — the number to rank retire-risk by. **Breaking:** switch
+    `models_touched`/`models_touched_count` reads to `models_in_reach`/`models_in_reach_count`.
+  - **`in_db` → `in_seed` in the report `counts` and the per-flag facts** (`gristle_flag_analysis`
+    with a `key`). The value counts flags seeded in migration *source*, not the live flag table —
+    it read as a live count (63) when the live table held 96; the honest name says so. **Breaking**
+    for consumers reading those output keys. The `Flag` node property `in_db` is unchanged.
+
 ## [0.12.0] - 2026-08-07
 
 ### Added
