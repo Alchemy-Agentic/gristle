@@ -44,8 +44,10 @@ jobs:
         with:
           python-version: "3.13"
 
+      # Pinned: an unpinned ruff adds or widens rules between releases and fails
+      # lint on code nobody touched. Bump this deliberately, with any fixes it needs.
       - name: Install ruff
-        run: pip install ruff
+        run: pip install ruff==0.17.6
 
       - name: Check formatting
         run: ruff format --check src/ tests/
