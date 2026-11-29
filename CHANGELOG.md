@@ -104,9 +104,10 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   files. Same app: 537 routes flagged -> 83.
 - **Security rule false positives.** `unsafe_call:exec` no longer fires on `RegExp.exec()` in
   JS/TS (a bare `exec`/`spawn` counts only when the file imports `child_process`);
-  `hardcoded_secret:GENERIC_SECRET` requires a token-shaped value (not a `${PLACEHOLDER}`, a
-  CSS selector, or prose); `sql_injection` requires a line that reads as a SQL statement and a
-  file that actually calls an executor.
+  `hardcoded_secret:GENERIC_SECRET` skips values with whitespace, a `${...}` placeholder, or
+  brackets (a CSS selector, markup, prose), while passwords with other punctuation are still
+  reported; `sql_injection` requires a string that reads as a SQL statement (the whole
+  template literal, which may span lines) and a file that actually calls an executor.
 - **Vulnerabilities reported for versions that are not installed.** Advisories were looked up
   for the bottom of the declared range (`^4.12.34`) even when the lockfile installs a patched
   version. The lockfile version is used when a `package-lock.json` or `pnpm-lock.yaml` governs

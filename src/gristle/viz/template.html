@@ -74,8 +74,9 @@ const NODE_STYLE = {
 const DEFAULT_STYLE = { color:"#6e7681", shape:"ellipse" };
 const styleFor = (lbl) => NODE_STYLE[lbl] || DEFAULT_STYLE;
 
-// CALLS confidence rank (mirrors engine _RESOLUTION_RANK). rank <= 2 = low-confidence.
-const RESOLUTION_RANK = { exact:6, file_scoped:5, typed_receiver:5, import:4, dotted:4, same_file:3, unique_global:2 };
+// CALLS confidence rank (mirrors gristle.models.RESOLUTION_RANK; tests/test_viz.py
+// checks they match). rank <= 2 = low-confidence.
+const RESOLUTION_RANK = { exact:6, file_scoped:5, typed_receiver:5, import:4, dotted:4, same_file:3, method_name:2, unique_global:2 };
 const lowConfidence = (e) => (RESOLUTION_RANK[e.data.resolution] || 9) <= 2;
 
 // --- deterministic ordering (stable layout / screenshot diffs) --------------
