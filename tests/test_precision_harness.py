@@ -8,10 +8,14 @@ end and is skipped when no FalkorDB is reachable.
 from __future__ import annotations
 
 import tomllib
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
+from git import Repo
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from evals import precision
 from evals.precision import CheckResult, compare
@@ -191,6 +195,67 @@ class TestTruthSets:
                 for key in ("known_gap", "path_known_gap", "auth_known_gap"):
                     if key in entry:
                         assert len(entry[key]) > 20, f"{path.name} [{section}] {key} needs a real reason"
+
+
+class TestResolveRepo:
+    """Pinned clones, against a local repository standing in for the remote."""
+
+    @pytest.fixture
+    def remote(self, tmp_path: Path) -> tuple[str, str]:
+        src = tmp_path / "remote"
+        repo = Repo.init(src, initial_branch="main")
+        with repo.config_writer() as cfg:
+            cfg.set_value("user", "name", "Test")
+            cfg.set_value("user", "email", "test@example.invalid")
+            cfg.set_value("uploadpack", "allowReachableSHA1InWant", "true")
+        (src / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        repo.index.add(["a.ts"])
+        sha = repo.index.commit("one").hexsha
+        repo.close()
+        return src.as_uri(), sha
+
+    def test_clones_at_the_pinned_commit(self, remote, tmp_path):
+        url, sha = remote
+        target = precision.resolve_repo(tmp_path / "x.toml", {"url": url, "commit": sha}, tmp_path / "cache")
+        assert (target / "a.ts").is_file()
+
+    def test_a_checkout_left_by_a_failed_fetch_is_fetched_again(self, remote, tmp_path):
+        """`git init` runs before the fetch, so a failed fetch leaves a `.git` with no
+        commit. That must not count as a finished clone."""
+        url, sha = remote
+        cache = tmp_path / "cache"
+        Repo.init(cache / f"x-{sha[:12]}").close()
+        target = precision.resolve_repo(tmp_path / "x.toml", {"url": url, "commit": sha}, cache)
+        assert (target / "a.ts").is_file()
+
+    def test_a_branch_name_is_refused(self, remote, tmp_path):
+        url, _sha = remote
+        with pytest.raises(ValueError, match="40-character"):
+            precision.resolve_repo(tmp_path / "x.toml", {"url": url, "commit": "main"}, tmp_path / "cache")
+
+
+def test_dependency_lookups_are_off_during_ingest(monkeypatch, tmp_path):
+    """The settings object reads the environment once, at import, so the harness must
+    switch lookups off on the object itself, and put the value back afterward."""
+    from gristle.config import settings
+    from gristle.graph import client
+    from gristle.ingestion import pipeline
+
+    seen: list[bool] = []
+    monkeypatch.setattr(settings, "dependency_check_enabled", True)
+    monkeypatch.setattr(client, "GraphClient", lambda **_: MagicMock())
+    monkeypatch.setattr(
+        pipeline.IngestionPipeline, "ingest_repo", lambda self, _path: seen.append(settings.dependency_check_enabled)
+    )
+    monkeypatch.setattr(precision, "run_checks", lambda graph, truth: [])
+    (tmp_path / "repo").mkdir()
+    truth = tmp_path / "t.toml"
+    truth.write_text('[repo]\npath = "repo"\n', encoding="utf-8")
+
+    precision.evaluate(truth)
+
+    assert seen == [False]
+    assert settings.dependency_check_enabled is True
 
 
 @pytest.mark.skipif(not precision.falkordb_reachable(), reason="No live FalkorDB reachable.")

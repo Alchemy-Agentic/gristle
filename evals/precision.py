@@ -29,7 +29,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import re
+import shutil
 import sys
 import tomllib
 import uuid
@@ -289,6 +290,22 @@ def run_checks(graph: GraphClient, truth: dict[str, Any]) -> list[CheckResult]:
 # ----------------------------------------------------------------------
 
 
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _checked_out_at(target: Path, commit: str) -> bool:
+    """True when *target* is a checkout whose HEAD is exactly *commit*."""
+    from git import Repo
+
+    if not (target / ".git").is_dir():
+        return False
+    try:
+        with Repo(target) as checkout:
+            return bool(checkout.head.commit.hexsha == commit)
+    except Exception:  # an empty or broken checkout: treat as absent
+        return False
+
+
 def resolve_repo(truth_path: Path, repo: dict[str, Any], cache_dir: Path) -> Path:
     """The directory to ingest: a path relative to the truth file, or a clone of
     ``url`` at exactly ``commit`` (cached by commit, so a truth set always meets the
@@ -301,9 +318,15 @@ def resolve_repo(truth_path: Path, repo: dict[str, Any], cache_dir: Path) -> Pat
 
     from git import Repo
 
-    url, commit = repo["url"], repo["commit"]
+    url, commit = repo["url"], str(repo["commit"]).lower()
+    if not _FULL_SHA_RE.fullmatch(commit):
+        # A branch or tag moves, and the cache below would keep the first checkout forever.
+        raise ValueError(f"{truth_path.name}: repo.commit must be a full 40-character commit SHA, not {commit!r}")
     target = cache_dir / f"{truth_path.stem}-{commit[:12]}"
-    if not (target / ".git").is_dir():
+    # Checked by HEAD, not by the directory existing: a fetch that failed or was
+    # interrupted leaves an initialized but empty checkout behind.
+    if not _checked_out_at(target, commit):
+        shutil.rmtree(target, ignore_errors=True)
         target.mkdir(parents=True, exist_ok=True)
         checkout = Repo.init(target)
         try:
@@ -317,8 +340,6 @@ def resolve_repo(truth_path: Path, repo: dict[str, Any], cache_dir: Path) -> Pat
 
 def evaluate(truth_path: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> list[CheckResult]:
     """Ingest the truth set's repository into a throwaway graph and run its checks."""
-    # Registry and advisory lookups make results depend on the network and the date.
-    os.environ.setdefault("GRISTLE_DEPENDENCY_CHECK_ENABLED", "false")
     from gristle.config import settings
     from gristle.graph.client import GraphClient
     from gristle.ingestion.pipeline import IngestionPipeline
@@ -332,10 +353,16 @@ def evaluate(truth_path: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> list[Chec
         password=settings.falkordb_password,
         repo_id=f"eval_{uuid.uuid4().hex[:8]}",
     )
+    # Registry and advisory lookups make results depend on the network and the date.
+    # Set on the loaded settings object: it read the environment once, at import,
+    # which has already happened by now (falkordb_reachable imports it).
+    lookups_were = settings.dependency_check_enabled
+    settings.dependency_check_enabled = False
     try:
         IngestionPipeline(graph, ParserRegistry().build_default()).ingest_repo(str(repo_dir))
         return run_checks(graph, truth)
     finally:
+        settings.dependency_check_enabled = lookups_were
         graph.drop()  # never leave an eval graph in a shared instance
 
 
