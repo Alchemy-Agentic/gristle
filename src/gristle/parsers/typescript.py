@@ -1058,13 +1058,17 @@ class TypeScriptParser(LanguageParser):
                     if value:
                         for cls in value.split():
                             self._classify_arbitrary(cls, colors, dims)
-                elif attr == "style" and len(named) >= 2 and named[1].type == "jsx_expression":
-                    # Only an inline OBJECT literal (`style={{...}}`) is drift — a `style={var}`
-                    # passthrough or `style={theme.card}` token ref is not.
-                    if any(ch.type == "object" for ch in named[1].named_children):
-                        inline[0] += 1
-                        found = self._COLOR_LIT_RE.findall(self._text(named[1], src))
-                        colors.extend(c for c in found if "var(" not in c)  # var() is a token ref
+                # Only an inline OBJECT literal (`style={{...}}`) is drift — a `style={var}`
+                # passthrough or `style={theme.card}` token ref is not.
+                elif (
+                    attr == "style"
+                    and len(named) >= 2
+                    and named[1].type == "jsx_expression"
+                    and any(ch.type == "object" for ch in named[1].named_children)
+                ):
+                    inline[0] += 1
+                    found = self._COLOR_LIT_RE.findall(self._text(named[1], src))
+                    colors.extend(c for c in found if "var(" not in c)  # var() is a token ref
         for child in node.children:
             self._walk_style_drift(child, src, colors, dims, inline)
 
@@ -2007,9 +2011,8 @@ class TypeScriptParser(LanguageParser):
                 name = member.child_by_field_name("name")
                 if name is not None and self._text(name, src) == key:
                     return member
-            elif member.type == "shorthand_property_identifier":
-                if self._text(member, src) == key:
-                    return member
+            elif member.type == "shorthand_property_identifier" and self._text(member, src) == key:
+                return member
         return None
 
     def _object_key_text(self, key: Node, src: bytes) -> str | None:
