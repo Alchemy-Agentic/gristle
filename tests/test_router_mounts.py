@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 from gristle.ingestion.pipeline import IngestionPipeline
+from gristle.models import auth_name_verdict
 from gristle.parsers.typescript import JavaScriptParser, TypeScriptParser
 
 if TYPE_CHECKING:
@@ -142,6 +143,26 @@ class TestRouterWiringExtraction:
         )
         assert [(u.pattern, u.line) for u in parsed.router_uses] == [("*", 3), ("/api", 4)]
         assert parsed.auth_middleware_paths == ["*", "/api"]
+
+    def test_session_loaders_are_not_auth(self):
+        """`session()` and `passport.initialize()` load a session when there is one and
+        let every request through; only `passport.authenticate(...)` rejects."""
+        parsed = _parse(
+            "src/app.ts",
+            "import express from 'express';\n"
+            "import session from 'express-session';\n"
+            "import passport from 'passport';\n"
+            "const app = express();\n"
+            "app.use(session({ secret: 's', resave: false, saveUninitialized: false }));\n"
+            "app.use(passport.initialize());\n"
+            "app.use(passport.session());\n"
+            "app.use('/api', passport.authenticate('jwt', { session: false }));\n",
+        )
+        assert parsed.auth_middleware_paths == ["/api"]
+        loaders = [n for u in parsed.router_uses[:3] for n in u.middleware]
+        assert loaders and all(auth_name_verdict(n) is False for n in loaders)
+        assert auth_name_verdict("passport.authenticate") is True
+        assert auth_name_verdict("requireSession") is True
 
     def test_javascript_files_carry_wiring_too(self):
         parsed = JavaScriptParser().parse_file(

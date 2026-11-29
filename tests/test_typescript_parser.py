@@ -909,6 +909,16 @@ class TestRouteExtraction:
         assert route.middleware == ["requireAuth"]
         assert route.handler_name == "GET /admin"
 
+    def test_middleware_factory_call_is_named_by_its_function(self):
+        """`passport.authenticate('jwt')` and `requireRole('admin')` are middleware built by
+        a call; they are recorded by the function called, not dropped."""
+        code = (
+            "app.get('/me', passport.authenticate('jwt', { session: false }), requireRole('admin'), "
+            "(req, res) => res.json(req.user));\n"
+        )
+        route = TypeScriptParser().parse_file("routes.ts", code).routes[0]
+        assert route.middleware == ["passport.authenticate", "requireRole"]
+
 
 class TestComplexity:
     def test_simple_function(self):

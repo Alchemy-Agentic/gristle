@@ -33,7 +33,13 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
 - **`auth.optional` and `optionalAuth` no longer count as authentication**, and names containing
   `author` (`authorMapper`) no longer count as auth anywhere. On a public Express app the five
   routes using `auth.optional` were reported as authenticated, and three of them were also
-  hidden from the unauthenticated list by a helper named `authorMapper`.
+  hidden from the unauthenticated list by a helper named `authorMapper`. Session loaders
+  (`session()`, `cookieSession()`, `passport.initialize()`, `passport.session()`) do not count
+  either: they reject nothing.
+- **Per-route middleware built by a call is recorded.** `app.get('/me',
+  passport.authenticate('jwt'), handler)` and `requireRole('admin')` were dropped from
+  `Route.middleware`, so the auth they apply was never seen. They are now recorded by the
+  function called.
 - **Express mounts are followed.** `app.use(routes)`, `Router().use('/api', api)`, default-exported
   and chained routers now give routes their served URL (`/api/tags`, not `/tags`) and carry
   auth from the mounting call (`app.use('/admin', requireAuth, adminRouter)`).

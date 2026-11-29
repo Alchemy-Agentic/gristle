@@ -22,6 +22,7 @@ pattern that a real application was measured to get wrong:
 | Auth that no keyword reveals | `src/routes/ops.ts`, `src/routes/v1/webhooks.ts` |
 | A 401 that is not authentication (wrong password in the body) | `src/routes/session.ts` |
 | Middleware named auth that lets everyone through | `src/routes/feed.ts` |
+| Express session loaders (`session()`, `passport.initialize()`) that authenticate nothing | `src/express/server.ts` |
 | A real test whose file name starts with `test-` | `scripts/test-smoke.ts` |
 | A test that imports only a type from a file, so runs none of its code | `src/__tests__/label-shape.test.ts` |
 | An `it()` block that reaches a function through another it calls | `src/__tests__/room.test.ts` |

@@ -3277,6 +3277,11 @@ class TypeScriptParser(LanguageParser):
             *middleware_nodes, handler_node = callback_nodes
             for mw in middleware_nodes:
                 mw_name = self._resolve_call_name(mw, src)
+                if not mw_name and mw.type == "call_expression":
+                    # A middleware factory, `passport.authenticate('jwt')` or
+                    # `requireRole('admin')`: named by the function it calls.
+                    factory = mw.child_by_field_name("function")
+                    mw_name = self._resolve_call_name(factory, src) if factory is not None else None
                 if mw_name:
                     middleware.append(mw_name)
             if handler_node.type in ("arrow_function", "function_expression", "function"):

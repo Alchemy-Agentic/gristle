@@ -124,8 +124,18 @@ file = "src/routes/v1/test-gaps.ts"
 expected = [{ route = "GET /v1/test-gaps", auth = true }]
 
 # What gristle_unauthenticated_routes should report: the routes that really are open.
+# express-session and passport.initialize() / passport.session() only load a session;
+# passport.authenticate('jwt') rejects a request without a token.
+[[routes]]
+file = "src/express/server.ts"
+expected = [
+    { route = "GET /pages/about", auth = false },
+    { route = "GET /account", auth = true },
+]
+
 [unauthenticated]
 expected = [
+    "GET /pages/about",
     "GET /health",
     "GET /docs/items",
     "POST /docs/items",

@@ -51,6 +51,14 @@ AUTH_MIDDLEWARE_KEYWORDS: frozenset[str] = frozenset(
 # `optionalAuth`, `maybeUser`. Checked before the keywords, so it wins.
 NOT_AUTH_MARKERS: tuple[str, ...] = ("optional", "maybe")
 
+# Middleware that loads a session if the request has one and never rejects a request
+# without it. Its name carries an auth keyword ("session", "passport"), but
+# `app.use(session(...))` or `app.use(passport.initialize())` authenticates nothing.
+# Matched on the whole name: `requireSession` and `passport.authenticate` still count.
+SESSION_LOADERS: frozenset[str] = frozenset(
+    {"session", "cookiesession", "expresssession", "passport.initialize", "passport.session"}
+)
+
 
 # "author" contains "auth" but is not about authentication (`authorMapper`, `coAuthor`);
 # "authorize" / "authorization" / "unauthorized" are.
@@ -60,11 +68,12 @@ _AUTHOR_RE = re.compile(r"author(?!i[sz])")
 def auth_name_verdict(name: str, keywords: frozenset[str] = AUTH_MIDDLEWARE_KEYWORDS) -> bool | None:
     """What a middleware or decorator NAME says about authentication.
 
-    False when it is marked optional, True when it carries an auth keyword, None when
-    the name says nothing (the caller may then look at what the function does).
+    False when it is marked optional or is a session loader, True when it carries an
+    auth keyword, None when the name says nothing (the caller may then look at what
+    the function does).
     """
     lower = name.lower()
-    if any(marker in lower for marker in NOT_AUTH_MARKERS):
+    if lower in SESSION_LOADERS or any(marker in lower for marker in NOT_AUTH_MARKERS):
         return False
     scrubbed = _AUTHOR_RE.sub("", lower)
     if any(keyword in scrubbed for keyword in keywords):
