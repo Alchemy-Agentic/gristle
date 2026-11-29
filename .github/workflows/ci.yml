@@ -45,7 +45,8 @@ jobs:
           python-version: "3.13"
 
       # Pinned: an unpinned ruff adds or widens rules between releases and fails
-      # lint on code nobody touched. Bump this deliberately, with any fixes it needs.
+      # lint on code nobody touched. Bump this deliberately, with any fixes it needs,
+      # together with the same pin in pyproject.toml's dev extra.
       - name: Install ruff
         run: pip install ruff==0.17.6
 
