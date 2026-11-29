@@ -15,7 +15,16 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
 - **Auth checks recognized by what they do, not their name.** Middleware such as `operatorOnly`
   that rejects with 401/403 when a request credential is missing, and a handler that verifies
   a webhook signature itself, now authenticate their routes (`Function.auth_guard`). An Origin
-  allow-list answering 403 does not count, nor a login that answers 401 to a wrong password.
+  or app-id allow-list answering 403 does not count, nor a login that answers 401 to a wrong
+  password: the credential must be a cookie or a header whose name marks one
+  (`Authorization`, `*-Key`, `*-Token`, `*-Secret`, `*-Signature`, ...). Middleware built with a
+  wrapper, `createMiddleware(async (c, next) => ...)`, is analyzed too.
+- **Auth applied in a loop over paths is followed.** `for (const path of ['/a', '/b'])
+  app.use(path, mw)` registers the middleware on each path (also over a `const` array, and
+  `app.use(PATH, mw)` with `const PATH = '/a'`). On a 2,000-file Hono app this authenticated 16
+  operator-only routes reported as open. A parent's `.use()` pattern is now matched against
+  each route's path rather than the mount prefix, so `use('/admin', mw)` no longer covers
+  `/admin/stats`.
 - **`auth.optional` and `optionalAuth` no longer count as authentication**, and names containing
   `author` (`authorMapper`) no longer count as auth anywhere. On a public Express app the five
   routes using `auth.optional` were reported as authenticated, and three of them were also

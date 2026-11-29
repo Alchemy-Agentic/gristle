@@ -93,7 +93,7 @@ class TestAuthGuardDetection:
         parsed = _parse(
             "src/mw.ts",
             "export async function operatorOnly(c, next) {\n"
-            "  if (c.req.header('x-operator') !== 'expected') return c.json({ error: 'forbidden' }, 403);\n"
+            "  if (c.req.header('x-operator-key') !== 'expected') return c.json({ error: 'forbidden' }, 403);\n"
             "  await next();\n}\n",
         )
         assert _function(parsed, "operatorOnly").auth_guard is True
@@ -183,7 +183,7 @@ class TestAuthGuardDetection:
 class TestAuthResolution:
     MIDDLEWARE = (
         "export async function operatorOnly(c, next) {\n"
-        "  if (c.req.header('x-operator') !== 'ok') return c.json({}, 403);\n  await next();\n}\n"
+        "  if (c.req.header('x-operator-key') !== 'ok') return c.json({}, 403);\n  await next();\n}\n"
     )
 
     def test_imported_middleware_that_is_a_guard_authenticates_the_router(self):
@@ -360,3 +360,105 @@ class TestTestFileClassification:
     def test_conventional_locations_still_count_without_blocks(self):
         assert _parse("src/__tests__/helpers.ts", "export const x = 1;\n").is_test_file is True
         assert _parse("src/util.spec.ts", "export const x = 1;\n").is_test_file is True
+
+
+class TestCredentialHeaders:
+    def test_an_app_id_header_is_not_a_credential(self):
+        """A 403 for an app the pilot scope does not allow is a scope check: `X-App-Id`
+        identifies an app, it does not authenticate the caller."""
+        parsed = _parse(
+            "src/mw.ts",
+            "export async function barrier(c, next) {\n"
+            "  const appId = c.req.header('X-App-Id');\n"
+            "  if (appId && blocked(appId)) return c.json({ error: 'pilot scope' }, 403);\n"
+            "  await next();\n}\n",
+        )
+        assert _function(parsed, "barrier").auth_guard is False
+
+
+class TestWrappedMiddleware:
+    def test_create_middleware_wrapper_is_analyzed(self):
+        parsed = _parse(
+            "src/mw.ts",
+            "export const operatorOnly = createMiddleware<Env>(async (c, next) => {\n"
+            "  const verdict = verifyOperator(c.req.header('X-Admin-Key'));\n"
+            "  if (verdict !== 'ok') return c.json({ error: 'operator key required' }, 401);\n"
+            "  return next();\n});\n",
+        )
+        variable = next(v for v in parsed.variables if v.name == "operatorOnly")
+        assert variable.auth_guard is True
+
+    def test_wrapper_without_a_guard_is_not_one(self):
+        parsed = _parse("src/mw.ts", "export const timing = createMiddleware(async (c, next) => { await next(); });\n")
+        assert next(v for v in parsed.variables if v.name == "timing").auth_guard is False
+
+
+class TestUsePathsFromVariables:
+    def test_loop_over_literal_paths_expands_to_one_use_per_path(self):
+        parsed = _parse(
+            "src/app.ts",
+            "import { Hono } from 'hono';\nexport function createApp() {\n  const app = new Hono();\n"
+            "  for (const path of ['/legacy', '/legacy/*']) {\n    app.use(path, operatorOnly);\n  }\n  return app;\n}\n",
+        )
+        assert [(u.pattern, u.middleware) for u in parsed.router_uses] == [
+            ("/legacy", ["operatorOnly"]),
+            ("/legacy/*", ["operatorOnly"]),
+        ]
+        # The loop variable is a path, not a mounted router.
+        assert [m.child for m in parsed.router_mounts] == ["operatorOnly", "operatorOnly"]
+
+    def test_loop_over_a_const_array_and_a_const_path(self):
+        parsed = _parse(
+            "src/app.ts",
+            "import { Hono } from 'hono';\nconst app = new Hono();\nconst LEGACY = ['/a', '/b'];\nconst ADMIN = '/admin/*';\n"
+            "for (const p of LEGACY) app.use(p, guard);\napp.use(ADMIN, adminAuth);\n",
+        )
+        assert [u.pattern for u in parsed.router_uses] == ["/a", "/b", "/admin/*"]
+
+    def test_parameter_path_is_unknown_and_never_applies(self):
+        parsed = _parse(
+            "src/app.ts",
+            "import { Hono } from 'hono';\nconst app = new Hono();\n"
+            "export function protect(path: string) {\n  app.use(path, keyAuth);\n}\n",
+        )
+        assert [u.pattern for u in parsed.router_uses] == ["?"]
+        assert parsed.auth_middleware_paths == []
+
+    def test_single_identifier_argument_is_still_middleware(self):
+        parsed = _parse("src/app.ts", "import { Hono } from 'hono';\nconst app = new Hono();\napp.use(keyAuth);\n")
+        assert [(u.pattern, u.middleware) for u in parsed.router_uses] == [("*", ["keyAuth"])]
+
+    MIDDLEWARE = (
+        "export const operatorOnly = createMiddleware(async (c, next) => {\n"
+        "  if (c.req.header('X-Admin-Key') !== 'ok') return c.json({}, 401);\n  return next();\n});\n"
+    )
+
+    def test_loop_applied_wrapped_middleware_guards_the_mounted_routes(self):
+        written, _ = _route_writes(
+            {
+                "src/mw.ts": self.MIDDLEWARE,
+                "src/legacy.ts": "import { Hono } from 'hono';\nexport const legacy = new Hono();\n"
+                "legacy.post('/run', (c) => c.json({}));\n",
+                "src/health.ts": "import { Hono } from 'hono';\nexport const health = new Hono();\n"
+                "health.get('/health', (c) => c.json({}));\n",
+                "src/app.ts": "import { Hono } from 'hono';\nimport { operatorOnly } from './mw';\n"
+                "import { legacy } from './legacy';\nimport { health } from './health';\n"
+                "const app = new Hono();\nfor (const path of ['/legacy', '/legacy/*']) app.use(path, operatorOnly);\n"
+                "app.route('/', health);\napp.route('/legacy', legacy);\n",
+            }
+        )
+        assert written["src/legacy.ts::POST /run"] == ("/legacy/run", True)
+        assert written["src/health.ts::GET /health"] == ("/health", False)
+
+    def test_exact_pattern_covers_only_that_path(self):
+        """Hono's `use('/admin', mw)` runs for /admin only; `/admin/*` covers what is under it."""
+        written, _ = _route_writes(
+            {
+                "src/admin.ts": "import { Hono } from 'hono';\nexport const admin = new Hono();\n"
+                "admin.get('/', (c) => c.json({}));\nadmin.get('/stats', (c) => c.json({}));\n",
+                "src/app.ts": "import { Hono } from 'hono';\nimport { admin } from './admin';\nconst app = new Hono();\n"
+                "app.use('/admin', keyAuth);\napp.route('/admin', admin);\n",
+            }
+        )
+        assert written["src/admin.ts::GET /"] == ("/admin", True)
+        assert written["src/admin.ts::GET /stats"] == ("/admin/stats", False)

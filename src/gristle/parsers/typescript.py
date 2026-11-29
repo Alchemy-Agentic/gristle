@@ -55,34 +55,28 @@ _TEST_BLOCK_FUNCTIONS = frozenset({"describe", "it", "test", "suite", "context"}
 # A function that reads one of these and rejects with 401/403 is an auth check.
 _CREDENTIAL_READS = (".header(", ".headers", "getheader(", ".cookie(", ".cookies", "getcookie(", "authorization")
 _REJECT_STATUSES = frozenset({"401", "403"})
-# Request headers that never authenticate the caller. A 403 that depends only on these
-# (an Origin allow-list, a CORS preflight) is not an authentication check.
-_NON_CREDENTIAL_HEADERS = frozenset(
-    {
-        "origin",
-        "referer",
-        "referrer",
-        "host",
-        "content-type",
-        "content-length",
-        "accept",
-        "accept-language",
-        "accept-encoding",
-        "user-agent",
-        "x-real-ip",
-        "x-forwarded-for",
-        "x-forwarded-proto",
-        "x-forwarded-host",
-        "x-request-id",
-        "access-control-request-method",
-        "access-control-request-headers",
-        "if-none-match",
-        "if-modified-since",
-        "cache-control",
-        "range",
-        "x-github-event",
-    }
+# A request header carries a credential when its name says so. `X-App-Id`, `Origin`,
+# `Content-Type` do not; a 403 that depends only on them (an app or Origin
+# allow-list) is not an authentication check. A header given by a constant rather
+# than a literal counts: its name is unknown.
+_CREDENTIAL_HEADER_PARTS = (
+    "authorization",
+    "auth",
+    "cookie",
+    "token",
+    "key",
+    "secret",
+    "signature",
+    "session",
+    "credential",
+    "password",
+    "proof",
+    "jwt",
+    "bearer",
 )
+# The path a `.use()` argument stands for when it cannot be known (a function
+# parameter, a loop over computed values). Never matches a route.
+_UNKNOWN_PATH = "?"
 
 # Router-building calls: `Router()`, `express()`, `express.Router()`, `new Hono()`.
 _ROUTER_CONSTRUCTORS = frozenset({"hono", "openapihono", "express", "fastify", "koa", "router"})
@@ -924,9 +918,22 @@ class TypeScriptParser(LanguageParser):
                     kind=kind,
                     is_exported=is_exported,
                     value_kind=self._VALUE_KIND_MAP.get(value_node.type, "other") if value_node else "",
+                    auth_guard=self._wrapped_auth_guard(value_node, src),
                 )
             )
         return out
+
+    def _wrapped_auth_guard(self, value: Node | None, src: bytes) -> bool:
+        """True for ``createMiddleware(async (c, next) => { ... })`` and similar wrappers
+        whose function argument is an auth check (Hono ``createMiddleware``, Express
+        ``asyncHandler``, ...)."""
+        if value is None or value.type != "call_expression":
+            return False
+        args = value.child_by_field_name("arguments")
+        return any(
+            arg.type in ("arrow_function", "function_expression", "function") and self._detect_auth_guard(arg, src)
+            for arg in (args.named_children if args else [])
+        )
 
     # ------------------------------------------------------------------
     # Call extraction
@@ -2383,6 +2390,57 @@ class TypeScriptParser(LanguageParser):
                         names.append(fn_name)
         return names
 
+    def _use_path_patterns(self, node: Node, src: bytes) -> list[str] | None:
+        """The path(s) a ``.use()`` argument stands for, or None when it is not a path.
+
+        - a string literal: itself
+        - a variable bound by an enclosing ``for (const p of ['/a', '/b'])``: each string,
+          also when the loop runs over a ``const PATHS = ['/a', '/b']``
+        - a ``const P = '/a'`` in the file: its value
+        - a loop variable over anything else, or a parameter of an enclosing function:
+          ``_UNKNOWN_PATH``, a path that cannot be known and matches no route
+        """
+        if node.type in ("string", "template_string"):
+            return [self._text(node, src).strip("'\"`")]
+        if node.type != "identifier":
+            return None
+        name = self._text(node, src)
+        scope = node.parent
+        while scope is not None:
+            if scope.type == "for_in_statement":
+                left = scope.child_by_field_name("left")
+                if left is not None and self._text(left, src) == name:
+                    values = self._string_list(scope.child_by_field_name("right"), src)
+                    return values or [_UNKNOWN_PATH]
+            if scope.type in (
+                "function_declaration",
+                "function_expression",
+                "function",
+                "arrow_function",
+                "method_definition",
+            ):
+                params = scope.child_by_field_name("parameters")
+                for param in params.named_children if params else []:
+                    bound = self._text(param, src).split(":")[0].split("=")[0].strip().lstrip(".")
+                    if bound == name:
+                        return [_UNKNOWN_PATH]
+            scope = scope.parent
+        value = getattr(self, "_string_consts", {}).get(name)
+        return [value] if value is not None else None
+
+    def _string_list(self, node: Node | None, src: bytes) -> list[str] | None:
+        """The strings of an array literal, or of a ``const`` bound to one; None otherwise."""
+        if node is None:
+            return None
+        if node.type == "identifier":
+            return getattr(self, "_string_arrays", {}).get(self._text(node, src))
+        if node.type != "array":
+            return None
+        items = [c for c in node.named_children if c.type != "comment"]
+        if not items or any(c.type != "string" for c in items):
+            return None
+        return [self._text(c, src).strip("'\"`") for c in items]
+
     def _mount_target(self, node: Node, src: bytes) -> tuple[str | None, bool]:
         """``(name, is_call)`` when an argument could be a mounted router: a bare
         identifier (``chat``) or a call to one (``makeRoutes()``)."""
@@ -2454,48 +2512,58 @@ class TypeScriptParser(LanguageParser):
                     )
                 continue
 
-            # .use([pattern], ...middleware or routers) — no pattern means every path
-            pattern = "*"
+            # .use([path], ...middleware or routers) — no path means every path. The path
+            # may be a literal, or a variable bound to one or several literals
+            # (`for (const path of ['/a', '/b']) app.use(path, mw)`).
+            patterns = ["*"]
             mw_nodes = arg_nodes
-            if arg_nodes and arg_nodes[0].type in ("string", "template_string"):
-                pattern = self._text(arg_nodes[0], src).strip("'\"`")
-                mw_nodes = arg_nodes[1:]
+            if arg_nodes:
+                first = arg_nodes[0]
+                bound = self._use_path_patterns(first, src)
+                if bound is not None and (len(arg_nodes) > 1 or first.type in ("string", "template_string")):
+                    patterns = bound
+                    mw_nodes = arg_nodes[1:]
             names: list[str] = []
             inline_guard = False
+            candidates: list[tuple[str, bool, list[str], bool]] = []  # (child, is_call, middleware before, guarded)
             for mw in mw_nodes:
                 child, is_call = self._mount_target(mw, src)
                 if child is not None:
-                    mounts.append(
-                        ParsedRouterMount(
-                            parent=router,
-                            prefix="/" if pattern in ("*", "/*") else pattern,
-                            child=child,
-                            child_is_call=is_call,
-                            line=line,
-                            column=column,
-                            middleware=list(names),
-                            inline_guard=inline_guard,
-                        )
-                    )
+                    candidates.append((child, is_call, list(names), inline_guard))
                 names.extend(self._middleware_names(mw, src))
                 if mw.type in ("arrow_function", "function_expression", "function") and self._detect_auth_guard(
                     mw, src
                 ):
                     inline_guard = True
-            uses.append(
-                ParsedRouterUse(
-                    router=router,
-                    pattern=pattern,
-                    line=line,
-                    column=column,
-                    middleware=names,
-                    inline_guard=inline_guard,
+            for pattern in patterns:
+                if pattern != _UNKNOWN_PATH:  # a router mounted at an unknown path cannot be placed
+                    for child, is_call, before, guarded in candidates:
+                        mounts.append(
+                            ParsedRouterMount(
+                                parent=router,
+                                prefix="/" if pattern in ("*", "/*") else pattern,
+                                child=child,
+                                child_is_call=is_call,
+                                line=line,
+                                column=column,
+                                middleware=before,
+                                inline_guard=guarded,
+                            )
+                        )
+                uses.append(
+                    ParsedRouterUse(
+                        router=router,
+                        pattern=pattern,
+                        line=line,
+                        column=column,
+                        middleware=names,
+                        inline_guard=inline_guard,
+                    )
                 )
-            )
-            # Names only: this list feeds the order-insensitive same-file check in
-            # Phase 1. An inline guard is judged in the pipeline, against route order.
-            if any(auth_name_verdict(name, self._AUTH_MW_KEYWORDS) for name in names):
-                paths.append(pattern)
+                # Names only: this list feeds the order-insensitive same-file check in
+                # Phase 1. An inline guard is judged in the pipeline, against route order.
+                if pattern != _UNKNOWN_PATH and any(auth_name_verdict(name, self._AUTH_MW_KEYWORDS) for name in names):
+                    paths.append(pattern)
 
         return paths, uses, mounts
 
@@ -2519,6 +2587,8 @@ class TypeScriptParser(LanguageParser):
         names: set[str] = set()
         self._openapi_route_defs: dict[str, Node] = {}
         self._chain_root_names: dict[int, str] = {}
+        self._string_consts: dict[str, str] = {}
+        self._string_arrays: dict[str, list[str]] = {}
 
         for decl in self._iter_descendants(root):
             if decl.type != "variable_declarator":
@@ -2526,6 +2596,14 @@ class TypeScriptParser(LanguageParser):
             name_node = decl.child_by_field_name("name")
             value_node = decl.child_by_field_name("value")
             if not name_node or not value_node or name_node.type != "identifier":
+                continue
+            if value_node.type == "string":
+                self._string_consts.setdefault(self._text(name_node, src), self._text(value_node, src).strip("'\"`"))
+                continue
+            if value_node.type == "array":
+                values = self._string_list(value_node, src)
+                if values is not None:
+                    self._string_arrays.setdefault(self._text(name_node, src), values)
                 continue
             if value_node.type == "call_expression":
                 func = value_node.child_by_field_name("function")
@@ -2586,13 +2664,13 @@ class TypeScriptParser(LanguageParser):
         depends on a request credential: an authentication check, whatever it is
         called (``operatorOnly``, a webhook handler that verifies a signature).
 
-        A credential is a cookie, or a request header that is not one of the
-        transport headers in ``_NON_CREDENTIAL_HEADERS`` (``Origin``, ``Content-Type``,
-        ...). The condition may read it directly, or test a variable assigned from it
+        A credential is a cookie, or a request header whose name marks one
+        (``_CREDENTIAL_HEADER_PARTS``: ``Authorization``, ``X-Api-Key``, a signature or
+        session header, ...). The condition may read it directly, or test a variable assigned from it
         (``const token = req.headers.authorization; if (!token) ...``, followed one
         step further, ``const user = verify(token)``). That keeps a login handler that
-        answers 401 to a wrong password in the body, and an Origin allow-list that
-        answers 403, from counting as authentication.
+        answers 401 to a wrong password in the body, and an Origin or app-id check
+        that answers 403, from counting as authentication.
         """
         # Cheap prefilter on the raw source: almost no function mentions both.
         raw = self._text(node, src).lower()
@@ -2671,7 +2749,7 @@ class TypeScriptParser(LanguageParser):
             if not is_header_call:
                 return False
             name = header_name(args)
-            return name not in _NON_CREDENTIAL_HEADERS
+            return name is None or any(part in name for part in _CREDENTIAL_HEADER_PARTS)
         if node.type in ("member_expression", "subscript_expression"):
             obj = node.child_by_field_name("object")
             if obj is None:
@@ -2695,7 +2773,7 @@ class TypeScriptParser(LanguageParser):
                     if index is not None and index.type == "string"
                     else None
                 )
-            return name not in _NON_CREDENTIAL_HEADERS
+            return name is None or any(part in name for part in _CREDENTIAL_HEADER_PARTS)
         return False
 
     def _code_text(self, node: Node, src: bytes) -> str:

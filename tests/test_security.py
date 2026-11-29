@@ -605,7 +605,7 @@ class TestSecurityRulePrecision:
     @pytest.mark.parametrize(
         "line",
         [
-            'const snippet = `apiKey="${ZIGGY_PROXY_API_KEY_FOR_THE_BROWSER}"`;',
+            'const snippet = `apiKey="${PLACEHOLDER_API_KEY_FOR_THE_BROWSER}"`;',
             "const selector = { password: 'input[autocomplete=\"current-password\"]' };",
             'const label = { password: "Enter the password you use to sign in" };',
         ],

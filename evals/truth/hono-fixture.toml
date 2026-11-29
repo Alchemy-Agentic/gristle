@@ -67,6 +67,12 @@ expected = [{ route = "GET /ops/status", auth = true }]
 file = "src/routes/session.ts"
 expected = [{ route = "POST /session/login", auth = false }]
 
+# Guarded by `for (const path of ['/legacy', '/legacy/*']) app.use(path, operatorKeyOnly)` in
+# app.ts, where operatorKeyOnly is built with createMiddleware(...).
+[[routes]]
+file = "src/routes/legacy.ts"
+expected = [{ route = "POST /legacy/run", auth = true }]
+
 [[routes]]
 file = "src/routes/feed.ts"
 expected = [{ route = "GET /feed/latest", auth = false }]

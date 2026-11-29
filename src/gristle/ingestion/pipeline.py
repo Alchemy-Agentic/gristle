@@ -1005,18 +1005,22 @@ class IngestionPipeline:
             joined = f"{prefix.rstrip('/')}/{path.lstrip('/')}"
             return joined.rstrip("/") or "/"
 
-        def chains(router: tuple[str, str], depth: int) -> list[tuple[str, bool]]:
-            """Every (url prefix, is behind auth) under which *router* is reachable."""
+        def chains(router: tuple[str, str], path_below: str, depth: int) -> list[tuple[str, bool]]:
+            """Every (url prefix, is behind auth) under which a route at *path_below* on
+            *router* is reachable. A parent's auth ``.use()`` guards the route when it was
+            registered before the mount and its pattern covers the route's path as the
+            parent sees it (the mount prefix joined to the path below)."""
             mounts = mounted_at.get(router)
             if not mounts or depth >= self._MAX_MOUNT_DEPTH:
                 return [("", False)]
             found: list[tuple[str, bool]] = []
             for parent, prefix, position, mount_guarded in mounts:
+                path_at_parent = join(prefix, path_below)
                 guarded_here = mount_guarded or any(
-                    use_position < position and covers(pattern, prefix)
+                    use_position < position and covers(pattern, path_at_parent)
                     for use_position, pattern in auth_uses.get(parent, [])
                 )
-                for parent_prefix, parent_guarded in chains(parent, depth + 1):
+                for parent_prefix, parent_guarded in chains(parent, path_at_parent, depth + 1):
                     found.append((join(parent_prefix, prefix), parent_guarded or guarded_here))
             return found
 
@@ -1024,11 +1028,11 @@ class IngestionPipeline:
         for router, routes in routes_by_router.items():
             pf = pf_by_path[router[0]]
             mounted = router in mounted_at
-            reachable = sorted(chains(router, 0)) if mounted else [("", False)]
-            prefix = reachable[0][0]
-            chain_guarded = mounted and all(is_guarded for _, is_guarded in reachable)
             own_uses = auth_uses.get(router, [])
             for route in routes:
+                reachable = sorted(chains(router, route.path, 0)) if mounted else [("", False)]
+                prefix = reachable[0][0]
+                chain_guarded = mounted and all(is_guarded for _, is_guarded in reachable)
                 guarded = (
                     chain_guarded
                     or any(
@@ -1132,6 +1136,8 @@ class IngestionPipeline:
         self._file_entities.setdefault(var.file_path, {}).setdefault(var.name, var_id)
         if var.is_exported:
             self._exported_file_entities.setdefault(var.file_path, {}).setdefault(var.name, var_id)
+        if var.auth_guard:
+            self._auth_guard_ids.add(var_id)
 
         batch.add_node(
             "Variable",

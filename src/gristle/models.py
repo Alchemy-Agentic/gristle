@@ -304,6 +304,9 @@ class ParsedVariable:
     is_exported: bool = False
     # RHS shape hint: object / array / call / new / literal / reference / function
     value_kind: str = ""
+    # A middleware built by a wrapper call whose function argument is an auth check:
+    # `const mw = createMiddleware(async (c, next) => { ...401... })` (JS/TS only).
+    auth_guard: bool = False
 
 
 @dataclass(slots=True)

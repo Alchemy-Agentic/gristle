@@ -20,6 +20,7 @@ pattern that a real application was measured to get wrong:
 | A 401 that is not authentication (wrong password in the body) | `src/routes/session.ts` |
 | Middleware named auth that lets everyone through | `src/routes/feed.ts` |
 | A real test whose file name starts with `test-` | `scripts/test-smoke.ts` |
+| Auth applied in a loop over paths, by middleware built with `createMiddleware(...)` | `src/app.ts`, `src/routes/legacy.ts` |
 
 The expected answers are in `evals/truth/hono-fixture.toml`. Change a file here and
 its entry there together.
