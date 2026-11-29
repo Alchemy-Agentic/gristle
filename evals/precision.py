@@ -194,13 +194,25 @@ def check_dead_exports(graph: GraphClient, entry: dict[str, Any]) -> list[CheckR
     return [compare("dead exports", "repository", dead, reported & listed, entry.get("known_gap"))]
 
 
+def _cycle_key(files: list[str]) -> str:
+    """A cycle in import order, starting from its smallest path so it reads the same
+    from any start: ``a -> b -> c`` for a→b→c→a. Order matters: a→c→b→a is a
+    different cycle over the same files."""
+    ring = files[:-1] if len(files) > 1 and files[0] == files[-1] else files
+    start = ring.index(min(ring))
+    return " -> ".join(ring[start:] + ring[:start])
+
+
 def check_cycles(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
-    """The exact set of import cycles, each written as its files sorted and joined
-    with `` + `` (``"src/a.ts + src/b.ts"``), so a cycle reads the same from any start."""
+    """The exact set of import cycles, each written as :func:`_cycle_key` writes it.
+    A cycle reported more than once also counts as an extra answer."""
     from gristle.query.engine import QueryEngine
 
     found = QueryEngine(graph).detect_import_cycles().get("cycles", [])
-    got = [" + ".join(sorted(set(c["files"]))) for c in found]
+    got: list[str] = []
+    for cycle in found:
+        key = _cycle_key(cycle["files"])
+        got.append(f"{key} (reported again)" if key in got else key)
     return [compare("cycles", "repository", entry["expected"], got, entry.get("known_gap"))]
 
 

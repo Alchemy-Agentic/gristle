@@ -340,6 +340,22 @@ class TestDescribeGristleGraphs:
         repo.close()
         assert self._describe_one(tmp_path, "")["stale"] is None
 
+    def test_a_tracked_subfolder_reads_its_repository_commit(self, tmp_path):
+        repo, _ = self._git_repo(tmp_path)
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "b.txt").write_text("b\n", encoding="utf-8")
+        repo.index.add(["pkg/b.txt"])
+        sha = repo.index.commit("pkg").hexsha
+        repo.close()
+        assert GraphClient.head_commit(str(tmp_path / "pkg")) == sha
+
+    def test_an_untracked_folder_inside_a_repository_has_no_commit(self, tmp_path):
+        repo, _ = self._git_repo(tmp_path)
+        repo.close()
+        (tmp_path / "scratch" / "app").mkdir(parents=True)
+        (tmp_path / "scratch" / "app" / "main.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        assert GraphClient.head_commit(str(tmp_path / "scratch" / "app")) is None
+
 
 # ------------------------------------------------------------------
 # execute

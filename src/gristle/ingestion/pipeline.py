@@ -130,6 +130,9 @@ class IngestionPipeline:
         self._init_reexport_entities: dict[str, dict[str, str]] = {}
         # Parsed files by path (for re-export resolution)
         self._parsed_files_by_path: dict[str, ParsedFile] = {}
+        # route_id -> has_auth from the route's own file, before mount resolution adds
+        # what it inherits; the watcher resets routes to it before re-resolving mounts
+        self._route_own_auth: dict[str, bool] = {}
         # Inheritance chain: class_id -> [base_class_ids] (populated after Phase 2)
         self._class_bases: dict[str, list[str]] = {}
         # class_id -> {method_name -> func_id} for MRO-aware method resolution
@@ -227,6 +230,7 @@ class IngestionPipeline:
         self._file_external_imports.clear()
         self._init_reexport_entities.clear()
         self._parsed_files_by_path.clear()
+        self._route_own_auth.clear()
         self._class_bases.clear()
         self._class_methods.clear()
         self._class_field_types.clear()
@@ -499,8 +503,9 @@ class IngestionPipeline:
         self._purge_maps_for_file(relative_path)
 
         if not os.path.exists(abs_path):
-            # File was deleted — we're done after cleanup
+            # File was deleted. Its mounts and auth may have applied to routes elsewhere.
             logger.info("Deleted from graph: %s", relative_path)
+            self._refresh_router_mounts()
             return result
 
         # 2. Re-parse
@@ -508,10 +513,12 @@ class IngestionPipeline:
             content = read_text_file(abs_path)
         except OSError as e:
             logger.warning("Cannot read %s for update: %s", relative_path, e)
+            self._refresh_router_mounts()
             return result
 
         parsed = self.registry.parse_file(relative_path, content)
         if parsed is None:
+            self._refresh_router_mounts()
             return result
 
         # 3. Rebuild file nodes (populates maps for this file)
@@ -545,6 +552,8 @@ class IngestionPipeline:
         file_id = f"file::{parsed.path}"
         file_dir = parsed.path.replace("\\", "/")
         file_dir = file_dir.rsplit("/", 1)[0] if "/" in file_dir else ""
+        # target -> whether every import of it is `import type` (as _resolve_imports marks it)
+        import_targets: dict[str, bool] = {}
         for imp in parsed.imports:
             target_id = self._resolve_single_import(
                 imp,
@@ -557,8 +566,10 @@ class IngestionPipeline:
                 self._source_roots,
             )
             if target_id and target_id != file_id:
-                self.graph.merge_relationship(file_id, target_id, "IMPORTS")
-                result.relationships_created += 1
+                import_targets[target_id] = import_targets.get(target_id, True) and imp.is_type_only
+        for target_id, type_only in import_targets.items():
+            self.graph.merge_relationship(file_id, target_id, "IMPORTS", {"type_only": type_only})
+            result.relationships_created += 1
 
         # ACCEPTS / RETURNS: this file's functions to the types they take and return
         self._resolve_type_edges([parsed], batch)
@@ -575,13 +586,7 @@ class IngestionPipeline:
         # Put back the edges other files hold into this file's entities.
         self._restore_incoming_edges(parsed, incoming, result)
 
-        # The rebuilt Route nodes carry only the path and auth their own file gives
-        # them. Their full URL and the auth they inherit from where their router is
-        # mounted (often another file) come from mount resolution, which also depends
-        # on this file's middleware for routes elsewhere, so re-run it over all files.
-        all_parsed = list(self._parsed_files_by_path.values())
-        if any(pf.routes for pf in all_parsed):
-            self._resolve_router_mounts(all_parsed)
+        self._refresh_router_mounts()
 
         logger.info(
             "Updated %s: %d nodes, %d rels",
@@ -591,8 +596,34 @@ class IngestionPipeline:
         )
         return result
 
+    def _refresh_router_mounts(self) -> None:
+        """Re-resolve router mounts after an incremental update.
+
+        A route's full URL and the auth it inherits come from where its router is
+        mounted, often another file, and mount resolution only ever adds auth. So
+        every route is first reset to what its own file gives it; otherwise removing
+        an auth ``.use()`` or a mount would leave routes in other files authenticated
+        or prefixed until the next full ingest.
+        """
+        items = [{"id": rid, "has_auth": own} for rid, own in self._route_own_auth.items()]
+        for i in range(0, len(items), self._batch_size):
+            self.graph.execute(
+                "UNWIND $items AS item MATCH (r:Route) WHERE r.id = item.id "
+                "SET r.has_auth = item.has_auth, r.full_path = r.path",
+                {"items": items[i : i + self._batch_size]},
+            )
+        all_parsed = list(self._parsed_files_by_path.values())
+        if any(pf.routes for pf in all_parsed):
+            self._resolve_router_mounts(all_parsed)
+
     def _purge_maps_for_file(self, file_path: str) -> None:
         """Remove a file's entries from in-memory resolution maps."""
+        # A deleted file must stop taking part in cross-file resolution (router mounts).
+        self._parsed_files_by_path.pop(file_path, None)
+        route_prefix = f"route::{file_path}::"
+        for route_id in [rid for rid in self._route_own_auth if rid.startswith(route_prefix)]:
+            del self._route_own_auth[route_id]
+
         # Remove entities defined in this file
         old_entities = self._file_entities.pop(file_path, {})
         self._exported_file_entities.pop(file_path, None)
@@ -919,6 +950,7 @@ class IngestionPipeline:
             handler_id = self._id_map.get(scoped)
 
         has_auth = self._detect_route_auth(route, handler_id)
+        self._route_own_auth[route_id] = has_auth
 
         batch.add_node(
             "Route",

@@ -1302,6 +1302,7 @@ class TestMCPRepos:
         assert by_id["alpha"]["loaded"] is True
         assert by_id["stale"]["loaded"] is False
         assert by_id["alpha"]["repo_path"] == "D:/projects/alpha"
+        assert by_id["alpha"]["watching"] is False
 
     @pytest.mark.asyncio
     async def test_unreachable_falkordb_reports_error(self):
@@ -1334,6 +1335,22 @@ class TestAmbiguousAndMissingNames:
         result = await gristle_explore(entity="parse")
         assert result["ambiguous_matches"] == ["src/a.ts::parse", "src/b.ts::parse"]
         assert "src/a.ts::parse" in result["ambiguity_note"]
+
+    @pytest.mark.asyncio
+    async def test_explore_flags_a_shared_class_name(self):
+        import gristle.mcp.server as srv
+        from gristle.mcp.server import gristle_explore
+
+        engine = _mock_engine()
+        engine.get_function_context.return_value = None
+        engine.get_class_structure.return_value = {"name": "Config", "qualified_name": "src/a.ts::Config"}
+        engine.get_docs_for_entity.return_value = []
+        engine.name_matches.return_value = ["src/a.ts::Config", "src/b.ts::Config"]
+        srv._engines["r1"] = engine
+
+        result = await gristle_explore(entity="Config")
+        assert result["type"] == "class"
+        assert "This answer is for src/a.ts::Config" in result["ambiguity_note"]
 
     @pytest.mark.asyncio
     async def test_a_unique_name_adds_nothing(self):

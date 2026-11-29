@@ -3257,8 +3257,8 @@ class QueryEngine:
         Returns cycles as file path lists, grouped by length.
         Cycles are deduplicated (a→b→a is same as b→a→b). An import edge made only of
         type imports (``IMPORTS.type_only``) is erased at compile time and cannot take
-        part in a runtime cycle, so it is not followed; an edge without the flag (older
-        graphs, the incremental watcher) is.
+        part in a runtime cycle, so it is not followed; an edge without the flag (a graph
+        ingested before schema 12) is.
         """
         # Variable-length bounds CANNOT be query parameters in FalkorDB, so the
         # validated int is string-interpolated (not passed via params).

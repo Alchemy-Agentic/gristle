@@ -571,7 +571,7 @@ async def gristle_explore(
         docs = engine.get_docs_for_entity(entity)
         if docs:
             cls["referenced_in_docs"] = docs
-        return {"type": "class", **cls}
+        return {"type": "class", **cls, **_ambiguity(engine, entity, shown=cls.get("qualified_name"))}
 
     # Try file path
     overview = engine.get_file_overview(entity)
@@ -1193,7 +1193,13 @@ async def gristle_repos() -> dict:
     HEAD the graph was built from), current_commit (the checkout's HEAD now), and
     stale: true when they differ, so re-ingest before trusting impact answers;
     null when either is unknown. Uncommitted edits do not count as stale.
+    watching: whether this server's file watcher is updating the graph. The
+    commits come from the last full ingest, so a watched graph reads stale after
+    a commit even though the watcher applied each edit; the watcher does not
+    rebuild everything (see gristle_watch), so re-ingest when you need all of it.
     """
+    from gristle.ingestion.watcher import is_watching
+
     try:
         probe = GraphClient(
             host=settings.falkordb_host,
@@ -1204,7 +1210,10 @@ async def gristle_repos() -> dict:
         return {"error": "Cannot reach FalkorDB. Start it and try again."}
 
     loaded_graphs = {engine.graph.graph_name for engine in _engines.values()}
-    repos = [{**entry, "loaded": entry["graph"] in loaded_graphs} for entry in probe.describe_gristle_graphs()]
+    repos = [
+        {**entry, "loaded": entry["graph"] in loaded_graphs, "watching": is_watching(entry["repo_id"])}
+        for entry in probe.describe_gristle_graphs()
+    ]
     return {"repos": repos, "count": len(repos)}
 
 

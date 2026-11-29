@@ -691,7 +691,8 @@ the cleanup companion to `gristle_drop`.
       "current_commit": "3f9c2a1e...",
       "stale": false,
       "nodes": 87332,
-      "loaded": true
+      "loaded": true,
+      "watching": false
     }
   ],
   "count": 1
@@ -704,7 +705,11 @@ re-ingest or drop). `ingested_commit` is the git `HEAD` the graph was built from
 `current_commit` the checkout's `HEAD` now, and `stale` is `true` when they differ:
 re-ingest before trusting impact answers. `stale` is `null` when either commit is
 unknown (no git, a path not on this machine, a graph ingested before commits were
-recorded); uncommitted edits are not detected. Same data from the terminal:
+recorded); uncommitted edits are not detected. A folder that is not itself in git
+but sits inside another repository reads `null`, not that repository's commit.
+`watching` is true while this server's file watcher updates the graph: the commits
+come from the last full ingest, so a watched graph reads stale after a commit even
+though each edit was applied. Same data from the terminal:
 `gristle repos`, then `gristle drop <repo_id>`.
 
 ---

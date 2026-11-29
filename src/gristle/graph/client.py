@@ -358,13 +358,22 @@ class GraphClient:
     def head_commit(repo_path: str | None) -> str | None:
         """The commit checked out at *repo_path* (its git ``HEAD``), or None when the
         path is missing or not inside a git repository. Uncommitted edits are not
-        reflected: two checkouts of the same commit read the same."""
+        reflected: two checkouts of the same commit read the same.
+
+        A subfolder of a repository (one package of a monorepo) reads that
+        repository's HEAD, but only when the repository tracks files in it: an
+        unversioned folder that merely sits inside another repository (a home
+        directory kept in git) has no commit of its own."""
         if not repo_path or not Path(repo_path).is_dir():
             return None
         try:
             from git import Repo
 
             with Repo(repo_path, search_parent_directories=True) as repo:
+                root = Path(str(repo.working_tree_dir)).resolve()
+                target = Path(repo_path).resolve()
+                if target != root and not repo.git.ls_files("--", target.relative_to(root).as_posix()):
+                    return None
                 return str(repo.head.commit.hexsha)
         except Exception:  # not a repository, an unborn branch, or an unreadable .git
             return None

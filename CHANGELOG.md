@@ -138,7 +138,8 @@ type-only import flag and the ingested commit below.)
 - **Editing a router file no longer drops its routes' prefix and inherited auth.** The watcher
   rebuilt the file's `Route` nodes with only their own path and auth, so a sub-router's routes
   showed as `/stream` and unauthenticated until the next full ingest. Router mounts are now
-  re-resolved after each incremental update.
+  re-resolved after each incremental update, from each route's own values, so removing a
+  mount or an auth `.use()` (or deleting the file that held it) also takes effect.
 - **Import cycles no longer count `import type`.** A cycle whose back edge is only type imports
   is erased by the compiler and is not a runtime cycle; `gristle_cycles` reported it.
 - **A name that matches nothing is an error, and a shared name is flagged.** `gristle_tests`
@@ -165,7 +166,8 @@ type-only import flag and the ingested commit below.)
 - `Snapshot.commit_sha` — the git `HEAD` the graph was ingested from. `gristle_repos` (and
   `gristle repos`) now report `ingested_commit`, `current_commit`, and `stale` (true when the
   checkout has moved to another commit; null when either is unknown). Uncommitted edits are not
-  detected.
+  detected. `gristle_repos` also reports `watching`, since a watched graph reads stale after a
+  commit even though the watcher applied each edit.
 - Ingest results name the source files skipped for exceeding `GRISTLE_MAX_FILE_SIZE_BYTES`
   (`files_too_large`, capped at 20, with `files_too_large_count`), so a caller knows the graph
   is missing them. They are also logged as a warning.
