@@ -27,6 +27,20 @@ class TestWalker:
         for f in files:
             assert "\\" not in f.relative_path
 
+    def test_oversized_source_files_are_skipped_and_named(self, tmp_path: Path, monkeypatch):
+        """A file over the size limit is left out, and named so the caller can say so;
+        a large file of an unsupported type is not listed."""
+        from gristle.config import settings
+
+        monkeypatch.setattr(settings, "max_file_size_bytes", 100)
+        (tmp_path / "big.ts").write_text("export const x = 1;\n" * 20, encoding="utf-8")
+        (tmp_path / "small.ts").write_text("export const y = 2;\n", encoding="utf-8")
+        (tmp_path / "big.png").write_bytes(b"\x89PNG" + b"\0" * 500)
+        too_large: list[str] = []
+        paths = {f.relative_path for f in walk_repo(tmp_path, frozenset({"ts"}), too_large=too_large)}
+        assert paths == {"small.ts"}
+        assert too_large == ["big.ts"]
+
     def test_utf16_source_file_is_not_skipped_as_binary(self, tmp_path: Path):
         # UTF-16 text is full of NUL bytes but is source, not binary (e.g. a Supabase
         # types file generated via a PowerShell redirect). It must be walked, not

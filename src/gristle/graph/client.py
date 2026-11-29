@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from falkordb import FalkorDB
@@ -114,9 +115,13 @@ class GraphClient:
         """Describe every ``gristle_*`` graph on the server: identity + freshness.
 
         Reads each graph's most recent ingest Snapshot for its source
-        ``repo_path`` and ``captured_at``, plus a node count — enough to tell
-        which repository a graph belongs to and whether it's stale, so orphaned
-        graphs (deleted checkouts, old worktrees) can be identified and dropped.
+        ``repo_path``, ``captured_at`` and ``ingested_commit``, plus a node count —
+        enough to tell which repository a graph belongs to and whether it's stale,
+        so orphaned graphs (deleted checkouts, old worktrees) can be identified and
+        dropped. ``stale`` is True when the checkout at ``repo_path`` is now at a
+        different commit than the one ingested, False when it is the same, and None
+        when either is unknown (no git, a path on another machine, a graph ingested
+        before commits were recorded). Uncommitted edits are not detected.
         Fields are None for graphs that predate snapshots or can't be read; one
         unreadable graph never hides the rest.
         """
@@ -127,21 +132,29 @@ class GraphClient:
                 "graph": gname,
                 "repo_path": None,
                 "last_ingested_at": None,
+                "ingested_commit": None,
+                "current_commit": None,
+                "stale": None,
                 "nodes": None,
             }
             try:
                 g = self._db.select_graph(gname)
                 snap = g.query(
-                    "MATCH (s:Snapshot) RETURN s.repo_path, s.captured_at ORDER BY s.captured_at DESC LIMIT 1"
+                    "MATCH (s:Snapshot) RETURN s.repo_path, s.captured_at, s.commit_sha "
+                    "ORDER BY s.captured_at DESC LIMIT 1"
                 ).result_set
                 if snap:
                     entry["repo_path"] = snap[0][0] or None
                     entry["last_ingested_at"] = snap[0][1]
+                    entry["ingested_commit"] = snap[0][2] or None
                 count = g.query("MATCH (n) RETURN count(n)").result_set
                 if count:
                     entry["nodes"] = count[0][0]
             except Exception:
                 logger.debug("Could not read metadata for graph %s", gname, exc_info=True)
+            entry["current_commit"] = self.head_commit(entry["repo_path"])
+            if entry["ingested_commit"] and entry["current_commit"]:
+                entry["stale"] = entry["ingested_commit"] != entry["current_commit"]
             entries.append(entry)
         return entries
 
@@ -340,6 +353,21 @@ class GraphClient:
     def repo_id_from_path(repo_path: str) -> str:
         """Derive a stable repo_id from a filesystem path."""
         return hashlib.sha256(repo_path.encode()).hexdigest()[:12]
+
+    @staticmethod
+    def head_commit(repo_path: str | None) -> str | None:
+        """The commit checked out at *repo_path* (its git ``HEAD``), or None when the
+        path is missing or not inside a git repository. Uncommitted edits are not
+        reflected: two checkouts of the same commit read the same."""
+        if not repo_path or not Path(repo_path).is_dir():
+            return None
+        try:
+            from git import Repo
+
+            with Repo(repo_path, search_parent_directories=True) as repo:
+                return str(repo.head.commit.hexsha)
+        except Exception:  # not a repository, an unborn branch, or an unreadable .git
+            return None
 
     @staticmethod
     def canonical_repo_path(repo_path: str) -> str:

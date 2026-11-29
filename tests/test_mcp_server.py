@@ -1314,3 +1314,62 @@ class TestMCPRepos:
         with patch("gristle.mcp.server.GraphClient", side_effect=RedisConnectionError("down")):
             result = await gristle_repos()
         assert "error" in result
+
+
+class TestAmbiguousAndMissingNames:
+    """A bare name several entities share is flagged, and a name nothing has is an
+    error rather than an empty answer."""
+
+    @pytest.mark.asyncio
+    async def test_explore_says_which_namesake_it_shows(self):
+        import gristle.mcp.server as srv
+        from gristle.mcp.server import gristle_explore
+
+        engine = _mock_engine()
+        engine.get_function_context.return_value = {"name": "parse", "qualified_name": "src/a.ts::parse"}
+        engine.get_docs_for_entity.return_value = []
+        engine.name_matches.return_value = ["src/a.ts::parse", "src/b.ts::parse"]
+        srv._engines["r1"] = engine
+
+        result = await gristle_explore(entity="parse")
+        assert result["ambiguous_matches"] == ["src/a.ts::parse", "src/b.ts::parse"]
+        assert "src/a.ts::parse" in result["ambiguity_note"]
+
+    @pytest.mark.asyncio
+    async def test_a_unique_name_adds_nothing(self):
+        import gristle.mcp.server as srv
+        from gristle.mcp.server import gristle_impact
+
+        engine = _mock_engine()
+        engine.impact_analysis.return_value = {"entity": "parse", "direct_callers": []}
+        engine.name_matches.return_value = ["src/a.ts::parse"]
+        srv._engines["r1"] = engine
+
+        result = await gristle_impact(entity_name="parse")
+        assert "ambiguous_matches" not in result
+
+    @pytest.mark.asyncio
+    async def test_tests_for_a_name_that_does_not_exist_is_an_error(self):
+        import gristle.mcp.server as srv
+        from gristle.mcp.server import gristle_tests
+
+        engine = _mock_engine()
+        engine.get_tests_for_entity.return_value = []
+        engine.name_matches.return_value = []
+        srv._engines["r1"] = engine
+
+        result = await gristle_tests(entity="prase", mode="find")
+        assert "No function or class named 'prase'" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_no_tests_for_a_real_function_is_a_note(self):
+        import gristle.mcp.server as srv
+        from gristle.mcp.server import gristle_tests
+
+        engine = _mock_engine()
+        engine.get_tests_for_entity.return_value = []
+        engine.name_matches.return_value = ["src/a.ts::parse"]
+        srv._engines["r1"] = engine
+
+        result = await gristle_tests(entity="parse", mode="find")
+        assert result == {"note": "No tests found that exercise 'parse'."}

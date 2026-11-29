@@ -883,6 +883,17 @@ class TestImportEdgeNames:
         used = _make_import("./utils", imported_names=["helperA"], is_relative=True)
         assert self._edge([passed, used])["reexports"] == []
 
+    def test_an_edge_of_only_type_imports_is_type_only(self):
+        type_imp = _make_import("./utils", imported_names=["Shape"], is_relative=True)
+        type_imp.is_type_only = True
+        assert self._edge([type_imp])["type_only"] is True
+
+    def test_one_runtime_import_makes_the_edge_runtime(self):
+        type_imp = _make_import("./utils", imported_names=["Shape"], is_relative=True)
+        type_imp.is_type_only = True
+        value_imp = _make_import("./utils", imported_names=["helperA"], is_relative=True)
+        assert self._edge([type_imp, value_imp])["type_only"] is False
+
 
 class TestDependencyUsageEdges:
     """USES_DEPENDENCY edges should link functions to external packages."""

@@ -52,7 +52,10 @@ logger = logging.getLogger(__name__)
 # 401/403); Route.has_auth now honors middleware that resolves to such a function, a
 # handler that is one, Express `.use()` mounts, and `optional` auth names; CALLS edges
 # with resolution "dispatch" for calls through a dispatch table.
-GRAPH_SCHEMA_VERSION = 11
+# 12 = IMPORTS edges carry `type_only` (every import between the two files is
+# `import type`), which import-cycle detection skips; Snapshot nodes carry `commit_sha`
+# (the git HEAD ingested), which gristle_repos compares to report a stale graph.
+GRAPH_SCHEMA_VERSION = 12
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).

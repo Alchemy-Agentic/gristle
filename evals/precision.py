@@ -194,6 +194,16 @@ def check_dead_exports(graph: GraphClient, entry: dict[str, Any]) -> list[CheckR
     return [compare("dead exports", "repository", dead, reported & listed, entry.get("known_gap"))]
 
 
+def check_cycles(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of import cycles, each written as its files sorted and joined
+    with `` + `` (``"src/a.ts + src/b.ts"``), so a cycle reads the same from any start."""
+    from gristle.query.engine import QueryEngine
+
+    found = QueryEngine(graph).detect_import_cycles().get("cycles", [])
+    got = [" + ".join(sorted(set(c["files"]))) for c in found]
+    return [compare("cycles", "repository", entry["expected"], got, entry.get("known_gap"))]
+
+
 def check_tests_for(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
     """Test files linked to one function through TESTS_FUNCTION edges."""
     rows = _rows(
@@ -262,6 +272,7 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "routes": check_routes,
     "unauthenticated": check_unauthenticated,
     "dead_exports": check_dead_exports,
+    "cycles": check_cycles,
     "tests_for": check_tests_for,
     "test_files": check_test_files,
     "imports": check_imports,

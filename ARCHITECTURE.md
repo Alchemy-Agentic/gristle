@@ -713,7 +713,7 @@ parameters. See [docs/graph-visualization-spec.md](docs/graph-visualization-spec
 - Debounces changes (configurable, default 2s)
 - Deduplicates changes per file
 - Calls `pipeline.update_file()` for each changed file
-- `update_file()` deletes and rebuilds the file's nodes, re-resolves its outgoing `CALLS` / `INHERITS_FROM` / `IMPORTS` / `ACCEPTS` / `RETURNS` / `TESTS` edges, and restores the edges other files hold into it (captured before the delete, merged back by node id, so an entity that was removed or renamed simply gets none). The file's edges to `Dependency` nodes and anything the later phases add (env vars, models, flags, tokens, router mounts) are not rebuilt until the next full ingest.
+- `update_file()` deletes and rebuilds the file's nodes, re-resolves its outgoing `CALLS` / `INHERITS_FROM` / `IMPORTS` / `ACCEPTS` / `RETURNS` / `TESTS` edges, and restores the edges other files hold into it (captured before the delete, merged back by node id, so an entity that was removed or renamed simply gets none). It then re-runs router mount resolution over all files, so routes keep their `full_path` and inherited auth. The file's edges to `Dependency` nodes and anything the later phases add (env vars, models, flags, tokens) are not rebuilt until the next full ingest.
 - State tracked in `_active_watchers` dict, manageable via `gristle_watch` tool
 
 ---

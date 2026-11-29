@@ -25,11 +25,14 @@ class WalkedFile:
 def walk_repo(
     repo_path: str | Path,
     supported_extensions: frozenset[str] | None = None,
+    too_large: list[str] | None = None,
 ) -> list[WalkedFile]:
     """Walk a repository and yield parseable source files.
 
     Respects ``.gitignore``, skips excluded directories, binary files,
-    and files exceeding the configured size limit.
+    and files exceeding the configured size limit. When *too_large* is given, the
+    relative path of every file with a supported extension that was skipped for its
+    size is appended to it, so the caller can say what the graph is missing.
     """
     repo_path = Path(repo_path).resolve()
     gitignore_spec = _load_gitignore(repo_path)
@@ -58,13 +61,6 @@ def walk_repo(
             if _is_gitignored(gitignore_spec, rel_path):
                 continue
 
-            # Skip files that are too large
-            try:
-                if os.path.getsize(abs_path) > settings.max_file_size_bytes:
-                    continue
-            except OSError:
-                continue
-
             # Extract extension
             ext = fname.rsplit(".", 1)[-1] if "." in fname else ""
             if not ext:
@@ -72,6 +68,15 @@ def walk_repo(
 
             # Skip unsupported extensions if a whitelist is provided
             if supported_extensions and ext not in supported_extensions:
+                continue
+
+            # Skip files that are too large
+            try:
+                if os.path.getsize(abs_path) > settings.max_file_size_bytes:
+                    if too_large is not None:
+                        too_large.append(rel_path)
+                    continue
+            except OSError:
                 continue
 
             # Skip likely binary files

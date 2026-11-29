@@ -19,6 +19,7 @@ pattern that a real application was measured to get wrong:
 | Call on another call's result, with and without a declared return type | `src/services/di.ts` (`viaFactory`, `viaUntypedFactory`) |
 | Dispatch through a map | `src/services/dispatch.ts` |
 | Production file named `test-*.ts` | `src/routes/v1/test-gaps.ts` |
+| A runtime import cycle, and a pair whose back edge is `import type` only (no cycle) | `src/cycles/` |
 | Auth that no keyword reveals | `src/routes/ops.ts`, `src/routes/v1/webhooks.ts` |
 | A 401 that is not authentication (wrong password in the body) | `src/routes/session.ts` |
 | Middleware named auth that lets everyone through | `src/routes/feed.ts` |

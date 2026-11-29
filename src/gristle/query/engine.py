@@ -149,6 +149,20 @@ class QueryEngine:
         self.graph = graph
         self.repo_path = repo_path
 
+    def name_matches(self, name: str) -> list[str]:
+        """Qualified names of every function and class *name* refers to (by name or
+        qualified name), sorted. More than one means a bare name is ambiguous; none
+        means nothing by that name exists."""
+        result = self.graph.execute(
+            """
+            MATCH (n)
+            WHERE (n:Function OR n:Class) AND (n.name = $name OR n.qualified_name = $name)
+            RETURN DISTINCT n.qualified_name AS qn
+            """,
+            {"name": name},
+        )
+        return sorted(r["qn"] for r in result.records if r.get("qn"))
+
     # ------------------------------------------------------------------
     # 1. Function context
     # ------------------------------------------------------------------
@@ -3241,14 +3255,17 @@ class QueryEngine:
         """Find all import cycles up to max_length.
 
         Returns cycles as file path lists, grouped by length.
-        Cycles are deduplicated (a→b→a is same as b→a→b).
+        Cycles are deduplicated (a→b→a is same as b→a→b). An import edge made only of
+        type imports (``IMPORTS.type_only``) is erased at compile time and cannot take
+        part in a runtime cycle, so it is not followed; an edge without the flag (older
+        graphs, the incremental watcher) is.
         """
         # Variable-length bounds CANNOT be query parameters in FalkorDB, so the
         # validated int is string-interpolated (not passed via params).
         max_len = max(1, int(max_length))
         query = f"""
         MATCH path = (a:File)-[:IMPORTS*1..{max_len}]->(a)
-        WHERE ALL(r IN relationships(path) WHERE type(r) = 'IMPORTS')
+        WHERE ALL(r IN relationships(path) WHERE type(r) = 'IMPORTS' AND coalesce(r.type_only, false) = false)
         WITH [n IN nodes(path) | n.path] AS cycle_files,
              length(path) AS cycle_length
         RETURN cycle_files, cycle_length

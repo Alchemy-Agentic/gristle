@@ -237,6 +237,7 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
         "repo_id": rid,
         "files_processed": result.files_processed,
         "files_skipped": result.files_skipped,
+        **_too_large_report(result.files_too_large),
         "docs_processed": result.docs_processed,
         "nodes_created": result.nodes_created,
         "relationships_created": result.relationships_created,
@@ -255,6 +256,42 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
         "duration_ms": duration_ms,
         "errors": result.errors[:10] if result.errors else [],
     }
+
+
+def _ambiguity(engine: QueryEngine, name: str, shown: str | None = None, cap: int = 10) -> dict[str, Any]:
+    """Flag a bare name that several functions or classes share, so the answer is not
+    taken as being about the one the caller meant. *shown* is the qualified name the
+    answer describes, when the tool picked one. Empty when the name is unique."""
+    matches = engine.name_matches(name)
+    if len(matches) < 2:
+        return {}
+    which = f"This answer is for {shown}." if shown else "This answer may combine them."
+    report: dict[str, Any] = {
+        "ambiguous_matches": matches[:cap],
+        "ambiguity_note": (
+            f"{len(matches)} functions or classes are named '{name}'. {which} "
+            "Pass a qualified name (path::Name) to pick one."
+        ),
+    }
+    if len(matches) > cap:
+        report["ambiguous_matches_omitted"] = len(matches) - cap
+    return report
+
+
+def _too_large_report(paths: list[str], cap: int = 20) -> dict[str, Any]:
+    """Name the source files an ingest left out for their size, so a caller knows the
+    graph is missing them (a 600 KB generated client, a bundled vendor file). Empty
+    when nothing was skipped."""
+    if not paths:
+        return {}
+    report: dict[str, Any] = {
+        "files_too_large": paths[:cap],
+        "files_too_large_count": len(paths),
+        "max_file_size_bytes": settings.max_file_size_bytes,
+    }
+    if len(paths) > cap:
+        report["files_too_large_omitted"] = len(paths) - cap
+    return report
 
 
 _FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}([0-9a-fA-F]{24})?")
@@ -413,6 +450,7 @@ async def gristle_ingest_github(
             "schema_version": GRAPH_SCHEMA_VERSION,
             "files_processed": result.files_processed,
             "files_skipped": result.files_skipped,
+            **_too_large_report(result.files_too_large),
             "docs_processed": result.docs_processed,
             "nodes_created": result.nodes_created,
             "relationships_created": result.relationships_created,
@@ -525,7 +563,7 @@ async def gristle_explore(
         docs = engine.get_docs_for_entity(entity)
         if docs:
             ctx["referenced_in_docs"] = docs
-        return {"type": "function", **ctx}
+        return {"type": "function", **ctx, **_ambiguity(engine, entity, shown=ctx.get("qualified_name"))}
 
     # Try class
     cls = engine.get_class_structure(entity)
@@ -584,7 +622,7 @@ async def gristle_impact(
     if result is None:
         return {"error": f"Entity '{entity_name}' not found."}
 
-    return result
+    return {**result, **_ambiguity(engine, entity_name)}
 
 
 @mcp.tool()
@@ -616,7 +654,7 @@ async def gristle_impact_score(
     if result is None:
         return {"error": f"Entity '{entity_name}' not found."}
 
-    return result
+    return {**result, **_ambiguity(engine, entity_name)}
 
 
 @mcp.tool()
@@ -893,8 +931,11 @@ async def gristle_tests(
             return {"error": "Entity name required for 'find' mode."}
         results = engine.get_tests_for_entity(entity)
         if not results:
-            return {"note": f"No tests found that exercise '{entity}'."}
-        return {"entity": entity, "count": len(results), "tests": results}
+            # "No tests" and "no such function" must not look the same.
+            if not engine.name_matches(entity):
+                return {"error": f"No function or class named '{entity}'. Check the name with gristle_search."}
+            return {"note": f"No tests found that exercise '{entity}'.", **_ambiguity(engine, entity)}
+        return {"entity": entity, "count": len(results), "tests": results, **_ambiguity(engine, entity)}
 
     if mode == "coverage_detail":
         if not entity:
@@ -1148,7 +1189,10 @@ async def gristle_repos() -> dict:
 
     Returns, per graph: repo_id, graph name, repo_path + last_ingested_at (from
     the graph's own ingest snapshot; null if it predates snapshots), node count,
-    and whether it's loaded in this server process.
+    and whether it's loaded in this server process. Also ingested_commit (the git
+    HEAD the graph was built from), current_commit (the checkout's HEAD now), and
+    stale: true when they differ, so re-ingest before trusting impact answers;
+    null when either is unknown. Uncommitted edits do not count as stale.
     """
     try:
         probe = GraphClient(

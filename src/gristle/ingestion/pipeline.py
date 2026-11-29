@@ -45,6 +45,8 @@ class IngestionResult:
     repo_path: str
     files_processed: int = 0
     files_skipped: int = 0
+    # Source files left out of the graph because they exceed max_file_size_bytes
+    files_too_large: list[str] = field(default_factory=list)
     docs_processed: int = 0
     nodes_created: int = 0
     relationships_created: int = 0
@@ -195,6 +197,11 @@ class IngestionPipeline:
             check = self.graph.execute("MATCH (n) RETURN count(n) AS c")
             if check.records and check.records[0]["c"] > 0:
                 previous_snapshot = self._capture_snapshot()
+                # The commit the existing graph was built from, not the one about to be.
+                last = self.graph.execute(
+                    "MATCH (s:Snapshot) RETURN s.commit_sha AS c ORDER BY s.captured_at DESC LIMIT 1"
+                ).records
+                previous_snapshot["commit_sha"] = (last[0]["c"] if last else None) or ""
         except Exception:
             pass  # No previous graph — first ingestion
 
@@ -245,8 +252,17 @@ class IngestionPipeline:
         # Walk and collect source files (include .prisma/.sql for schema extraction,
         # .css for design-token extraction)
         schema_extensions = frozenset({"prisma", "sql", "css"})
-        files = walk_repo(repo_path, self.registry.supported_extensions | schema_extensions)
+        files = walk_repo(
+            repo_path, self.registry.supported_extensions | schema_extensions, too_large=result.files_too_large
+        )
         logger.info("Found %d parseable files in %s", len(files), repo_path)
+        if result.files_too_large:
+            logger.warning(
+                "Skipped %d source file(s) over %d bytes; they are not in the graph: %s",
+                len(result.files_too_large),
+                settings.max_file_size_bytes,
+                ", ".join(result.files_too_large[:10]),
+            )
 
         # Phase 1: Parse all files and build nodes
         with Timer() as phase1:
@@ -431,6 +447,10 @@ class IngestionPipeline:
             if previous_snapshot:
                 self._write_snapshot(previous_snapshot)
             current_snapshot = self._capture_snapshot()
+            # What gristle_repos compares against the checkout's HEAD to report staleness.
+            from gristle.graph.client import GraphClient as _GraphClient
+
+            current_snapshot["commit_sha"] = _GraphClient.head_commit(repo_path) or ""
             self._write_snapshot(current_snapshot)
         except Exception:
             logger.debug("Failed to write snapshots", exc_info=True)
@@ -459,12 +479,13 @@ class IngestionPipeline:
 
         Deletes old nodes, re-parses, rebuilds nodes, re-resolves the edges
         going OUT of the updated file (CALLS, INHERITS_FROM, IMPORTS, ACCEPTS,
-        RETURNS, TESTS), and restores the edges other files hold INTO it.
+        RETURNS, TESTS), restores the edges other files hold INTO it, and re-runs
+        router mount resolution (routes' full_path and inherited auth).
         Requires that in-memory maps were populated by a prior full ingestion.
 
         Not rebuilt here, so absent for the file until the next full ingest: its
         edges to Dependency nodes (DEPENDS_ON, USES_DEPENDENCY) and anything the
-        later phases add (env vars, models, flags, tokens, router mounts).
+        later phases add (env vars, models, flags, tokens).
         """
         result = IngestionResult(repo_id=self.graph.repo_id, repo_path=repo_path)
         abs_path = os.path.join(repo_path, relative_path)
@@ -553,6 +574,14 @@ class IngestionPipeline:
 
         # Put back the edges other files hold into this file's entities.
         self._restore_incoming_edges(parsed, incoming, result)
+
+        # The rebuilt Route nodes carry only the path and auth their own file gives
+        # them. Their full URL and the auth they inherit from where their router is
+        # mounted (often another file) come from mount resolution, which also depends
+        # on this file's middleware for routes elsewhere, so re-run it over all files.
+        all_parsed = list(self._parsed_files_by_path.values())
+        if any(pf.routes for pf in all_parsed):
+            self._resolve_router_mounts(all_parsed)
 
         logger.info(
             "Updated %s: %d nodes, %d rels",
@@ -2817,6 +2846,9 @@ class IngestionPipeline:
             # dead-export check can follow a barrel instead of reading `*` as "uses all".
             edge_used: dict[str, set[str]] = {}
             edge_passed: dict[str, set[str]] = {}
+            # Targets reached by at least one import that exists at runtime. An edge made
+            # only of `import type` is erased by the compiler, so it cannot form a cycle.
+            edge_runtime: set[str] = set()
 
             for imp in pf.imports:
                 imp_id = f"import::{pf.path}::{imp.line}"
@@ -2834,6 +2866,8 @@ class IngestionPipeline:
                     edge_names.setdefault(target_id, set()).update(imp.imported_names)
                     split = edge_passed if imp.is_reexport else edge_used
                     split.setdefault(target_id, set()).update(imp.imported_names)
+                    if not imp.is_type_only:
+                        edge_runtime.add(target_id)
                     self._import_resolved[imp_id] = True
                     # Track test file import targets for TESTS_FUNCTION resolution (JS/TS only).
                     # A type-only import is erased at runtime, so it exercises nothing.
@@ -2863,11 +2897,19 @@ class IngestionPipeline:
 
             # One IMPORTS edge per (file, target) carrying the union of imported names,
             # so dead-export detection can ask "was THIS export imported by name?".
-            # `reexports` holds the names the file only re-exports (not also imports).
+            # `reexports` holds the names the file only re-exports (not also imports), and
+            # `type_only` marks an edge made only of type imports.
             for target_id, names in edge_names.items():
                 passed = edge_passed.get(target_id, set()) - edge_used.get(target_id, set())
                 batch.add_merge_relationship(
-                    "IMPORTS", file_id, target_id, {"names": sorted(names), "reexports": sorted(passed)}
+                    "IMPORTS",
+                    file_id,
+                    target_id,
+                    {
+                        "names": sorted(names),
+                        "reexports": sorted(passed),
+                        "type_only": target_id not in edge_runtime,
+                    },
                 )
 
         # Create Dependency nodes — with optional staleness/vulnerability enrichment
@@ -3899,12 +3941,14 @@ class IngestionPipeline:
     def _write_snapshot(self, snapshot: dict[str, Any]) -> None:
         """Write a Snapshot node to the graph and prune old ones."""
         snapshot.setdefault("repo_path", "")
+        snapshot.setdefault("commit_sha", "")
         self.graph.execute(
             """
             CREATE (s:Snapshot {
                 snapshot_id: $snapshot_id,
                 captured_at: $captured_at,
                 repo_path: $repo_path,
+                commit_sha: $commit_sha,
                 file_count: $file_count,
                 function_count: $function_count,
                 class_count: $class_count,

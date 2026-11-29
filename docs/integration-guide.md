@@ -81,7 +81,7 @@ This clones the repo and runs full ingestion in one step.
 | `RAISES` | Function | Class | Function raises/throws a locally-defined exception class (Python `raise`, JS/TS `throw new`). Builtin/library exceptions (no Class node) stay in the function's `raises` property |
 | `CATCHES` | Function | Class | Function catches a locally-defined exception class (Python `except <Type>`). Other caught types stay in the function's `catches` property |
 | `INHERITS_FROM` | Class | Class | Class inheritance |
-| `IMPORTS` | File | File | File-level import dependency. Carries `names` — the union of the symbols the importing file pulls from the target across all its import statements (a barrel `export { X } from './x'` records `X`; `export * from` and `import * as` record `*`). Also carries `reexports` — the names the file only re-exports and does not use itself (`["*"]` for `export * from './x'`), so dead-export detection can follow a barrel instead of reading its `*` as "uses everything". Powers symbol-level dead-export detection; both are absent on edges written by the incremental watcher (treated conservatively as importing everything) |
+| `IMPORTS` | File | File | File-level import dependency. Carries `names` — the union of the symbols the importing file pulls from the target across all its import statements (a barrel `export { X } from './x'` records `X`; `export * from` and `import * as` record `*`). Also carries `reexports` — the names the file only re-exports and does not use itself (`["*"]` for `export * from './x'`), so dead-export detection can follow a barrel instead of reading its `*` as "uses everything". Powers symbol-level dead-export detection; both are absent on edges written by the incremental watcher (treated conservatively as importing everything). `type_only` is true when every import between the two files is `import type`; `gristle_cycles` skips such edges |
 | `TESTS` | File | File | Test file covers production file (it imports a runtime value from it; a type-only import does not count) |
 | `TESTS_FUNCTION` | Function, TestCase | Function | A test exercises a production (or helper) function. The source is a test `Function` **or** a `TestCase` node — inline `it()`/`test()` blocks create no Function node, so their callback's calls are attributed to the `TestCase` directly. `depth` property: `0`=inline test-block call (precise), `1`=direct call from a test function, `2`=one call further (what a test function's or an inline block's direct callee calls), `3`=import-based JS/TS fallback (not through a type-only import). Feeds `Function.tested_by_count`; un-orphans test helpers that are only exercised inside `it()` blocks |
 | `USES_FIXTURE` | Function | Function | Test uses pytest fixture (by parameter name) |
@@ -594,7 +594,7 @@ Dual use: read a codebase's architecture (well-connected vs. a flat pancake with
 
 ### `gristle_cycles(max_length?)`
 
-Detect circular import dependencies. Returns cycle paths as file path lists, grouped by cycle length. Cycles are deduplicated.
+Detect circular import dependencies. Returns cycle paths as file path lists, grouped by cycle length. Cycles are deduplicated. An edge made only of type imports (`IMPORTS.type_only`) is erased at compile time and is not followed.
 
 ---
 
@@ -687,6 +687,9 @@ the cleanup companion to `gristle_drop`.
       "graph": "gristle_a1b2c3d4e5f6",
       "repo_path": "D:/projects/my-app",
       "last_ingested_at": "2026-06-30T10:00:00",
+      "ingested_commit": "3f9c2a1e...",
+      "current_commit": "3f9c2a1e...",
+      "stale": false,
       "nodes": 87332,
       "loaded": true
     }
@@ -697,8 +700,12 @@ the cleanup companion to `gristle_drop`.
 
 `repo_path` / `last_ingested_at` come from each graph's own ingest snapshot
 (`null` for graphs ingested before snapshots existed — those are old and safe to
-re-ingest or drop). Same data from the terminal: `gristle repos`, then
-`gristle drop <repo_id>`.
+re-ingest or drop). `ingested_commit` is the git `HEAD` the graph was built from,
+`current_commit` the checkout's `HEAD` now, and `stale` is `true` when they differ:
+re-ingest before trusting impact answers. `stale` is `null` when either commit is
+unknown (no git, a path not on this machine, a graph ingested before commits were
+recorded); uncommitted edits are not detected. Same data from the terminal:
+`gristle repos`, then `gristle drop <repo_id>`.
 
 ---
 
