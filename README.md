@@ -29,7 +29,7 @@ Gristle serves two consumers equally — **AI coding agents** (via MCP) and the 
 
 Gristle is a **fast, build-free, framework-aware *structural* graph** built with tree-sitter — multiple languages in one queryable graph, exposed natively over MCP for agents. That's its niche, and it's worth being clear about the boundary:
 
-- **Call/import resolution is name- and heuristic-based**, not type-resolved. It's high-coverage and great for navigation and architecture, but it can miss or mis-link edges that a type-aware indexer (SCIP/LSIF, Sourcegraph) would get exactly. Edges are best-effort, not proofs.
+- **Call/import resolution is name- and heuristic-based**, not type-resolved. It's high-coverage and great for navigation and architecture, but it can miss or mis-link edges that a type-aware indexer (SCIP/LSIF, Sourcegraph) would get exactly. Edges are best-effort, not proofs. How often they are right is measured rather than assumed: a precision harness checks callers, routes and their auth, imports, test links, dead exports, models, dependencies, and security findings against hand-verified truth sets on every CI run ([evals/README.md](evals/README.md)).
 - **It is not a dataflow/taint engine** (CodeQL/Glean). It models structural and framework relationships (calls, routes→handlers, code→model, tests→code, deps), not value-level data flow.
 - Coverage is strongest on the supported frameworks below; constructs outside them (and languages without a parser) are simply not represented.
 
@@ -184,11 +184,16 @@ Key tools: `gristle_ingest`, `gristle_explore`, `gristle_impact`, `gristle_impac
 
 ```bash
 pip install -e ".[dev]"
-pytest                    # run tests
-ruff check src/ tests/    # lint
-ruff format src/ tests/   # format
-mypy src/                 # type check
+pytest                           # run tests (mock graph, no FalkorDB needed)
+ruff check src/ tests/ evals/    # lint
+ruff format src/ tests/ evals/   # format
+mypy src/                        # type check
+python -m evals.precision        # precision harness (needs FalkorDB)
 ```
+
+Mock tests cannot tell a correct graph from a wrong one. After changing a parser, call
+resolution, route handling, or a query, run the precision harness too. When you add a
+check, write its expected answer from the source code, never from Gristle's output.
 
 ### Docker
 
@@ -206,6 +211,7 @@ This starts FalkorDB on port 6390 and Gristle on port 8080 with streamable-http 
 |----------|----------|---------|
 | [Integration Guide](docs/integration-guide.md) | AI agents, consuming apps | Graph schema, tool reference, configuration, deployment, workflows |
 | [Architecture](ARCHITECTURE.md) | Contributors | Data models, parsers, ingestion pipeline, call resolution, design decisions |
+| [Precision harness](evals/README.md) | Contributors, evaluators | How graph answers are scored against hand-verified truth sets, known gaps, adding a check |
 | [Changelog](CHANGELOG.md) | Everyone | Version history, what's new, breaking changes |
 | [Audience](docs/audience.md) | Product / positioning | Who Gristle benefits most — personas, use cases, and how that drives the parser roadmap |
 | [Roadmap](docs/future-improvements.md) | Product planning | Upcoming features, prioritization |
