@@ -452,15 +452,23 @@ class IngestionPipeline:
     def update_file(self, repo_path: str, relative_path: str) -> IngestionResult:
         """Re-index a single file (for incremental updates).
 
-        Deletes old nodes, re-parses, rebuilds nodes, and re-resolves
-        cross-file edges (CALLS, IMPORTS, TESTS, USES_DEPENDENCY) for the
-        updated file.  Requires that in-memory maps were populated by a
-        prior full ingestion.
+        Deletes old nodes, re-parses, rebuilds nodes, re-resolves the edges
+        going OUT of the updated file (CALLS, INHERITS_FROM, IMPORTS, ACCEPTS,
+        RETURNS, TESTS), and restores the edges other files hold INTO it.
+        Requires that in-memory maps were populated by a prior full ingestion.
+
+        Not rebuilt here, so absent for the file until the next full ingest: its
+        edges to Dependency nodes (DEPENDS_ON, USES_DEPENDENCY) and anything the
+        later phases add (env vars, models, flags, tokens, router mounts).
         """
         result = IngestionResult(repo_id=self.graph.repo_id, repo_path=repo_path)
         abs_path = os.path.join(repo_path, relative_path)
 
-        # 1. Purge old nodes + in-memory map entries for this file
+        # 1. Purge old nodes + in-memory map entries for this file. Deleting the
+        # nodes also deletes every edge that OTHER files hold into them (their
+        # callers, tests, importers), so those are captured first and put back
+        # once the file's nodes exist again.
+        incoming = self._capture_incoming_edges(relative_path)
         self._delete_file_nodes(relative_path)
         self._purge_maps_for_file(relative_path)
 
@@ -482,6 +490,7 @@ class IngestionPipeline:
 
         # 3. Rebuild file nodes (populates maps for this file)
         self._build_file_graph(parsed, result)
+        self._parsed_files_by_path[parsed.path] = parsed
 
         # 4. Re-resolve cross-file edges for this file
         self._import_cache.pop(relative_path, None)  # invalidate cache
@@ -525,6 +534,9 @@ class IngestionPipeline:
                 self.graph.merge_relationship(file_id, target_id, "IMPORTS")
                 result.relationships_created += 1
 
+        # ACCEPTS / RETURNS: this file's functions to the types they take and return
+        self._resolve_type_edges([parsed], batch)
+
         # TESTS: if this is a test file, create TESTS edges
         if parsed.is_test_file:
             self._resolve_test_edges([parsed], result, batch)
@@ -534,11 +546,8 @@ class IngestionPipeline:
         result.nodes_created += counts["nodes_created"]
         result.relationships_created += counts["relationships_created"]
 
-        # Also re-resolve callers INTO this file from other files
-        # (Other files may call functions defined here — those CALLS edges
-        #  were deleted along with the old nodes and need to be recreated.
-        #  We do this via graph query for efficiency.)
-        self._relink_incoming_calls(parsed, result)
+        # Put back the edges other files hold into this file's entities.
+        self._restore_incoming_edges(parsed, incoming, result)
 
         logger.info(
             "Updated %s: %d nodes, %d rels",
@@ -576,30 +585,83 @@ class IngestionPipeline:
         # Remove test file tracking
         self._test_file_paths.discard(file_path)
 
-    def _relink_incoming_calls(self, parsed: ParsedFile, result: IngestionResult) -> None:
-        """Re-create CALLS edges from OTHER files' functions into this file.
+        # Drop type annotations recorded for this file's functions; the rebuild
+        # re-records the ones that still exist.
+        prefix = f"func::{file_path}::"
+        for recorded in (self._func_return_types, self._func_typed_params):
+            for func_id in [fid for fid in recorded if fid.startswith(prefix)]:
+                del recorded[func_id]
 
-        When a file is re-indexed, its old function nodes (and all edges)
-        are deleted.  Other files' functions may have CALLS edges pointing
-        to the old nodes.  We query the graph for functions in other files
-        that should call entities in this file and recreate those edges.
+    def _capture_incoming_edges(self, file_path: str) -> list[dict[str, Any]]:
+        """Snapshot every edge that points INTO this file's nodes from outside it.
+
+        Taken just before the file's nodes are deleted for an incremental update:
+        ``DETACH DELETE`` removes these edges too, and nothing else can rebuild
+        them without re-resolving every other file in the repo. Covers all edge
+        types at once (CALLS, PASSED_TO, RENDERS, TESTS_FUNCTION, IMPORTS, TESTS,
+        INHERITS_FROM, REFERENCES, GATES, ...), with their properties.
         """
-        # Get all entity names defined in this file
-        file_entities = self._file_entities.get(parsed.path, {})
-        if not file_entities:
-            return
+        edges: list[dict[str, Any]] = []
+        targets = [(label, "file_path") for label in self._FILE_PATH_LABELS] + [("File", "path")]
+        for label, key in targets:
+            found = self.graph.execute(
+                f"MATCH (s)-[r]->(t:{label}) WHERE t.{key} = $fp "
+                "AND coalesce(s.file_path, s.path, '') <> $fp "
+                "RETURN s.id AS from_id, type(r) AS rel_type, properties(r) AS props, t.id AS to_id",
+                {"fp": file_path},
+            )
+            edges.extend(found.records)
+        return edges
 
-        # For each entity, find callers from other files via the graph
-        for _entity_name, _entity_id in file_entities.items():
-            # Check if any function in another file has this entity in their
-            # calls list — but we don't store calls in the graph, only CALLS edges.
-            # Instead, re-check other files' import caches to see if they
-            # import from this file, and if so, invalidate their caches.
-            pass
+    def _restore_incoming_edges(
+        self,
+        parsed: ParsedFile,
+        edges: list[dict[str, Any]],
+        result: IngestionResult,
+    ) -> None:
+        """Re-create the edges captured by :meth:`_capture_incoming_edges`.
 
-        # Invalidate import caches for files that import from this file
-        # (so next time _get_imported_entities is called for them, it
-        # picks up the new node IDs)
+        Node ids are derived from path and qualified name, so an entity that
+        survived the edit has the same id and gets its callers, tests, and
+        importers back; an entity that was removed or renamed has no node to match
+        and its edges are dropped, which is correct. Not re-resolved from source:
+        a caller in another file that only now starts to resolve (a function added
+        here that other files already called) is picked up by the next full ingest.
+
+        Then refreshes the two Function properties derived from incoming edges
+        (``tested_by_count``, ``is_callback``), which the rebuilt nodes reset.
+        """
+        grouped: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
+        for edge in edges:
+            props = edge.get("props") or {}
+            if not edge.get("from_id") or not edge.get("to_id"):
+                continue
+            # One batch per (type, property set): the batch writer takes its
+            # property columns from the first item.
+            key = (edge["rel_type"], tuple(sorted(props)))
+            grouped.setdefault(key, []).append({"from_id": edge["from_id"], "to_id": edge["to_id"], **props})
+        for (rel_type, _props), items in grouped.items():
+            for i in range(0, len(items), self._batch_size):
+                # MERGE: update_file already re-created this file's own outgoing
+                # edges, and an edge between two updated files must not double up.
+                result.relationships_created += self.graph.batch_merge_relationships(
+                    rel_type, items[i : i + self._batch_size]
+                )
+
+        if edges:
+            self.graph.execute(
+                "MATCH (f:Function) WHERE f.file_path = $fp "
+                "OPTIONAL MATCH (t)-[:TESTS_FUNCTION]->(f) "
+                "WITH f, count(DISTINCT t) AS tests SET f.tested_by_count = tests",
+                {"fp": parsed.path},
+            )
+            self.graph.execute(
+                "MATCH ()-[:PASSED_TO]->(f:Function) WHERE f.file_path = $fp SET f.is_callback = true",
+                {"fp": parsed.path},
+            )
+
+        # Other files' cached import maps hold this file's entity ids; drop them so
+        # the next resolution for those files reads the current ones.
         for cached_path in list(self._import_cache.keys()):
             if cached_path != parsed.path:
                 self._import_cache.pop(cached_path, None)
@@ -1688,8 +1750,10 @@ class IngestionPipeline:
         return None
 
     def _resolve_type_edges(self, parsed_files: list[ParsedFile], batch: BatchCollector) -> None:
-        """Create RETURNS and ACCEPTS edges from function type annotations to Class nodes."""
-        pf_by_path = self._parsed_files_by_path
+        """Create RETURNS and ACCEPTS edges from function type annotations to Class nodes,
+        for the functions defined in *parsed_files* (all files on a full ingest, the
+        one changed file on an incremental update)."""
+        pf_by_path = {pf.path: pf for pf in parsed_files}
 
         for func_id, return_type in self._func_return_types.items():
             # Extract file path from func_id to find ParsedFile context
@@ -3500,7 +3564,19 @@ class IngestionPipeline:
         return None
 
     # Labels that carry a file_path property (kept in sync with node builders).
-    _FILE_PATH_LABELS = ("Function", "Class", "Route", "TestCase", "Import", "DocumentSection", "Model")
+    # Every label _build_file_graph creates for a file. A label missing here is
+    # never deleted on update, so each edit would add another copy of its nodes.
+    _FILE_PATH_LABELS = (
+        "Function",
+        "Class",
+        "TypeField",
+        "Variable",
+        "Route",
+        "TestCase",
+        "Import",
+        "DocumentSection",
+        "Model",
+    )
 
     def _delete_file_nodes(self, file_path: str) -> None:
         """Remove all nodes associated with a file (incremental update path).

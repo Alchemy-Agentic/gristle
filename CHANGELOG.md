@@ -55,6 +55,15 @@ re-ingestion on `schema_version` (Ziggy does) will refresh on its next access.
   dependency, in parallel, which spiked ingestion memory to 500+ MB on a monorepo. It now
   fetches the 2 KB `/latest` document.
 - JavaScript files now carry app-level auth middleware paths (only TypeScript did).
+- **Editing a file made everything in it look uncalled and untested** (file watcher /
+  `update_file`). Rebuilding a file's nodes deleted every edge other files held into them, and
+  the step meant to restore them was an empty stub. Incoming edges of every type (callers,
+  tests, importers, renders, doc references) are now captured before the rebuild and merged
+  back, and `tested_by_count` / `is_callback` are refreshed. Also on this path: `TypeField`
+  and `Variable` nodes are deleted before the rebuild (each edit used to add a duplicate set),
+  and the file's `ACCEPTS` / `RETURNS` edges are re-created. Still not rebuilt until the next
+  full ingest: the file's edges to `Dependency` nodes and what the later phases add (env vars,
+  models, flags, tokens, router mounts).
 
 ### Added
 - `Route.full_path` — the route path with the prefixes of the routers it is mounted on

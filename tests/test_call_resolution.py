@@ -3109,3 +3109,50 @@ class TestInstalledDependencyVersions:
 
         versions = self._pipeline(tmp_path)._dependency_versions
         assert versions == {"zod": "^4.0.0", "react": "^18.3.1"}
+
+
+class TestIncomingEdgeRestore:
+    """update_file puts back the edges other files hold into the updated file.
+    (The Cypher itself is exercised against a real database in test_live_incremental.)"""
+
+    def test_edges_are_merged_back_grouped_by_type_and_property_set(self):
+        from gristle.graph.client import QueryResult
+
+        pipeline = _setup_pipeline([])
+        pipeline.graph.execute.return_value = QueryResult(records=[], summary={})
+        pipeline.graph.batch_merge_relationships.return_value = 1
+        parsed = _make_file("src/util.ts")
+        edges = [
+            {"from_id": "func::src/a.ts::f", "to_id": "func::src/util.ts::helper", "rel_type": "CALLS",
+             "props": {"resolution": "import"}},
+            {"from_id": "func::src/b.ts::g", "to_id": "func::src/util.ts::helper", "rel_type": "CALLS",
+             "props": {"resolution": "import"}},
+            {"from_id": "func::src/c.ts::h", "to_id": "func::src/util.ts::helper", "rel_type": "CALLS", "props": {}},
+            {"from_id": "file::src/a.ts", "to_id": "file::src/util.ts", "rel_type": "IMPORTS",
+             "props": {"names": ["helper"]}},
+        ]  # fmt: skip
+        result = IngestionResult(repo_id="test", repo_path="/repo")
+
+        pipeline._restore_incoming_edges(parsed, edges, result)
+
+        calls = {
+            (c.args[0], tuple(sorted(k for k in c.args[1][0] if k not in ("from_id", "to_id")))): len(c.args[1])
+            for c in pipeline.graph.batch_merge_relationships.call_args_list
+        }
+        assert calls == {("CALLS", ("resolution",)): 2, ("CALLS", ()): 1, ("IMPORTS", ("names",)): 1}
+        assert result.relationships_created == 3
+
+    def test_update_captures_before_deleting(self, tmp_path):
+        """The snapshot must be taken while the old nodes (and their edges) exist."""
+        from gristle.graph.client import QueryResult
+
+        (tmp_path / "util.ts").write_text("export function helper() { return 1; }\n")
+        pipeline = _setup_pipeline([])
+        pipeline.graph.execute.return_value = QueryResult(records=[], summary={})
+
+        pipeline.update_file(str(tmp_path), "util.ts")
+
+        statements = [c.args[0] for c in pipeline.graph.execute.call_args_list]
+        first_capture = next(i for i, q in enumerate(statements) if "properties(r) AS props" in q)
+        first_delete = next(i for i, q in enumerate(statements) if "DETACH DELETE" in q)
+        assert first_capture < first_delete
