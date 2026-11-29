@@ -12,110 +12,108 @@ from gristle.query.engine import QueryEngine
 
 
 class TestDeadExportDetection:
+    """The mock answers the two queries with raw rows; liveness is decided by the engine."""
+
+    @staticmethod
     def _make_engine(
-        self,
-        exports: list[tuple[str, str, str, str]],  # (file, entity_qn, entity_name, type)
-        imports: list[tuple[str, str]],  # (importer_file, imported_file)
-        entry_points: set[str] | None = None,
-    ):
-        """Create a QueryEngine with mock EXPORTS and IMPORTS edges."""
+        exports: list[tuple[str, str]],  # (file, name), none of them entry points
+        imports: list[tuple[str, str, list[str] | None, list[str]]],  # (importer, target, names, reexports)
+    ) -> QueryEngine:
+        export_rows = [{"qualified_name": f"{f}::{n}", "name": n, "file": f, "type": "Function"} for f, n in exports]
+        import_rows = [
+            {"importer": i, "target": t, "names": names, "reexports": passed} for i, t, names, passed in imports
+        ]
+
+        def execute(query: str, *args: object, **kwargs: object) -> MagicMock:
+            result = MagicMock()
+            result.records = import_rows if "IMPORTS" in query else export_rows
+            return result
+
         mock_graph = MagicMock()
         mock_graph.repo_id = "test"
-
-        # Build result records
-        result_records = []
-        entry_points = entry_points or set()
-
-        for file_path, qn, name, entity_type in exports:
-            # Check if this export is imported
-            is_imported = any(imported == file_path and importer != file_path for importer, imported in imports)
-            is_entry = qn in entry_points
-
-            # Only include if not imported and not entry point
-            if not is_imported and not is_entry:
-                result_records.append(
-                    {
-                        "qualified_name": qn,
-                        "name": name,
-                        "file": file_path,
-                        "type": entity_type,
-                    }
-                )
-
-        result = MagicMock()
-        result.records = result_records
-        mock_graph.execute.return_value = result
+        mock_graph.execute.side_effect = execute
         return QueryEngine(mock_graph)
 
+    @staticmethod
+    def _dead(engine: QueryEngine) -> set[str]:
+        return {e["name"] for e in engine.detect_dead_exports()["dead_exports"]}
+
     def test_exported_but_never_imported(self):
-        """Functions exported but never imported should be flagged."""
-        engine = self._make_engine(
-            exports=[
-                ("src/utils.ts", "src/utils.ts::unused", "unused", "Function"),
-            ],
-            imports=[],
-        )
-        result = engine.detect_dead_exports()
-        assert result["total"] == 1
-        assert result["dead_exports"][0]["name"] == "unused"
+        engine = self._make_engine([("src/utils.ts", "unused")], [])
+        assert self._dead(engine) == {"unused"}
 
-    def test_exported_and_imported_not_flagged(self):
-        """Exported entities that are imported should not be flagged."""
+    def test_imported_by_name(self):
         engine = self._make_engine(
-            exports=[
-                ("src/utils.ts", "src/utils.ts::used", "used", "Function"),
-            ],
-            imports=[
-                ("src/app.ts", "src/utils.ts"),
-            ],
+            [("src/utils.ts", "used"), ("src/utils.ts", "unused")],
+            [("src/app.ts", "src/utils.ts", ["used"], [])],
         )
-        result = engine.detect_dead_exports()
-        assert result["total"] == 0
+        assert self._dead(engine) == {"unused"}
 
-    def test_entry_point_not_flagged(self):
-        """Entry points should not be flagged even if not imported."""
+    def test_edge_without_names_keeps_every_export(self):
+        """An edge the watcher wrote carries no names: never over-report."""
         engine = self._make_engine(
-            exports=[
-                ("src/main.ts", "src/main.ts::main", "main", "Function"),
-            ],
-            imports=[],
-            entry_points={"src/main.ts::main"},
+            [("src/utils.ts", "a"), ("src/utils.ts", "b")],
+            [("src/app.ts", "src/utils.ts", None, [])],
         )
-        result = engine.detect_dead_exports()
-        assert result["total"] == 0
+        assert self._dead(engine) == set()
 
-    def test_multiple_dead_exports(self):
-        """Multiple dead exports should all be reported."""
+    def test_namespace_import_uses_every_export(self):
         engine = self._make_engine(
-            exports=[
-                ("src/utils.ts", "src/utils.ts::dead1", "dead1", "Function"),
-                ("src/utils.ts", "src/utils.ts::dead2", "dead2", "Function"),
-                ("src/helpers.ts", "src/helpers.ts::deadClass", "deadClass", "Class"),
-            ],
-            imports=[],
+            [("src/format.ts", "shout"), ("src/format.ts", "whisper")],
+            [("src/app.ts", "src/format.ts", ["*"], [])],
         )
-        result = engine.detect_dead_exports()
-        assert result["total"] == 3
-        names = {e["name"] for e in result["dead_exports"]}
-        assert names == {"dead1", "dead2", "deadClass"}
+        assert self._dead(engine) == set()
 
-    def test_mixed_used_and_unused(self):
-        """Should only flag the unused ones."""
+    def test_star_barrel_is_followed_to_the_importers_names(self):
+        """`export * from './useThings'` in hooks/index.ts; app imports useThing from the barrel."""
         engine = self._make_engine(
-            exports=[
-                ("src/utils.ts", "src/utils.ts::used", "used", "Function"),
-                ("src/utils.ts", "src/utils.ts::unused", "unused", "Function"),
-            ],
-            imports=[
-                ("src/app.ts", "src/utils.ts"),  # Imports utils.ts (has 'used')
+            [("src/hooks/useThings.ts", "useThing"), ("src/hooks/useThings.ts", "useOrphan")],
+            [
+                ("src/hooks/index.ts", "src/hooks/useThings.ts", ["*"], ["*"]),
+                ("src/app.ts", "src/hooks/index.ts", ["useThing"], []),
             ],
         )
-        # Note: The current implementation checks file-level imports, not entity-level
-        # So if ANY file imports utils.ts, none of its exports are flagged
-        # This is a limitation — we'd need entity-level import tracking for perfect accuracy
-        result = engine.detect_dead_exports()
-        # Both are considered "used" because utils.ts is imported
-        assert result["total"] == 0
+        assert self._dead(engine) == {"useOrphan"}
+
+    def test_chain_of_star_barrels(self):
+        engine = self._make_engine(
+            [("src/hooks/useThings.ts", "useThing"), ("src/hooks/useThings.ts", "useOrphan")],
+            [
+                ("src/hooks/index.ts", "src/hooks/useThings.ts", ["*"], ["*"]),
+                ("src/lib/index.ts", "src/hooks/index.ts", ["*"], ["*"]),
+                ("src/app.ts", "src/lib/index.ts", ["useThing"], []),
+            ],
+        )
+        assert self._dead(engine) == {"useOrphan"}
+
+    def test_namespace_import_of_a_barrel_uses_everything_behind_it(self):
+        engine = self._make_engine(
+            [("src/hooks/useThings.ts", "useThing")],
+            [
+                ("src/hooks/index.ts", "src/hooks/useThings.ts", ["*"], ["*"]),
+                ("src/app.ts", "src/hooks/index.ts", ["*"], []),
+            ],
+        )
+        assert self._dead(engine) == set()
+
+    def test_barrel_cycle_terminates(self):
+        engine = self._make_engine(
+            [("src/a/x.ts", "thing")],
+            [
+                ("src/a/index.ts", "src/a/x.ts", ["*"], ["*"]),
+                ("src/b/index.ts", "src/a/index.ts", ["*"], ["*"]),
+                ("src/a/index.ts", "src/b/index.ts", ["*"], ["*"]),
+            ],
+        )
+        assert self._dead(engine) == {"thing"}
+
+    def test_named_reexport_still_counts_as_a_use(self):
+        """`export { used } from './utils'`: the barrel names it, so it stays live (a floor)."""
+        engine = self._make_engine(
+            [("src/utils.ts", "used")],
+            [("src/index.ts", "src/utils.ts", ["used"], ["used"])],
+        )
+        assert self._dead(engine) == set()
 
 
 # ======================================================================

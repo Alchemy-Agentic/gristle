@@ -18,7 +18,7 @@ from gristle.ingestion.batch import BatchCollector
 from gristle.ingestion.textio import read_text_file
 from gristle.ingestion.walker import WalkedFile, walk_config_files, walk_repo
 from gristle.logging import Timer
-from gristle.models import RESOLUTION_RANK
+from gristle.models import AUTH_MIDDLEWARE_KEYWORDS, RESOLUTION_RANK, ParsedFunction, auth_name_verdict, mentions_auth
 from gristle.parsers.config import parse_config_file
 from gristle.parsers.markdown import MarkdownParser
 from gristle.parsers.registry import ParserRegistry
@@ -29,7 +29,6 @@ if TYPE_CHECKING:
         CodeReference,
         ParsedClass,
         ParsedFile,
-        ParsedFunction,
         ParsedImport,
         ParsedRoute,
         ParsedRouterMount,
@@ -156,6 +155,10 @@ class IngestionPipeline:
         self._func_return_types: dict[str, str] = {}
         # Route auth: func_id -> decorators list (for has_auth resolution)
         self._func_decorators: dict[str, list[str]] = {}
+        # Functions that read a request credential and reject with 401/403 (auth checks)
+        self._auth_guard_ids: set[str] = set()
+        # auth check id -> requests it lets through: [(methods or None for any, path pattern)]
+        self._auth_exemptions: dict[str, list[tuple[frozenset[str] | None, str]]] = {}
         # Import resolution tracking: import_id -> resolved boolean
         self._import_resolved: dict[str, bool] = {}
         # Test file import targets: test_file_path -> set of production file_ids (JS/TS only)
@@ -230,6 +233,8 @@ class IngestionPipeline:
         self._func_typed_params.clear()
         self._func_return_types.clear()
         self._func_decorators.clear()
+        self._auth_guard_ids.clear()
+        self._auth_exemptions.clear()
         self._import_resolved.clear()
         self._test_file_import_targets.clear()
         self._auth_middleware_paths.clear()
@@ -853,16 +858,14 @@ class IngestionPipeline:
         """Detect whether a route has authentication based on middleware, decorators, and app-level middleware."""
         # Check route middleware for auth keywords
         for mw in route.middleware:
-            mw_lower = mw.lower()
-            if any(kw in mw_lower for kw in self._AUTH_KEYWORDS):
+            if auth_name_verdict(mw, self._AUTH_KEYWORDS):
                 return True
 
         # Check handler function decorators for auth keywords
         if handler_id:
             decorators = self._func_decorators.get(handler_id, [])
             for dec in decorators:
-                dec_lower = dec.lower()
-                if any(kw in dec_lower for kw in self._AUTH_KEYWORDS):
+                if auth_name_verdict(dec, self._AUTH_KEYWORDS):
                     return True
 
         # Check app-level auth middleware paths
@@ -927,7 +930,7 @@ class IngestionPipeline:
     _MAX_MOUNT_DEPTH = 8
 
     def _resolve_router_mounts(self, parsed_files: list[ParsedFile]) -> int:
-        """Carry each parent router's URL prefix and auth down to mounted routers.
+        """Give routes their served URL and the auth that guards them, across files.
 
         A route is registered against its own router with a file-local path
         (``chat.post('/stream')``); the prefix and usually the auth come from where
@@ -936,71 +939,143 @@ class IngestionPipeline:
             v1.use('*', keyAuth)          // index.ts
             v1.route('/chat', chat)       // index.ts  -> POST /v1/chat/stream, authenticated
 
-        Follows ``parent.route(prefix, child)`` mounts (Hono) from each router up to
-        its roots and updates the Route nodes: ``full_path`` gets the joined
-        prefixes, and ``has_auth`` becomes true when EVERY mount chain passes an
-        auth ``.use()`` registered before the mount (middleware added after a mount
-        does not apply to it). A router mounted both behind auth and in the open
-        stays unauthenticated. Returns the number of routes updated.
+        Follows mounts from each router up to its roots: Hono ``parent.route(prefix,
+        child)`` and Express ``parent.use([prefix], [middleware...], child)``, where
+        the child is a router variable, an imported router, or a factory call.
+        Updates the Route nodes: ``full_path`` gets the joined prefixes, and
+        ``has_auth`` becomes true when any of these holds:
+
+        - every mount chain passes an auth ``.use()`` registered before the mount
+          (middleware added after a mount does not apply to it), or auth middleware
+          given in the mounting call itself;
+        - an auth ``.use()`` on the route's own router precedes the route;
+        - a per-route middleware resolves to an auth check;
+        - the route's handler is itself an auth check (it reads a credential and
+          rejects with 401/403).
+
+        "Auth" for a middleware name: its name says so (``auth_name_verdict``), or it
+        resolves to a function that is an auth check. A router also mounted somewhere
+        unguarded stays unauthenticated. Returns the number of routes updated.
         """
+        Position = tuple[int, int]
+        pf_by_path = {pf.path: pf for pf in parsed_files}
         routes_by_router: dict[tuple[str, str], list[ParsedRoute]] = {}
         file_routers: dict[str, set[str]] = {}
-        auth_uses: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        router_exports: dict[str, dict[str, str]] = {}
         for pf in parsed_files:
+            routers = file_routers.setdefault(pf.path, set())
             for route in pf.routes:
                 if route.router:
                     routes_by_router.setdefault((pf.path, route.router), []).append(route)
-                    file_routers.setdefault(pf.path, set()).add(route.router)
-            for mount in pf.router_mounts:
-                file_routers.setdefault(pf.path, set()).add(mount.parent)
-            for use in pf.router_auth_uses:
-                auth_uses.setdefault((pf.path, use.router), []).append((use.line, use.pattern))
+                    routers.add(route.router)
+            routers.update(m.parent for m in pf.router_mounts)
+            routers.update(u.router for u in pf.router_uses)
+            routers.update(pf.router_exports.values())
+            if pf.router_exports:
+                router_exports[pf.path] = pf.router_exports
 
-        # child router -> [(parent router, prefix, line of the mount)]
-        mounted_at: dict[tuple[str, str], list[tuple[tuple[str, str], str, int]]] = {}
+        # A guard is a list of exemption lists, one per authenticating middleware in a
+        # call: the call authenticates a request unless EVERY one of them lets it through.
+        Guard = list[list[tuple[frozenset[str] | None, str]]]
+        # (parent router, position of the mount, path as the parent sees it, guard from the mounting call)
+        Hop = tuple[tuple[str, str], Position, str, Guard]
+
+        # child router -> [(parent router, prefix, position of the mount, guard from the mounting call)]
+        mounted_at: dict[tuple[str, str], list[tuple[tuple[str, str], str, Position, Guard]]] = {}
+        # (file, parent, position, name): arguments that turned out to be routers, not middleware
+        mounted_args: set[tuple[str, str, Position, str]] = set()
         for pf in parsed_files:
             for mount in pf.router_mounts:
-                child = self._resolve_mounted_router(pf, mount, file_routers)
+                child = self._resolve_mounted_router(pf, mount, file_routers, router_exports)
+                if child is None or child == (pf.path, mount.parent):
+                    continue
                 # A test that mounts a production router on a bare app
                 # (`new Hono().route('/', chat)`) is not a way to reach it.
-                if child is not None and pf.is_test_file and child[0] not in self._test_file_paths:
+                if pf.is_test_file and child[0] not in self._test_file_paths:
                     continue
-                if child is not None:
-                    mounted_at.setdefault(child, []).append(((pf.path, mount.parent), mount.prefix, mount.line))
-        if not mounted_at:
-            return 0
+                position = (mount.line, mount.column)
+                mounted_args.add((pf.path, mount.parent, position, mount.child))
+                guard = self._guard_for(mount.middleware, pf, mount.inline_guard)
+                mounted_at.setdefault(child, []).append(((pf.path, mount.parent), mount.prefix, position, guard))
+
+        # router -> [(position, pattern, guard)] of .use() calls that authenticate
+        auth_uses: dict[tuple[str, str], list[tuple[Position, str, Guard]]] = {}
+        for pf in parsed_files:
+            for use in pf.router_uses:
+                position = (use.line, use.column)
+                names = [n for n in use.middleware if (pf.path, use.router, position, n) not in mounted_args]
+                guard = self._guard_for(names, pf, use.inline_guard)
+                if guard:
+                    auth_uses.setdefault((pf.path, use.router), []).append((position, use.pattern, guard))
+
+        def covers(pattern: str, path: str) -> bool:
+            return pattern in ("*", "/*") or self._path_matches_pattern(path, pattern)
 
         def join(prefix: str, path: str) -> str:
             joined = f"{prefix.rstrip('/')}/{path.lstrip('/')}"
             return joined.rstrip("/") or "/"
 
-        def chains(router: tuple[str, str], depth: int) -> list[tuple[str, bool]]:
-            """Every (url prefix, is behind auth) under which *router* is reachable."""
+        def applies(guard: Guard, method: str, paths: tuple[str, ...]) -> bool:
+            """Whether *guard* authenticates *method* on a route seen at *paths* (the
+            full path, and the path as the guarding router sees it: Hono's c.req.path
+            is the first, Express's req.path the second)."""
+            return any(not self._exempted(exemptions, method, paths) for exemptions in guard)
+
+        def chains(router: tuple[str, str], path_below: str, depth: int) -> list[tuple[str, list[Hop]]]:
+            """Every (url prefix, hops) by which a route at *path_below* on *router* is
+            reachable; each hop is (parent, position of the mount, path as the parent
+            sees it, guard from the mounting call)."""
             mounts = mounted_at.get(router)
             if not mounts or depth >= self._MAX_MOUNT_DEPTH:
-                return [("", False)]
-            found: list[tuple[str, bool]] = []
-            for parent, prefix, line in mounts:
-                guarded_here = any(
-                    use_line < line and (pattern in ("*", "/*") or self._path_matches_pattern(prefix, pattern))
-                    for use_line, pattern in auth_uses.get(parent, [])
-                )
-                for parent_prefix, parent_guarded in chains(parent, depth + 1):
-                    found.append((join(parent_prefix, prefix), parent_guarded or guarded_here))
+                return [("", [])]
+            found: list[tuple[str, list[Hop]]] = []
+            for parent, prefix, position, mount_guard in mounts:
+                path_at_parent = join(prefix, path_below)
+                hop = (parent, position, path_at_parent, mount_guard)
+                for parent_prefix, hops in chains(parent, path_at_parent, depth + 1):
+                    found.append((join(parent_prefix, prefix), [hop, *hops]))
             return found
+
+        def hop_guarded(hop: tuple[tuple[str, str], Position, str, Guard], method: str, full_path: str) -> bool:
+            parent, position, path_at_parent, mount_guard = hop
+            if mount_guard and applies(mount_guard, method, (full_path, path_at_parent)):
+                return True
+            return any(
+                use_position < position
+                and covers(pattern, path_at_parent)
+                and applies(guard, method, (full_path, path_at_parent))
+                for use_position, pattern, guard in auth_uses.get(parent, [])
+            )
 
         updates: list[dict[str, Any]] = []
         for router, routes in routes_by_router.items():
-            if router not in mounted_at:
-                continue
-            reachable = sorted(chains(router, 0))
-            prefix = reachable[0][0]
-            guarded = all(is_guarded for _, is_guarded in reachable)
+            pf = pf_by_path[router[0]]
+            mounted = router in mounted_at
+            own_uses = auth_uses.get(router, [])
             for route in routes:
+                reachable = sorted(chains(router, route.path, 0), key=lambda chain: chain[0]) if mounted else [("", [])]
+                full_path = join(reachable[0][0], route.path) if mounted else route.path
+                chain_guarded = mounted and all(
+                    any(hop_guarded(hop, route.method, join(prefix, route.path)) for hop in hops)
+                    for prefix, hops in reachable
+                )
+                route_guard = self._guard_for(route.middleware, pf, False)
+                guarded = (
+                    chain_guarded
+                    or any(
+                        position < (route.line, route.column)
+                        and covers(pattern, route.path)
+                        and applies(guard, route.method, (full_path, route.path))
+                        for position, pattern, guard in own_uses
+                    )
+                    or (bool(route_guard) and applies(route_guard, route.method, (full_path, route.path)))
+                )
+                if not mounted and not guarded:
+                    continue
                 updates.append(
                     {
                         "id": f"route::{route.file_path}::L{route.line}::{route.method}",
-                        "full_path": join(prefix, route.path),
+                        "full_path": full_path,
                         "guarded": guarded,
                     }
                 )
@@ -1010,20 +1085,86 @@ class IngestionPipeline:
                 "SET r.full_path = item.full_path, r.has_auth = (r.has_auth OR item.guarded)",
                 {"items": updates[i : i + self._batch_size]},
             )
+        # A handler that rejects unauthenticated requests itself guards its route.
+        self.graph.execute("MATCH (r:Route)-[:HANDLES]->(f:Function) WHERE f.auth_guard = true SET r.has_auth = true")
         return len(updates)
+
+    @staticmethod
+    def _parse_exemptions(entries: list[str]) -> list[tuple[frozenset[str] | None, str]]:
+        """``["GET,HEAD /public/info", "* /public/*"]`` -> ``[(methods or None, pattern)]``."""
+        parsed: list[tuple[frozenset[str] | None, str]] = []
+        for entry in entries:
+            methods, _, pattern = entry.partition(" ")
+            parsed.append((None if methods == "*" else frozenset(methods.split(",")), pattern))
+        return parsed
+
+    def _exempted(
+        self, exemptions: list[tuple[frozenset[str] | None, str]], method: str, paths: tuple[str, ...]
+    ) -> bool:
+        """Whether an auth check lets *method* on any of *paths* through unchecked. A
+        route registered for every method (``ALL``) is exempt only from a method-agnostic
+        exemption."""
+        for methods, pattern in exemptions:
+            if methods is not None and method not in methods:
+                continue
+            for path in paths:
+                normalized = path.rstrip("/") or "/"
+                if pattern == "*" or self._path_matches_pattern(normalized, pattern.rstrip("/") or "/"):
+                    return True
+        return False
+
+    def _guard_for(
+        self, names: list[str], pf: ParsedFile, inline_guard: bool
+    ) -> list[list[tuple[frozenset[str] | None, str]]]:
+        """The guard a set of middleware names forms: one exemption list per name that
+        authenticates (empty when none does). An inline auth check adds an unexempted entry."""
+        guard: list[list[tuple[frozenset[str] | None, str]]] = [[]] if inline_guard else []
+        for name in names:
+            exemptions = self._middleware_auth(name, pf)
+            if exemptions is not None:
+                guard.append(exemptions)
+        return guard
+
+    def _middleware_auth(self, name: str, pf: ParsedFile) -> list[tuple[frozenset[str] | None, str]] | None:
+        """None when a middleware named in *pf* does not authenticate; otherwise the
+        requests it lets through (empty when it checks every request). Authenticates
+        when its name says so, or when it resolves to an auth check (a function, or a
+        middleware built by a wrapper call). A name marked optional never does."""
+        verdict = auth_name_verdict(name, AUTH_MIDDLEWARE_KEYWORDS)
+        if verdict is not None:
+            return [] if verdict else None
+        caller = ParsedFunction(
+            name="<module>",
+            qualified_name=f"{pf.path}::<module>",
+            file_path=pf.path,
+            start_line=0,
+            end_line=0,
+            signature="",
+        )
+        match = self._find_callee(name, caller, pf)
+        if match is None or match[0] not in self._auth_guard_ids:
+            return None
+        return self._auth_exemptions.get(match[0], [])
+
+    def _is_auth_middleware(self, name: str, pf: ParsedFile) -> bool:
+        """Whether a middleware named in *pf* authenticates (see ``_middleware_auth``)."""
+        return self._middleware_auth(name, pf) is not None
 
     def _resolve_mounted_router(
         self,
         pf: ParsedFile,
         mount: ParsedRouterMount,
         file_routers: dict[str, set[str]],
+        router_exports: dict[str, dict[str, str]],
     ) -> tuple[str, str] | None:
-        """Find the ``(file, router variable)`` a mount refers to, or None.
+        """Find the ``(file, router)`` a mount refers to, or None when the argument is
+        not a router (an ordinary middleware passed to ``.use()``).
 
         ``mount.child`` is a router variable or, for ``parent.route('/x', make())``,
         a factory function. Resolved in the mounting file first, then through that
-        file's imports. A factory (or a default export under another name) maps to
-        its file's router only when that file defines exactly one.
+        file's imports: a named import must name a router the target exports, a
+        default import maps to the target's default-exported router, and a factory
+        maps to its file's router only when that file builds exactly one.
         """
         name = mount.child
         if not mount.child_is_call and name.lower() in file_routers.get(pf.path, set()):
@@ -1044,12 +1185,17 @@ class IngestionPipeline:
         if target_path is None:
             return None
 
-        routers = file_routers.get(target_path, set())
-        if not mount.child_is_call and original.lower() in routers:
-            return target_path, original.lower()
-        candidates = routers - {mount.parent} if target_path == pf.path else routers
-        if len(candidates) == 1:
-            return target_path, next(iter(candidates))
+        if mount.child_is_call:
+            routers = file_routers.get(target_path, set())
+            candidates = routers - {mount.parent} if target_path == pf.path else routers
+            return (target_path, next(iter(candidates))) if len(candidates) == 1 else None
+
+        exports = router_exports.get(target_path, {})
+        if original in exports:
+            return target_path, exports[original]
+        named = self._exported_file_entities.get(target_path, {})
+        if "default" in exports and original not in named:  # a default import
+            return target_path, exports["default"]
         return None
 
     def _build_variable(self, file_id: str, var: ParsedVariable, batch: BatchCollector) -> None:
@@ -1062,6 +1208,10 @@ class IngestionPipeline:
         self._file_entities.setdefault(var.file_path, {}).setdefault(var.name, var_id)
         if var.is_exported:
             self._exported_file_entities.setdefault(var.file_path, {}).setdefault(var.name, var_id)
+        if var.auth_guard:
+            self._auth_guard_ids.add(var_id)
+            if var.auth_exemptions:
+                self._auth_exemptions[var_id] = self._parse_exemptions(var.auth_exemptions)
 
         batch.add_node(
             "Variable",
@@ -1208,12 +1358,16 @@ class IngestionPipeline:
         # Store decorators for route auth detection
         if func.decorators:
             self._func_decorators[func_id] = func.decorators
+        if func.auth_guard:
+            self._auth_guard_ids.add(func_id)
+            if func.auth_exemptions:
+                self._auth_exemptions[func_id] = self._parse_exemptions(func.auth_exemptions)
 
         # Whether the body calls an auth/session helper (Next.js `auth()`,
         # NextAuth `getServerSession`, Clerk `currentUser`, ...). Captured from
         # raw call names so it works even when the callee import doesn't resolve.
         calls_auth = any(
-            "auth" in c.lower()
+            mentions_auth(c)
             or c.lower() in ("getserversession", "getsession", "currentuser", "getcurrentuser", "requireuser")
             for c in func.calls
         )
@@ -1226,6 +1380,7 @@ class IngestionPipeline:
                 "qualified_name": func.qualified_name,
                 "file_path": func.file_path,
                 "calls_auth": calls_auth,
+                "auth_guard": func.auth_guard,
                 "start_line": func.start_line,
                 "end_line": func.end_line,
                 "signature": func.signature,
@@ -1287,16 +1442,10 @@ class IngestionPipeline:
         self._import_cache.clear()
         self._external_names_cache.clear()
 
-        for pf in parsed_files:
-            # Module-level functions
-            for func in pf.functions:
-                self._resolve_function_calls(func, pf, batch)
-            # Methods
-            for cls in pf.classes:
-                for method in cls.methods:
-                    self._resolve_function_calls(method, pf, batch)
-
-        # Resolve INHERITS_FROM edges and build inheritance map
+        # Resolve INHERITS_FROM edges and build the inheritance map FIRST: call
+        # resolution walks it (`this.method()` defined on a base class, a method on a
+        # returned or typed receiver's base). Built after the calls, it was empty when
+        # they were resolved, and inherited calls fell to the name-only guess or nothing.
         for pf in parsed_files:
             for cls in pf.classes:
                 class_id = f"class::{cls.qualified_name}"
@@ -1308,6 +1457,15 @@ class IngestionPipeline:
                         bases.append(base_id)
                 if bases:
                     self._class_bases[class_id] = bases
+
+        for pf in parsed_files:
+            # Module-level functions
+            for func in pf.functions:
+                self._resolve_function_calls(func, pf, batch)
+            # Methods
+            for cls in pf.classes:
+                for method in cls.methods:
+                    self._resolve_function_calls(method, pf, batch)
 
         # Resolve IMPORTS (File -> File) edges
         self._resolve_imports(parsed_files, result, batch)
@@ -1605,6 +1763,7 @@ class IngestionPipeline:
                     end_line=tc.end_line,
                     signature="",
                 )
+                direct: list[str] = []
                 for call_name in tc.calls:
                     match = self._find_callee(call_name, caller, pf)
                     if match is None:
@@ -1618,6 +1777,7 @@ class IngestionPipeline:
                     # via import/same-file, so dropping unique_global here is precision-safe.
                     if method == "unique_global":
                         continue
+                    direct.append(callee_id)
                     if tc_id in tested_by.get(callee_id, set()):
                         continue
                     batch.add_merge_relationship(
@@ -1628,6 +1788,21 @@ class IngestionPipeline:
                     )
                     result.test_coverage_edges += 1
                     tested_by.setdefault(callee_id, set()).add(tc_id)
+
+                # One hop further, as a test function's depth 2: a block that calls
+                # dispatch() also exercises what dispatch() calls. Not through a test
+                # helper: what a mock factory calls is setup, not the code under test.
+                for mid_id in direct:
+                    if mid_id in self._test_func_ids:
+                        continue
+                    for callee_id in self._calls_adjacency.get(mid_id, []):
+                        if not callee_id.startswith("func::") or callee_id in self._test_func_ids:
+                            continue
+                        if tc_id in tested_by.get(callee_id, set()):
+                            continue
+                        batch.add_merge_relationship("TESTS_FUNCTION", tc_id, callee_id, {"depth": 2})
+                        result.test_coverage_edges += 1
+                        tested_by.setdefault(callee_id, set()).add(tc_id)
 
     # Primitives that don't need RETURNS/ACCEPTS edges
     _PRIMITIVE_TYPES = frozenset(
@@ -1817,6 +1992,15 @@ class IngestionPipeline:
             if bare_name.startswith("use") and len(bare_name) > 3 and bare_name[3].isupper():
                 batch.add_merge_relationship("USES_HOOK", caller_id, callee_id)
 
+        # `handlers[kind](x)`: the body may call any function in the table. Linked at
+        # low confidence, and only where no direct call already links the pair.
+        for name in func.dispatch_calls:
+            match = self._find_callee(name, func, pf)
+            if match is None or not match[0].startswith("func::") or match[0] in best:
+                continue
+            best[match[0]] = "dispatch"
+            self._calls_adjacency.setdefault(caller_id, []).append(match[0])
+
         for callee_id, method in best.items():
             batch.add_merge_relationship("CALLS", caller_id, callee_id, {"resolution": method})
 
@@ -1910,6 +2094,21 @@ class IngestionPipeline:
         if scoped in self._qualified_map:
             return self._qualified_map[scoped], "file_scoped"
 
+        # 2b. A method called on another call's result: `getRoomService().join`.
+        # Followed through the inner call's declared return type; without one, only
+        # the fenced name-only fallback applies (as for an untyped `obj.method()`).
+        if "()." in call_name:
+            via_return = self._resolve_call_result_method(call_name, caller, context_file, 0)
+            if via_return:
+                return via_return, "return_type"
+            method = call_name.rsplit(".", 1)[1]
+            guessed = self._resolve_dotted_call(f"<call>.{method}", caller, context_file, allow_method_fallback=True)
+            # A name guess that lands on the caller itself is the receiver's own same-named
+            # method (an interface's `review` called from a class's `review`).
+            if guessed and guessed != f"func::{caller.qualified_name}":
+                return guessed, "method_name"
+            return None
+
         # 3. Dotted calls: self.method, ClassName.method, obj.method
         if "." in call_name:
             # Strong dotted resolution first (self/this, ClassName.method, imports)
@@ -1922,7 +2121,7 @@ class IngestionPipeline:
             if typed:
                 return typed, "typed_receiver"
             # Weak dotted fallbacks (bare method name in same file / unique global).
-            # Labelled apart from the strong matches above: the receiver was never
+            # Labeled apart from the strong matches above: the receiver was never
             # identified, so this is a guess on the method name alone.
             result = self._resolve_dotted_call(call_name, caller, context_file, allow_method_fallback=True)
             if result:
@@ -2119,6 +2318,12 @@ class IngestionPipeline:
                     inherited = self._resolve_inherited_method(class_id, method)
                     if inherited:
                         return inherited
+                # `this.m()` names the receiver: m is the class's own or inherited from a
+                # base outside the repo (`this.setState` on a React component), so a guess
+                # at another class's m would be wrong. Python's `self.m()` keeps the guess,
+                # since mixins call methods only the final class defines.
+                if obj == "this" and len(parts) == 2:
+                    return None
 
         # Try file-scoped "ClassName.method" (defined in the same file)
         file_scoped = f"{context_file.path}::{call_name}"
@@ -2195,9 +2400,11 @@ class IngestionPipeline:
         ):
             return None
 
-        # Last resort: method name in same file
+        # Last resort: a method of that name in the same file. `x.method()` reaches a
+        # class member, never the file's own top-level function of the same name
+        # (`createHash(...).digest()` is not the file's `digest`).
         file_entities = self._file_entities.get(context_file.path, {})
-        if method in file_entities:
+        if method in file_entities and self._is_method_node(file_entities[method]):
             return file_entities[method]
 
         # Single-candidate for the method name. `x.method()` can only reach a class
@@ -2254,6 +2461,50 @@ class IngestionPipeline:
             "boolean",
         }
     )
+
+    # Resolutions precise enough to follow a declared return type from. A head guessed
+    # from its name alone is not followed: the guess would compound.
+    _FOLLOWABLE_RESOLUTIONS = frozenset(
+        {"exact", "file_scoped", "typed_receiver", "return_type", "import", "dotted", "same_file"}
+    )
+
+    def _resolve_call_result_method(
+        self, call_name: str, caller: ParsedFunction, context_file: ParsedFile, depth: int
+    ) -> str | None:
+        """Resolve ``make().method`` (or ``a().b().method``) through declared return types.
+
+        The inner call is resolved first; its function's return annotation must name
+        exactly one known class (``RoomService``, ``Promise<RoomService>``,
+        ``RoomService | null``), and the method is looked up on that class and its
+        bases. Untyped, ambiguous, or name-guessed steps give None.
+        """
+        if depth > 4:
+            return None
+        head, _, method = call_name.rpartition("().")
+        if not head or not method:
+            return None
+        if "()." in head:
+            head_id = self._resolve_call_result_method(head, caller, context_file, depth + 1)
+        else:
+            match = self._find_callee(head, caller, context_file)
+            head_id = match[0] if match and match[1] in self._FOLLOWABLE_RESOLUTIONS else None
+        if not head_id or not head_id.startswith("func::"):
+            return None
+        return_type = self._func_return_types.get(head_id)
+        if not return_type:
+            return None
+        if return_type.strip() == "this":
+            # `clone(): this` returns the receiver's own class. Known for `this.clone()`:
+            # the caller's class, which may be a subclass of the one that declares clone.
+            local = caller.qualified_name.split("::")[-1]
+            if not head.startswith("this.") or "." not in local:
+                return None
+            class_id = self._id_map.get(f"{context_file.path}::{local.split('.')[0]}")
+            if not class_id or not class_id.startswith("class::"):
+                return None
+            method_qn = f"{class_id[len('class::') :]}.{method}"
+            return self._qualified_map.get(method_qn) or self._resolve_inherited_method(class_id, method)
+        return self._resolve_method_on_type(return_type, method)
 
     def _resolve_typed_receiver_call(
         self,
@@ -2412,7 +2663,8 @@ class IngestionPipeline:
     ) -> None:
         """Create TESTS edges from test files to the production files they import.
 
-        Skips imports that resolve to other test files or test helpers.
+        Skips imports that resolve to other test files or test helpers, and type-only
+        imports (erased at runtime, so the test never runs that file's code).
         """
         for pf in parsed_files:
             if not pf.is_test_file:
@@ -2423,6 +2675,8 @@ class IngestionPipeline:
 
             targets_seen: set[str] = set()
             for imp in pf.imports:
+                if imp.is_type_only:
+                    continue
                 target_id = self._resolve_single_import(
                     imp,
                     file_dir,
@@ -2559,6 +2813,10 @@ class IngestionPipeline:
             # same target via several statements). Enables symbol-level dead-export
             # detection instead of the coarse "is the file imported at all" floor.
             edge_names: dict[str, set[str]] = {}
+            # Names only passed on (`export * from`), never used here. Kept apart so the
+            # dead-export check can follow a barrel instead of reading `*` as "uses all".
+            edge_used: dict[str, set[str]] = {}
+            edge_passed: dict[str, set[str]] = {}
 
             for imp in pf.imports:
                 imp_id = f"import::{pf.path}::{imp.line}"
@@ -2574,9 +2832,12 @@ class IngestionPipeline:
                 )
                 if target_id and target_id != file_id:
                     edge_names.setdefault(target_id, set()).update(imp.imported_names)
+                    split = edge_passed if imp.is_reexport else edge_used
+                    split.setdefault(target_id, set()).update(imp.imported_names)
                     self._import_resolved[imp_id] = True
-                    # Track test file import targets for TESTS_FUNCTION resolution (JS/TS only)
-                    if pf.is_test_file and pf.language != "python":
+                    # Track test file import targets for TESTS_FUNCTION resolution (JS/TS only).
+                    # A type-only import is erased at runtime, so it exercises nothing.
+                    if pf.is_test_file and pf.language != "python" and not imp.is_type_only:
                         target_path = target_id[6:]  # strip "file::"
                         if target_path not in self._test_file_paths:
                             self._test_file_import_targets.setdefault(pf.path, set()).add(target_id)
@@ -2602,8 +2863,12 @@ class IngestionPipeline:
 
             # One IMPORTS edge per (file, target) carrying the union of imported names,
             # so dead-export detection can ask "was THIS export imported by name?".
+            # `reexports` holds the names the file only re-exports (not also imports).
             for target_id, names in edge_names.items():
-                batch.add_merge_relationship("IMPORTS", file_id, target_id, {"names": sorted(names)})
+                passed = edge_passed.get(target_id, set()) - edge_used.get(target_id, set())
+                batch.add_merge_relationship(
+                    "IMPORTS", file_id, target_id, {"names": sorted(names), "reexports": sorted(passed)}
+                )
 
         # Create Dependency nodes — with optional staleness/vulnerability enrichment
         from gristle.ingestion.dependency_checker import check_dependencies

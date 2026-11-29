@@ -6,11 +6,47 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 10. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 11. Existing graphs should be re-ingested** — they hold false call
 edges and unauthenticated-route flags that this release stops producing. A consumer that keys
-re-ingestion on `schema_version` (Ziggy does) will refresh on its next access.
+re-ingestion on `schema_version` (Ziggy does) will refresh on its next access. (10 brought the
+call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones below.)
 
 ### Fixed
+- **Auth checks recognized by what they do, not their name.** Middleware such as `operatorOnly`
+  that rejects with 401/403 when a request credential is missing, and a handler that verifies
+  a webhook signature itself, now authenticate their routes (`Function.auth_guard`). An Origin
+  or app-id allow-list answering 403 does not count, nor a login that answers 401 to a wrong
+  password: the credential must be a cookie or a header whose name marks one
+  (`Authorization`, `*-Key`, `*-Token`, `*-Secret`, `*-Signature`, ...). Middleware built with a
+  wrapper, `createMiddleware(async (c, next) => ...)`, is analyzed too.
+- **Auth applied in a loop over paths is followed.** `for (const path of ['/a', '/b'])
+  app.use(path, mw)` registers the middleware on each path (also over a `const` array, and
+  `app.use(PATH, mw)` with `const PATH = '/a'`). On a 2,000-file Hono app this authenticated 16
+  operator-only routes reported as open. A parent's `.use()` pattern is now matched against
+  each route's path rather than the mount prefix, so `use('/admin', mw)` no longer covers
+  `/admin/stats`.
+- **Paths an auth middleware exempts stay open.** `if (read && PUBLIC.has(c.req.path)) return
+  next()` ahead of the check (literal paths, `startsWith`, method tests) is read, and the matching
+  routes and methods are not marked authenticated by that middleware. On the same app this
+  returns one deliberately public route to the unauthenticated list. A condition that cannot
+  be read (`isPublic(c)`) gives no exemption.
+- **`auth.optional` and `optionalAuth` no longer count as authentication**, and names containing
+  `author` (`authorMapper`) no longer count as auth anywhere. On a public Express app the five
+  routes using `auth.optional` were reported as authenticated, and three of them were also
+  hidden from the unauthenticated list by a helper named `authorMapper`. Session loaders
+  (`session()`, `cookieSession()`, `passport.initialize()`, `passport.session()`) do not count
+  either: they reject nothing.
+- **Per-route middleware built by a call is recorded.** `app.get('/me',
+  passport.authenticate('jwt'), handler)` and `requireRole('admin')` were dropped from
+  `Route.middleware`, so the auth they apply was never seen. They are now recorded by the
+  function called.
+- **Express mounts are followed.** `app.use(routes)`, `Router().use('/api', api)`, default-exported
+  and chained routers now give routes their served URL (`/api/tags`, not `/tags`) and carry
+  auth from the mounting call (`app.use('/admin', requireAuth, adminRouter)`).
+- **`gristle_unauthenticated_routes` no longer hides a route because it has any middleware.** It
+  relies on `has_auth`, so a route whose only middleware is a validator is reported.
+- **Production files named `test-*.ts` were classified as tests** (a coverage route, a test
+  runner). Such a file is a test only if it has top-level `describe`/`it`/`test` blocks.
 - **False `CALLS` edges from method calls on built-ins.** `JSON.parse`, `console.warn`,
   `items.join`, `cache.set`, `c.req.param` were bound to whichever repo function shared the
   method name and reported at *medium* confidence. On a 2,000-file Hono app this was at least
@@ -21,6 +57,39 @@ re-ingestion on `schema_version` (Ziggy does) will refresh on its next access.
   class method, to a name imported from a package, or (from production code) into a test file.
   `import { db as database }` receivers now resolve through the import (the alias lookup was
   reversed).
+- **Inherited methods were missed during ingestion.** `self.m()` / `this.m()` reaching a base
+  class's method looked up the inheritance map before Phase 2 had built it, so the call fell to
+  a name guess or produced no edge. The map is now built first; on a 2,000-file Hono app this
+  added 141 `dotted` edges and moved 1,457 `this.m()` edges from `same_file` to `dotted`.
+- **TypeScript `this.m()` was recorded as a bare `m()`**, so it could not reach an inherited
+  method, and a `this.m()` the class does not define (`this.setState` on a React component) was
+  bound to another class's `m`. The call keeps its receiver, and such a call gets no edge.
+- **A method called on another call's result is followed through the return type.**
+  `getService().join()`, `this.clone().run()` (a `this` return type), `new Foo().bar()`, and
+  chains of them resolve to the declared return type's method, labeled **`return_type`** (high
+  confidence). Without a declared type the call gets the low-confidence `method_name` guess,
+  and never a file's own top-level function (`createHash(...).digest()` is not the file's
+  `digest`) or the caller itself.
+- **Exports used through an `export *` barrel were reported dead.** A hook exported by
+  `hooks/useThings.ts` and imported from `@/hooks` (`export * from './useThings'`) was dead,
+  because the barrel's edge read as using no names. The barrel chain is now followed. Namespace
+  imports (`import * as ns`, `export * as ns`) and whole-module dynamic imports use every export
+  (they used none). A destructured dynamic import (`const { a } = await import('./x')`,
+  `(await import('./x')).a`) uses only what it takes, and a type-position `import('./x').T` or
+  `typeof import('./x')` only that type. On a 2,000-file Hono app: 299 dead exports -> 199, each
+  of the 100 removed confirmed in use in another file, and none added.
+- **A test that imports only types from a file is no longer linked to it.** `import type { X }`
+  (or `import { type A, type B }`) is erased at runtime, but the depth-3 import fallback linked
+  the test to every exported function of that file, and a file-level `TESTS` edge was written
+  too. On the same app this removes 3,271 depth-3 `TESTS_FUNCTION` edges and 311 `TESTS`
+  edges, and adds none.
+- **An inline `it()` block now covers what the functions it calls call.** A block calling
+  `dispatch()` was linked to `dispatch` only (depth 0), never to what `dispatch` calls, as a
+  test function already was (depth 2). It now gets those depth-2 edges, through production
+  functions only: what a test helper such as a mock factory calls is setup. On the same app
+  this adds 7,868 depth-2 edges from 2,999 blocks (median 2 per block). Like the existing
+  depth 2, it follows calls, not branches, so a test whose input returns early can be linked
+  to a function it never reaches.
 - **`gristle_ingest_github` with a commit SHA.** `ref` was passed to `git clone --branch`,
   which accepts only branch and tag names, so every SHA failed. A full 40-character SHA is now
   fetched directly.
@@ -73,6 +142,13 @@ re-ingestion on `schema_version` (Ziggy does) will refresh on its next access.
   also returns `has_auth`.
 - `Dependency.resolved_version` — the version the lockfile installs (empty when none is found).
 - `CALLS.resolution = "method_name"` (see Fixed). Additive: existing labels are unchanged.
+- `IMPORTS.reexports` — the names an importing file only re-exports (`["*"]` for
+  `export * from`). `IMPORTS.names` is unchanged.
+- `CALLS.resolution = "return_type"` (high confidence): a method called on a call's result,
+  resolved through the inner call's declared return type.
+- `CALLS.resolution = "dispatch"` (low confidence): `handlers[kind](x)` with a module-level
+  `const handlers = { create: onCreate, ... }` links to each entry.
+- `Function.auth_guard` (see Fixed).
 
 ### Changed
 - **`gristle_flag_analysis` precision (labelling fixes, no schema change).** These change the

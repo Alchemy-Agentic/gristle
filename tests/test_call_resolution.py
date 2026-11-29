@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import MagicMock
 
 from gristle.ingestion.batch import BatchCollector
@@ -470,6 +471,18 @@ class TestTestCoverageEdges:
         rels = _extract_batch_merge_rels(pipeline.graph)
         assert ("file::src/__tests__/graph/client.test.ts", "file::src/graph/client.ts", "TESTS") in rels
 
+    def test_type_only_import_creates_no_tests_edge(self):
+        """`import type` is erased at runtime: the test never runs the file's code."""
+        prod_file = _make_file("src/graph/client.ts", functions=[_make_func("query", "src/graph/client.ts")])
+        imp = _make_import("../../graph/client", imported_names=["Client"])
+        imp.is_type_only = True
+        test_file = _make_file("src/__tests__/graph/client.test.ts", imports=[imp], is_test_file=True)
+
+        pipeline, result = self._run_test_edges([prod_file, test_file])
+
+        assert result.test_coverage_edges == 0
+        assert not [r for r in _extract_batch_merge_rels(pipeline.graph) if r[2] == "TESTS"]
+
     def test_non_test_file_creates_no_tests_edge(self):
         """A non-test file importing another file does NOT create a TESTS edge."""
         prod_a = _make_func("query", "src/graph/client.ts")
@@ -608,6 +621,78 @@ class TestInlineTestCaseCoverage:
             "func::src/score.ts::computeScore",
             "TESTS_FUNCTION",
         ) in rels
+
+    def _run_with_calls(self, parsed_files: list[ParsedFile], adjacency: dict[str, list[str]]) -> list[tuple[str, int]]:
+        """Run with a seeded call graph; return (target, depth) of each TESTS_FUNCTION edge."""
+        pipeline = _setup_pipeline(parsed_files)
+        pipeline._calls_adjacency.update(adjacency)
+        # Filled during call resolution in a real run, which this harness skips.
+        pipeline._test_func_ids.update(
+            f"func::{fn.file_path}::{fn.name}" for pf in parsed_files for fn in pf.functions if fn.is_test
+        )
+        batch = BatchCollector(pipeline.graph, batch_size=200)
+        pipeline._resolve_test_case_edges(parsed_files, IngestionResult(repo_id="t", repo_path="/tmp"), batch, {})
+        batch.flush()
+        return sorted(
+            (item["to_id"], item["depth"])
+            for call in pipeline.graph.batch_merge_relationships.call_args_list
+            if call[0][0] == "TESTS_FUNCTION"
+            for item in call[0][1]
+        )
+
+    def test_follows_one_hop_through_called_function(self):
+        """A block that calls dispatch() is linked at depth 2 to what dispatch() calls,
+        and no further."""
+        files = [
+            _make_file("src/run.ts", functions=[_make_func("dispatch", "src/run.ts", is_exported=True)]),
+            _make_file("src/graph.ts", functions=[_make_func("resolve", "src/graph.ts")]),
+            _make_file("src/deep.ts", functions=[_make_func("deep", "src/deep.ts")]),
+        ]
+        test_file = _make_file(
+            "src/run.test.ts", imports=[_make_import("./run", imported_names=["dispatch"])], is_test_file=True
+        )
+        test_file.test_cases = [self._tc("runs", "src/run.test.ts", ["dispatch"])]
+        adjacency = {
+            "func::src/run.ts::dispatch": ["func::src/graph.ts::resolve"],
+            "func::src/graph.ts::resolve": ["func::src/deep.ts::deep"],
+        }
+
+        edges = self._run_with_calls([*files, test_file], adjacency)
+
+        assert edges == [("func::src/graph.ts::resolve", 2), ("func::src/run.ts::dispatch", 0)]
+
+    def test_hop_skips_test_functions_and_direct_targets(self):
+        """The hop does not link test helpers, and a function the block also calls
+        directly keeps its depth-0 edge only."""
+        helper = _make_func("makeMock", "src/run.test.ts", is_test=True)
+        prod = _make_file(
+            "src/run.ts",
+            functions=[_make_func("dispatch", "src/run.ts", is_exported=True), _make_func("log", "src/run.ts")],
+        )
+        test_file = _make_file(
+            "src/run.test.ts",
+            functions=[helper],
+            imports=[_make_import("./run", imported_names=["dispatch", "log"])],
+            is_test_file=True,
+        )
+        test_file.test_cases = [self._tc("runs", "src/run.test.ts", ["dispatch", "log"])]
+        adjacency = {"func::src/run.ts::dispatch": ["func::src/run.ts::log", "func::src/run.test.ts::makeMock"]}
+
+        edges = self._run_with_calls([prod, test_file], adjacency)
+
+        assert edges == [("func::src/run.ts::dispatch", 0), ("func::src/run.ts::log", 0)]
+
+    def test_hop_not_followed_through_test_helper(self):
+        """What a mock factory in the test file calls is setup, so it is not linked."""
+        helper = _make_func("createMockApp", "src/run.test.ts", is_test=True)
+        prod = _make_file("src/run.ts", functions=[_make_func("buildApp", "src/run.ts", is_exported=True)])
+        test_file = _make_file("src/run.test.ts", functions=[helper], is_test_file=True)
+        test_file.test_cases = [self._tc("runs", "src/run.test.ts", ["createMockApp"])]
+        adjacency = {"func::src/run.test.ts::createMockApp": ["func::src/run.ts::buildApp"]}
+
+        edges = self._run_with_calls([prod, test_file], adjacency)
+
+        assert edges == [("func::src/run.test.ts::createMockApp", 0)]
 
     def test_unresolved_library_call_dropped(self):
         """A bare call that resolves to no local function (e.g. expect) creates no edge."""
@@ -769,6 +854,34 @@ class TestImportEdgeNames:
                 if item["from_id"] == "file::src/app.ts" and item["to_id"] == "file::src/utils.ts":
                     names = item.get("names")
         assert names == ["helperA", "helperB"]  # unioned across both import lines, sorted
+
+    @staticmethod
+    def _edge(imports: list[ParsedImport]) -> dict[str, Any]:
+        utils = _make_file("src/utils.ts", functions=[_make_func("helperA", "src/utils.ts", is_exported=True)])
+        barrel = _make_file("src/index.ts", imports=imports)
+        pipeline = _setup_pipeline([utils, barrel])
+        batch = BatchCollector(pipeline.graph, batch_size=200)
+        pipeline._resolve_imports([utils, barrel], IngestionResult(repo_id="test", repo_path="/tmp"), batch)
+        batch.flush()
+        for call in pipeline.graph.batch_merge_relationships.call_args_list:
+            if call[0][0] == "IMPORTS":
+                for item in call[0][1]:
+                    if item["from_id"] == "file::src/index.ts":
+                        return item
+        raise AssertionError("no IMPORTS edge")
+
+    def test_star_reexport_is_recorded_as_passed_on(self):
+        imp = _make_import("./utils", imported_names=["*"], is_relative=True, is_wildcard=True)
+        imp.is_reexport = True
+        edge = self._edge([imp])
+        assert edge["names"] == ["*"]
+        assert edge["reexports"] == ["*"]
+
+    def test_a_name_both_imported_and_reexported_is_a_use(self):
+        passed = _make_import("./utils", imported_names=["helperA"], is_relative=True)
+        passed.is_reexport = True
+        used = _make_import("./utils", imported_names=["helperA"], is_relative=True)
+        assert self._edge([passed, used])["reexports"] == []
 
 
 class TestDependencyUsageEdges:
@@ -2306,6 +2419,26 @@ class TestImportBasedTestFunctionEdges:
         assert 1 in depths
         assert 3 not in depths
 
+    def test_type_only_import_no_depth_3(self):
+        """A test that only imports a type from a file is not linked to its functions;
+        a value import of another file in the same test still is."""
+        prod_file = _make_file(
+            "src/validate.ts", functions=[_make_func("validate", "src/validate.ts", is_exported=True)]
+        )
+        other_file = _make_file("src/format.ts", functions=[_make_func("format", "src/format.ts", is_exported=True)])
+        type_imp = _make_import("../src/validate", imported_names=["Rule"])
+        type_imp.is_type_only = True
+        value_imp = _make_import("../src/format", imported_names=["format"])
+        helper = _make_func("createMock", "tests/validate.test.ts", is_test=True)
+        test_file = _make_file(
+            "tests/validate.test.ts", functions=[helper], imports=[type_imp, value_imp], is_test_file=True
+        )
+
+        pipeline, _ = self._run_full_resolve([prod_file, other_file, test_file])
+
+        targets = {t for _, t, r in _extract_batch_merge_rels(pipeline.graph) if r == "TESTS_FUNCTION"}
+        assert targets == {"func::src/format.ts::format"}
+
     def test_ts_test_imports_test_file_no_depth_3(self):
         """TS test helper importing another test file should NOT create depth-3 edges."""
         helper_func = _make_func("createMock", "tests/helpers.ts", is_test=True)
@@ -3156,3 +3289,134 @@ class TestIncomingEdgeRestore:
         first_capture = next(i for i, q in enumerate(statements) if "properties(r) AS props" in q)
         first_delete = next(i for i, q in enumerate(statements) if "DETACH DELETE" in q)
         assert first_capture < first_delete
+
+
+class TestCallResultReceivers:
+    """`getRoomService().join()`: a method called on another call's result is linked
+    through the inner function's declared return type."""
+
+    ROOM = (
+        "export class RoomService {\n  async join(id: string): Promise<string> { return id; }\n}\n"
+        "export class Base {\n  greet(): string { return 'hi'; }\n}\n"
+        "export class Child extends Base {}\n"
+        "const service = new RoomService();\n"
+        "export function getRoomService(): RoomService { return service; }\n"
+        "export async function loadRoomService(): Promise<RoomService> { return service; }\n"
+        "export function maybeRoomService(): RoomService | null { return service; }\n"
+        "export function untypedRoomService() { return service; }\n"
+        "export function getChild(): Child { return new Child(); }\n"
+    )
+
+    @staticmethod
+    def _parse(path: str, source: str) -> ParsedFile:
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(path, source)
+        assert parsed is not None
+        return parsed
+
+    def _callee(self, body: str) -> tuple[str, str] | None:
+        room = self._parse("src/room.ts", self.ROOM)
+        api = self._parse(
+            "src/api.ts",
+            "import { RoomService, getRoomService, loadRoomService, maybeRoomService, untypedRoomService, getChild } "
+            "from './room';\n"
+            f"export async function handler() {{ {body} }}\n",
+        )
+        caller = next(f for f in api.functions if f.name == "handler")
+        # With Phase 2 run, as in a real ingest: the inheritance map must be built
+        # before calls are resolved.
+        pipeline = _setup_pipeline_with_resolution([room, api])
+        assert len(caller.calls) >= 1
+        call = next(c for c in caller.calls if "()." in c or c.count(".") == 1)
+        return pipeline._find_callee(call, caller, api)
+
+    def test_parser_names_the_call_on_a_call_result(self):
+        api = self._parse(
+            "src/api.ts",
+            "export async function h() {\n"
+            "  getRoomService(graph).join('a');\n"
+            "  a().b().c();\n"
+            "  (await loadRoomService()).join('b');\n"
+            "  new Foo().bar();\n}\n",
+        )
+        calls = api.functions[0].calls
+        assert "getRoomService().join" in calls
+        assert "a().b().c" in calls
+        assert "loadRoomService().join" in calls
+        assert "Foo.bar" in calls
+        assert "join" not in calls  # the bare method name is no longer recorded
+
+    def test_declared_return_type(self):
+        assert self._callee("getRoomService().join('x');") == ("func::src/room.ts::RoomService.join", "return_type")
+
+    def test_promise_and_nullable_return_types_unwrap(self):
+        expected = "func::src/room.ts::RoomService.join"
+        assert self._callee("(await loadRoomService()).join('x');") == (expected, "return_type")
+        assert self._callee("maybeRoomService()!.join('x');") == (expected, "return_type")
+
+    def test_inherited_method_on_the_returned_class(self):
+        assert self._callee("getChild().greet();") == ("func::src/room.ts::Base.greet", "return_type")
+
+    def test_no_declared_return_type_falls_back_to_the_fenced_name_rule(self):
+        """`join` is a built-in method name, so the name-only fallback refuses it."""
+        assert self._callee("untypedRoomService().join('x');") is None
+
+    def test_new_object_method(self):
+        assert self._callee("new RoomService().join('x');") == ("func::src/room.ts::RoomService.join", "dotted")
+
+    def test_return_type_is_high_confidence(self):
+        assert resolution_confidence("return_type") == "high"
+
+
+class TestCallResultPrecision:
+    """Guesses the call-result rule must not make (found measuring a 2,000-file app)."""
+
+    @staticmethod
+    def _resolve(path: str, source: str, caller_name: str, call: str) -> tuple[str, str] | None:
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(path, source)
+        assert parsed is not None
+        functions = [*parsed.functions, *(m for c in parsed.classes for m in c.methods)]
+        caller = next(f for f in functions if f.name == caller_name)
+        assert call in caller.calls, caller.calls
+        pipeline = _setup_pipeline_with_resolution([parsed])
+        return pipeline._find_callee(call, caller, parsed)
+
+    def test_this_return_type_resolves_on_the_callers_own_class(self):
+        source = (
+            "class Base {\n  clone(): this { return this; }\n}\n"
+            "class Worker extends Base {\n"
+            "  start() { return this.clone().run(); }\n"
+            "  private run() { return 1; }\n}\n"
+        )
+        result = self._resolve("src/worker.ts", source, "start", "this.clone().run")
+        assert result == ("func::src/worker.ts::Worker.run", "return_type")
+
+    def test_method_on_a_library_result_is_not_the_files_own_function(self):
+        source = (
+            "import { createHash } from 'node:crypto';\n"
+            "const digest = (text: string) => createHash('sha256').update(text).digest('hex');\n"
+            "export function sign(text: string) { return digest(text); }\n"
+        )
+        assert self._resolve("src/sign.ts", source, "digest", "createHash().update().digest") is None
+
+    def test_a_guess_never_lands_on_the_caller_itself(self):
+        source = (
+            "interface Runtime {\n  review(): Promise<string>;\n}\n"
+            "export class Reviewer {\n"
+            "  private runtime(): Runtime { return {} as Runtime; }\n"
+            "  async review() { return this.runtime().review(); }\n}\n"
+        )
+        assert self._resolve("src/reviewer.ts", source, "review", "this.runtime().review") is None
+
+    def test_this_call_missing_from_the_class_is_not_another_classes_method(self):
+        """`this.setState` on a React component is the library base's, not the repo's one setState."""
+        source = (
+            "import { Component } from 'react';\n"
+            "export class Bridge {\n  setState(next: string) { return next; }\n}\n"
+            "export class Boundary extends Component {\n"
+            "  reset() { this.setState({ failed: false }); }\n}\n"
+        )
+        assert self._resolve("src/boundary.ts", source, "reset", "this.setState") is None

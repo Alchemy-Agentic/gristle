@@ -1,8 +1,8 @@
 # Truth set for evals/fixtures/hono-app.
 #
 # Every expectation below was written from the fixture's source, not from Gristle's
-# output. Where Gristle is wrong today the check carries `known_gap` with the reason;
-# the harness reports it without failing, and fails if it ever starts passing while
+# output. A check Gristle fails for an understood reason carries `known_gap` with the
+# reason; the harness reports it without failing, and fails if it starts passing while
 # still marked (so a fix has to be acknowledged here).
 
 [repo]
@@ -19,7 +19,10 @@ expected = [
     "src/routes/v1/chat.ts::POST /stream",
     "src/services/room.ts::RoomService.rejoin",
     "src/services/di.ts::useRoom",
+    "src/services/di.ts::viaFactory",  # getRoomService().join(...), getRoomService(): RoomService
 ]
+# Not src/services/di.ts::viaUntypedFactory: untypedRoomService() declares no return type,
+# so nothing says its `.join` is RoomService.join rather than Array.join.
 
 # The repo's only `parse`. `JSON.parse` in chat.ts and `Item.parse` in docs.ts are not it.
 [[callers]]
@@ -35,10 +38,24 @@ expected = ["src/services/room.ts::describeRoom", "src/services/dispatch.ts::onC
 target = "src/services/room.ts::RoomService.announce"
 expected = ["src/services/room.ts::RoomService.join"]
 
+# Defined on the base class; reached by `this.record(...)` from a subclass, from a
+# sub-subclass in another file, and through `getAudit(): LoginAudit`.
+[[callers]]
+target = "src/services/audit.ts::BaseAudit.record"
+expected = [
+    "src/services/audit.ts::LoginAudit.onLogin",
+    "src/services/audit-use.ts::AdminAudit.onElevate",
+    "src/services/audit-use.ts::auditViaFactory",
+]
+
+# Called only through the dispatch table (`handlers[kind](name)`).
 [[callers]]
 target = "src/services/dispatch.ts::onCreate"
 expected = ["src/services/dispatch.ts::dispatch"]
-known_gap = "Dispatch through a map (`handlers[kind](name)`) has no call edge; name-based resolution cannot see it."
+
+[[callers]]
+target = "src/services/dispatch.ts::onDelete"
+expected = ["src/services/dispatch.ts::dispatch"]
 
 # ---------------------------------------------------------------- routes
 # route = "METHOD full path as served"; auth = is the route behind an authentication check.
@@ -58,7 +75,23 @@ expected = [
 [[routes]]
 file = "src/routes/ops.ts"
 expected = [{ route = "GET /ops/status", auth = true }]
-auth_known_gap = "`operatorOnly` is an auth check that no keyword in its name reveals."
+
+[[routes]]
+file = "src/routes/session.ts"
+expected = [{ route = "POST /session/login", auth = false }]
+
+# Guarded by `for (const path of ['/legacy', '/legacy/*']) app.use(path, operatorKeyOnly)` in
+# app.ts, where operatorKeyOnly is built with createMiddleware(...).
+[[routes]]
+file = "src/routes/legacy.ts"
+expected = [
+    { route = "POST /legacy/run", auth = true },
+    { route = "GET /legacy/status", auth = false },  # exempted inside operatorKeyOnly
+]
+
+[[routes]]
+file = "src/routes/feed.ts"
+expected = [{ route = "GET /feed/latest", auth = false }]
 
 [[routes]]
 file = "src/routes/v1/admin.ts"
@@ -71,7 +104,6 @@ expected = [{ route = "GET /v1/admin/agents/:id", auth = true }]
 [[routes]]
 file = "src/routes/v1/webhooks.ts"
 expected = [{ route = "POST /v1/webhooks/github", auth = true }]
-auth_known_gap = "The handler verifies a signature in its own body; only middleware and decorators are examined."
 
 [[routes]]
 file = "src/routes/v1/chat.ts"
@@ -91,10 +123,27 @@ expected = [
 file = "src/routes/v1/test-gaps.ts"
 expected = [{ route = "GET /v1/test-gaps", auth = true }]
 
-# What gristle_unauthenticated_routes should report: the four routes that really are open.
+# What gristle_unauthenticated_routes should report: the routes that really are open.
+# express-session and passport.initialize() / passport.session() only load a session;
+# passport.authenticate('jwt') rejects a request without a token.
+[[routes]]
+file = "src/express/server.ts"
+expected = [
+    { route = "GET /pages/about", auth = false },
+    { route = "GET /account", auth = true },
+]
+
 [unauthenticated]
-expected = ["GET /health", "GET /docs/items", "POST /docs/items", "GET /docs/reference"]
-known_gap = "Also reports GET /ops/status and POST /v1/webhooks/github (see the two auth gaps above)."
+expected = [
+    "GET /pages/about",
+    "GET /health",
+    "GET /docs/items",
+    "POST /docs/items",
+    "GET /docs/reference",
+    "POST /session/login",
+    "GET /feed/latest",
+    "GET /legacy/status",
+]
 
 # ---------------------------------------------------------------- imports, tests, exports
 
@@ -113,19 +162,28 @@ expected = [
     "src/routes/v1/webhooks.ts",
 ]
 
+# label-shape.test.ts only `import type { Label }` from util.ts, so it is not listed.
+# room.test.ts reaches it through describeRoom, called from an it() block.
 [[tests_for]]
 target = "src/services/util.ts::formatLabel"
-expected_files = ["src/__tests__/util.test.ts"]
+expected_files = ["src/__tests__/util.test.ts", "src/__tests__/room.test.ts", "scripts/test-smoke.ts"]
 
 [test_files]
-test = ["src/__tests__/util.test.ts"]
+test = [
+    "src/__tests__/util.test.ts",
+    "src/__tests__/label-shape.test.ts",
+    "src/__tests__/room.test.ts",
+    "scripts/test-smoke.ts",
+]
 not_test = ["src/routes/v1/test-gaps.ts", "src/services/util.ts"]
-known_gap = "A production file named `test-*.ts` is classified as a test file by its name."
 
 # `dead`: exported and imported nowhere. `live`: exported and imported by another file.
+# useThing is imported only through two `export *` barrels (src/hooks, then src/lib);
+# useOrphan sits behind the same barrels and is imported nowhere. shout and whisper are
+# used through `import * as fmt`, sharpen through `export * as tools`.
 [dead_exports]
-dead = ["unusedExport"]
-live = ["formatLabel", "parse", "keyAuth", "listItems", "describeRoom"]
+dead = ["unusedExport", "useOrphan"]
+live = ["formatLabel", "parse", "keyAuth", "listItems", "describeRoom", "useThing", "shout", "whisper", "sharpen"]
 
 # ---------------------------------------------------------------- security, dependencies
 

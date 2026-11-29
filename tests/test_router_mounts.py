@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 from gristle.ingestion.pipeline import IngestionPipeline
+from gristle.models import auth_name_verdict
 from gristle.parsers.typescript import JavaScriptParser, TypeScriptParser
 
 if TYPE_CHECKING:
@@ -97,12 +98,17 @@ class TestRouterWiringExtraction:
             "v1.route('/chat', chat);\n"
             "v1.route('/', makeRoutes());\n",
         )
+        # `keyAuth` passed to .use() is recorded as a possible Express mount too; the
+        # pipeline keeps it only if it resolves to a router.
         assert [(m.parent, m.prefix, m.child, m.child_is_call, m.line) for m in parsed.router_mounts] == [
             ("v1", "/admin", "admin", False, 6),
+            ("v1", "/", "keyAuth", False, 7),
             ("v1", "/chat", "chat", False, 8),
             ("v1", "/", "makeRoutes", True, 9),
         ]
-        assert [(u.router, u.pattern, u.line) for u in parsed.router_auth_uses] == [("v1", "*", 7)]
+        assert [(u.router, u.pattern, u.line, u.middleware) for u in parsed.router_uses] == [
+            ("v1", "*", 7, ["keyAuth"])
+        ]
         assert parsed.auth_middleware_paths == ["*"]
 
     def test_inline_wrapper_that_calls_auth_middleware_counts_as_auth(self):
@@ -112,7 +118,8 @@ class TestRouterWiringExtraction:
             "const v1 = new Hono();\n"
             "v1.use('*', async (c, next) => (isOwner(c) ? ownerDelegation(c, next) : keyAuth(c, next)));\n",
         )
-        assert [(u.router, u.pattern) for u in parsed.router_auth_uses] == [("v1", "*")]
+        assert {"isOwner", "ownerDelegation", "keyAuth"} <= set(parsed.router_uses[0].middleware)
+        assert parsed.auth_middleware_paths == ["*"]
 
     def test_inline_middleware_without_auth_calls_is_not_auth(self):
         parsed = _parse(
@@ -122,7 +129,9 @@ class TestRouterWiringExtraction:
             "app.use('*', async (c, next) => { c.set('startedAt', Date.now()); await next(); });\n"
             "app.use('*', logger());\n",
         )
-        assert parsed.router_auth_uses == []
+        assert len(parsed.router_uses) == 2
+        assert not any(u.inline_guard for u in parsed.router_uses)
+        assert parsed.auth_middleware_paths == []
 
     def test_use_without_a_path_and_factory_middleware(self):
         parsed = _parse(
@@ -132,7 +141,8 @@ class TestRouterWiringExtraction:
             "app.use(requireAuth());\n"
             "app.use('/api', every(verifyKey, loadApp));\n",
         )
-        assert [(u.pattern, u.line) for u in parsed.router_auth_uses] == [("*", 3), ("/api", 4)]
+        assert [(u.pattern, u.line) for u in parsed.router_uses] == [("*", 3), ("/api", 4)]
+        assert parsed.auth_middleware_paths == ["*", "/api"]
 
     def test_session_loaders_are_not_auth(self):
         """`session()` and `passport.initialize()` load a session when there is one and
@@ -148,8 +158,11 @@ class TestRouterWiringExtraction:
             "app.use(passport.session());\n"
             "app.use('/api', passport.authenticate('jwt', { session: false }));\n",
         )
-        assert [(u.pattern, u.line) for u in parsed.router_auth_uses] == [("/api", 8)]
         assert parsed.auth_middleware_paths == ["/api"]
+        loaders = [n for u in parsed.router_uses[:3] for n in u.middleware]
+        assert loaders and all(auth_name_verdict(n) is False for n in loaders)
+        assert auth_name_verdict("passport.authenticate") is True
+        assert auth_name_verdict("requireSession") is True
 
     def test_javascript_files_carry_wiring_too(self):
         parsed = JavaScriptParser().parse_file(
