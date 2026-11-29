@@ -622,6 +622,78 @@ class TestInlineTestCaseCoverage:
             "TESTS_FUNCTION",
         ) in rels
 
+    def _run_with_calls(self, parsed_files: list[ParsedFile], adjacency: dict[str, list[str]]) -> list[tuple[str, int]]:
+        """Run with a seeded call graph; return (target, depth) of each TESTS_FUNCTION edge."""
+        pipeline = _setup_pipeline(parsed_files)
+        pipeline._calls_adjacency.update(adjacency)
+        # Filled during call resolution in a real run, which this harness skips.
+        pipeline._test_func_ids.update(
+            f"func::{fn.file_path}::{fn.name}" for pf in parsed_files for fn in pf.functions if fn.is_test
+        )
+        batch = BatchCollector(pipeline.graph, batch_size=200)
+        pipeline._resolve_test_case_edges(parsed_files, IngestionResult(repo_id="t", repo_path="/tmp"), batch, {})
+        batch.flush()
+        return sorted(
+            (item["to_id"], item["depth"])
+            for call in pipeline.graph.batch_merge_relationships.call_args_list
+            if call[0][0] == "TESTS_FUNCTION"
+            for item in call[0][1]
+        )
+
+    def test_follows_one_hop_through_called_function(self):
+        """A block that calls dispatch() is linked at depth 2 to what dispatch() calls,
+        and no further."""
+        files = [
+            _make_file("src/run.ts", functions=[_make_func("dispatch", "src/run.ts", is_exported=True)]),
+            _make_file("src/graph.ts", functions=[_make_func("resolve", "src/graph.ts")]),
+            _make_file("src/deep.ts", functions=[_make_func("deep", "src/deep.ts")]),
+        ]
+        test_file = _make_file(
+            "src/run.test.ts", imports=[_make_import("./run", imported_names=["dispatch"])], is_test_file=True
+        )
+        test_file.test_cases = [self._tc("runs", "src/run.test.ts", ["dispatch"])]
+        adjacency = {
+            "func::src/run.ts::dispatch": ["func::src/graph.ts::resolve"],
+            "func::src/graph.ts::resolve": ["func::src/deep.ts::deep"],
+        }
+
+        edges = self._run_with_calls([*files, test_file], adjacency)
+
+        assert edges == [("func::src/graph.ts::resolve", 2), ("func::src/run.ts::dispatch", 0)]
+
+    def test_hop_skips_test_functions_and_direct_targets(self):
+        """The hop does not link test helpers, and a function the block also calls
+        directly keeps its depth-0 edge only."""
+        helper = _make_func("makeMock", "src/run.test.ts", is_test=True)
+        prod = _make_file(
+            "src/run.ts",
+            functions=[_make_func("dispatch", "src/run.ts", is_exported=True), _make_func("log", "src/run.ts")],
+        )
+        test_file = _make_file(
+            "src/run.test.ts",
+            functions=[helper],
+            imports=[_make_import("./run", imported_names=["dispatch", "log"])],
+            is_test_file=True,
+        )
+        test_file.test_cases = [self._tc("runs", "src/run.test.ts", ["dispatch", "log"])]
+        adjacency = {"func::src/run.ts::dispatch": ["func::src/run.ts::log", "func::src/run.test.ts::makeMock"]}
+
+        edges = self._run_with_calls([prod, test_file], adjacency)
+
+        assert edges == [("func::src/run.ts::dispatch", 0), ("func::src/run.ts::log", 0)]
+
+    def test_hop_not_followed_through_test_helper(self):
+        """What a mock factory in the test file calls is setup, so it is not linked."""
+        helper = _make_func("createMockApp", "src/run.test.ts", is_test=True)
+        prod = _make_file("src/run.ts", functions=[_make_func("buildApp", "src/run.ts", is_exported=True)])
+        test_file = _make_file("src/run.test.ts", functions=[helper], is_test_file=True)
+        test_file.test_cases = [self._tc("runs", "src/run.test.ts", ["createMockApp"])]
+        adjacency = {"func::src/run.test.ts::createMockApp": ["func::src/run.ts::buildApp"]}
+
+        edges = self._run_with_calls([prod, test_file], adjacency)
+
+        assert edges == [("func::src/run.test.ts::createMockApp", 0)]
+
     def test_unresolved_library_call_dropped(self):
         """A bare call that resolves to no local function (e.g. expect) creates no edge."""
         test_file = _make_file("src/foo.test.ts", is_test_file=True)

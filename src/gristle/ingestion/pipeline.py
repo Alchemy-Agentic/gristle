@@ -1763,6 +1763,7 @@ class IngestionPipeline:
                     end_line=tc.end_line,
                     signature="",
                 )
+                direct: list[str] = []
                 for call_name in tc.calls:
                     match = self._find_callee(call_name, caller, pf)
                     if match is None:
@@ -1776,6 +1777,7 @@ class IngestionPipeline:
                     # via import/same-file, so dropping unique_global here is precision-safe.
                     if method == "unique_global":
                         continue
+                    direct.append(callee_id)
                     if tc_id in tested_by.get(callee_id, set()):
                         continue
                     batch.add_merge_relationship(
@@ -1786,6 +1788,21 @@ class IngestionPipeline:
                     )
                     result.test_coverage_edges += 1
                     tested_by.setdefault(callee_id, set()).add(tc_id)
+
+                # One hop further, as a test function's depth 2: a block that calls
+                # dispatch() also exercises what dispatch() calls. Not through a test
+                # helper: what a mock factory calls is setup, not the code under test.
+                for mid_id in direct:
+                    if mid_id in self._test_func_ids:
+                        continue
+                    for callee_id in self._calls_adjacency.get(mid_id, []):
+                        if not callee_id.startswith("func::") or callee_id in self._test_func_ids:
+                            continue
+                        if tc_id in tested_by.get(callee_id, set()):
+                            continue
+                        batch.add_merge_relationship("TESTS_FUNCTION", tc_id, callee_id, {"depth": 2})
+                        result.test_coverage_edges += 1
+                        tested_by.setdefault(callee_id, set()).add(tc_id)
 
     # Primitives that don't need RETURNS/ACCEPTS edges
     _PRIMITIVE_TYPES = frozenset(

@@ -77,6 +77,13 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   the test to every exported function of that file, and a file-level `TESTS` edge was written
   too. On the same app this removes 3,271 depth-3 `TESTS_FUNCTION` edges and 311 `TESTS`
   edges, and adds none.
+- **An inline `it()` block now covers what the functions it calls call.** A block calling
+  `dispatch()` was linked to `dispatch` only (depth 0), never to what `dispatch` calls, as a
+  test function already was (depth 2). It now gets those depth-2 edges, through production
+  functions only: what a test helper such as a mock factory calls is setup. On the same app
+  this adds 7,868 depth-2 edges from 2,999 blocks (median 2 per block). Like the existing
+  depth 2, it follows calls, not branches, so a test whose input returns early can be linked
+  to a function it never reaches.
 - **`gristle_ingest_github` with a commit SHA.** `ref` was passed to `git clone --branch`,
   which accepts only branch and tag names, so every SHA failed. A full 40-character SHA is now
   fetched directly.
