@@ -14,6 +14,8 @@ The five things that matter most:
 4. **For apps added by a website link, every Gristle use is dormant.** Registration refuses a repo for them and the onboarding pipeline skips all phases, including code graph ingestion. Where a graph does exist, most agents treat an error, an empty answer, and a stale graph the same way: silently, as "nothing found." Nothing records Gristle usage, so real usage could not be measured.
 5. **The project is healthy but frozen.** 1,316 tests pass, CI was green on the last push, and ingestion is cheap (Ziggy: 2 minutes, 182 MB, no model calls). But nothing has landed since August 10, 2026, there are no issues or pull requests to hold the known problems, and the false-positive auth finding was written down in Ziggy's own audit on August 3 and is still there.
 
+Section 4, added later, covers how Jev could improve Gristle.
+
 What I did not check: the deployed service (not touched, per instructions), any production database or log, an end-to-end run of the commit-SHA failure, Ziggy's Console UI, and cross-tenant behavior on a live instance. Details are in [What I could not check](#what-i-could-not-check).
 
 ## How this was done
@@ -442,6 +444,57 @@ Size: small is under a day, medium is days, large is weeks. Type: correctness fi
 
 ---
 
+## 4. How Jev could improve Gristle
+
+Added after the first version of this document, at Paul's request. Numbers quoted as "after the fixes" come from the follow-up pull request ([Alchemy-Agentic/gristle#2](https://github.com/Alchemy-Agentic/gristle/pull/2)), not from the measurements in section 2.
+
+**Short answer:** Jev fits the judgment calls Gristle currently makes with keyword lists, and it can turn Gristle's "low confidence" labels into measured probabilities. It should run in Ziggy, which already has the plumbing, with Gristle supplying better evidence. It does not replace the static fixes.
+
+### 4.1 What Jev is, as far as I could establish
+
+Everything here comes from Ziggy's code and `docs/specs/jev-beyond-the-classifier.md` on `master` at `85cce8d`. I did not read TypeSafe's own documentation.
+
+- A fast, cheap model (TypeSafe "System One") that answers closed questions with calibrated probabilities: pick one of a list, yes or no, or a level on an ordered scale. Ziggy's spec gives about 100 ms per decision and $0.042 per million input tokens.
+- Limits the spec states: text only, reads literally, 32,000-token state, at most 255 options per choice, no arithmetic or counting, and it cannot generate. The spec is explicit that it cannot find bugs; it judges whether something an analyzer or a model already said is probably right.
+- Ziggy's measured result for it: 95.7% corrected accuracy on intent classification against 72.3% for the small model it replaced, with every miss at confidence 0.58 or below.
+- Ziggy already runs it on eleven surfaces behind `JEV_<SURFACE>_MODE` switches (`src/services/jev-decision.ts:64-76`), with a shared decision service, a daily token budget, a decision log in the graph, a replay harness, and a per-app opt-out for code analysis.
+
+### 4.2 Where it fits, ranked
+
+| # | Use | What it replaces or adds | Evidence it is needed | Rough cost | Where it should run |
+|---|---|---|---|---|---|
+| 1 | "Is this middleware an authentication check?" | Gristle's keyword list (`_AUTH_MW_KEYWORDS`, `src/gristle/parsers/typescript.py`) | On Ziggy, `legacyOperatorOnly`, `consoleAccess`, and `pilotWorkAccess` do not count as auth because no keyword matches; a webhook handler that verifies an HMAC signature in its body is flagged. After the fixes, 83 routes are still flagged; I did not classify how many of those a correct auth judgment would clear | One question per distinct middleware function: a few dozen per repo | Ziggy, over data Gristle exposes |
+| 2 | Choosing the target of a call that static resolution could only guess | Name-only matching | After the fixes Ziggy still has 583 edges labeled low confidence (`method_name`, `unique_global`), and a name with several candidates is dropped altogether | A few thousand short questions per repo | Ziggy, or an optional post-ingest pass |
+| 3 | Better evidence for the finding triage Ziggy already runs | Nothing replaced; Gristle adds context | Ziggy's Jev finding triage runs after Sentinel's scan, which includes Gristle's findings (`src/agents/sentinel/scanner.ts:425`, `src/agents/sentinel/brain.ts:446`). It sees the flagged lines plus or minus 20. In Ziggy's own replay it abstained on 67% of rule-based findings for lack of context. For an unauthenticated-route finding, the deciding fact (auth on the parent router) is never in those lines | None in Gristle: no model call | Gristle supplies; Ziggy asks |
+| 4 | Picking the entity an agent meant when a name matches several | Silent first-match (2.2: `gristle_impact("getSchemaVersion")` picked one of two) | Measured in section 2.2 | One question per ambiguous lookup | Ziggy, or the calling agent |
+| 5 | Jev's rollout method, without Jev | No precision measurement exists for Gristle today | Section 3.3: every defect in this document sat under a green test suite | None | Gristle |
+
+**On item 3, concretely.** The facts Jev's triage lacks are ones Gristle already has or now has after the fixes: the mount chain and `full_path` of a route and which `.use()` guarded it, the installed version of a dependency next to the declared range, and the caller list with each edge's resolution label. Passing those as labeled fields is the cheapest improvement on this list and needs no new dependency anywhere.
+
+**On item 5, concretely.** Ziggy's sequence is: replay against history, hand-label only the disagreements, run in compare mode with the old answer recorded as a shadow, switch on evidence, keep a kill switch. Gristle has none of this. The checks in section 2 are a usable first truth set: the callers of a dozen named functions, the route count per file, and the authenticated status of each router. A script that re-ingests a pinned commit of a real repo and reports those numbers would have caught every regression this assessment found.
+
+### 4.3 What it should not be used for
+
+- **Finding the call graph.** Jev judges a candidate; it does not discover one. Dynamic dispatch through a map, and calls made at module level, stay invisible until static extraction produces candidates.
+- **Replacing static fixes.** False edges from `JSON.parse`, missed routes on exported routers, and lockfile versions were plain bugs with exact fixes. A probabilistic judge on top of a wrong extraction hides the error rate without removing it.
+- **Counting or thresholds on numbers.** Ziggy's spec says to pass fan-in as words (`none`, `low`, `high`) because Jev does not compare integers reliably. Blast-radius scores stay in code.
+
+### 4.4 Decisions this raises
+
+1. **Where the model call lives.** Gristle makes no model calls during ingestion (2.11). Calling Jev from inside Gristle would send customer code fragments to a third party, add a dependency and an API key to a service that has neither, and make a graph depend on a model version. Ziggy already has the decision service, budget, decision log, replay harness, and the `App.jevCodeAnalysis` opt-out. My recommendation is to keep Gristle static and deterministic, have it expose evidence and candidates, and ask Jev in Ziggy. This is a product and architecture decision, not mine to make.
+2. **Data leaving the boundary.** Ziggy's spec (section 7) lists three conditions before code-bearing surfaces run on real apps: confirmed retention terms, redaction of secret-shaped strings from excerpts, and the per-app opt-out. Items 1 and 2 above send code fragments and inherit all three.
+3. **Whether Jev is on at all.** Every Jev mode is `off` in Ziggy's `.env.example`. I did not check production settings, so I do not know whether the triage in item 3 runs for any customer today.
+4. **Calibration is per model version.** Ziggy pins `jev-1.13.0` and treats a version change as a model change with its own replay. Any threshold set for items 1 or 2 carries the same obligation.
+
+### 4.5 Suggested order
+
+1. Item 5 first: a precision harness for Gristle on one pinned real repo. It needs no decision about Jev and makes every later change measurable.
+2. Item 3: have Gristle return the route mount chain, installed dependency version, and edge resolution labels in a form Ziggy's triage can place in its state.
+3. Item 1 in compare mode in Ziggy, with Gristle's keyword answer as the shadow, on the routes Gristle still flags.
+4. Item 2 only if the low-confidence edges prove to matter in practice once item 5 can measure them.
+
+---
+
 ## What I could not check
 
 | Not checked | Why |
@@ -460,3 +513,4 @@ Size: small is under a day, medium is days, large is weeks. Type: correctness fi
 | Whether Gristle's own 0 import cycles is correct | Not verified |
 | The remaining 13 of 30 security findings and the unclassified false-edge names | Sampled, not exhaustive. The percentages are lower bounds or samples as labeled |
 | Ziggy line numbers on `master` beyond those marked **(M)** | The caller map was read on a branch 34 commits behind |
+| TypeSafe's own documentation for Jev; which Jev modes are on in production | Section 4 rests on Ziggy's code and spec. Production settings were off limits |
