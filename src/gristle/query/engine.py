@@ -3364,8 +3364,8 @@ class QueryEngine:
         and middleware presence. Routes without any auth indicator are flagged.
         """
         # A route counts as authenticated if ingestion marked it so (r.has_auth:
-        # route/app-level auth middleware, including auth inherited from the router
-        # it is mounted on), if it has an auth decorator/middleware,
+        # its own, router-level, or inherited auth middleware, or a handler that
+        # rejects requests without a credential), if it has an auth decorator,
         # OR its handler body calls an auth/session helper (fn.calls_auth — e.g.
         # Next.js inline `auth()`), OR a function it calls (<=2 hops) does.
         result = self.graph.execute(
@@ -3373,10 +3373,12 @@ class QueryEngine:
             MATCH (r:Route)-[:HANDLES]->(fn:Function)
             MATCH (fn)-[:DEFINED_IN]->(file:File)
             OPTIONAL MATCH (fn)-[:CALLS*1..2]->(ac:Function)
-            WHERE coalesce(ac.calls_auth, false) = true OR toLower(ac.name) CONTAINS 'auth'
+            WHERE coalesce(ac.calls_auth, false) = true
+               OR (toLower(ac.name) CONTAINS 'auth'
+                   AND NOT toLower(ac.name) CONTAINS 'optional'
+                   AND NOT (toLower(ac.name) CONTAINS 'author' AND NOT toLower(ac.name) CONTAINS 'authoriz'))
             WITH r, fn, file, count(ac) AS auth_callees
-            WHERE size(r.middleware) = 0
-              AND coalesce(r.has_auth, false) = false
+            WHERE coalesce(r.has_auth, false) = false
               AND coalesce(file.is_test_file, false) = false
               AND coalesce(fn.calls_auth, false) = false
               AND auth_callees = 0

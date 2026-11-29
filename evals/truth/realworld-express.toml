@@ -8,7 +8,7 @@
 #     valid token) and `auth.optional` (credentialsRequired: false, lets anyone
 #     through). Only `auth.required` routes are authenticated.
 #
-# Checks that fail today carry a `known_gap` with the reason.
+# A check Gristle fails for an understood reason carries `known_gap` with the reason.
 
 [repo]
 url = "https://github.com/gothinkster/node-express-realworld-example-app"
@@ -24,8 +24,6 @@ expected = [{ registered = "GET /", route = "GET /", auth = false }]
 [[routes]]
 file = "src/app/routes/tag/tag.controller.ts"
 expected = [{ registered = "GET /tags", route = "GET /api/tags", auth = false }]
-path_known_gap = "Express `Router().use('/api', api)` mounts are not followed; only Hono `.route()` is."
-auth_known_gap = "`auth.optional` lets unauthenticated requests through, but its name contains `auth`."
 
 [[routes]]
 file = "src/app/routes/auth/auth.controller.ts"
@@ -35,7 +33,6 @@ expected = [
     { registered = "GET /user", route = "GET /api/user", auth = true },
     { registered = "PUT /user", route = "PUT /api/user", auth = true },
 ]
-path_known_gap = "Express `Router().use('/api', api)` mounts are not followed; only Hono `.route()` is."
 
 [[routes]]
 file = "src/app/routes/profile/profile.controller.ts"
@@ -44,8 +41,6 @@ expected = [
     { registered = "POST /profiles/:username/follow", route = "POST /api/profiles/:username/follow", auth = true },
     { registered = "DELETE /profiles/:username/follow", route = "DELETE /api/profiles/:username/follow", auth = true },
 ]
-path_known_gap = "Express `Router().use('/api', api)` mounts are not followed; only Hono `.route()` is."
-auth_known_gap = "`auth.optional` lets unauthenticated requests through, but its name contains `auth`."
 
 [[routes]]
 file = "src/app/routes/article/article.controller.ts"
@@ -62,8 +57,19 @@ expected = [
     { registered = "POST /articles/:slug/favorite", route = "POST /api/articles/:slug/favorite", auth = true },
     { registered = "DELETE /articles/:slug/favorite", route = "DELETE /api/articles/:slug/favorite", auth = true },
 ]
-path_known_gap = "Express `Router().use('/api', api)` mounts are not followed; only Hono `.route()` is."
-auth_known_gap = "`auth.optional` lets unauthenticated requests through, but its name contains `auth`."
+
+# What gristle_unauthenticated_routes should report: every route without `auth.required`.
+[unauthenticated]
+expected = [
+    "GET /",
+    "POST /api/users",
+    "POST /api/users/login",
+    "GET /api/tags",
+    "GET /api/profiles/:username",
+    "GET /api/articles",
+    "GET /api/articles/:slug",
+    "GET /api/articles/:slug/comments",
+]
 
 # ---------------------------------------------------------------- call graph
 

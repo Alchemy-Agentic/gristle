@@ -10,17 +10,19 @@ from tree_sitter import Language, Node, Parser
 
 from gristle.config import settings
 from gristle.models import (
+    AUTH_MIDDLEWARE_KEYWORDS,
     ParsedClass,
     ParsedFile,
     ParsedFunction,
     ParsedImport,
     ParsedRoute,
-    ParsedRouterAuthUse,
     ParsedRouterMount,
+    ParsedRouterUse,
     ParsedTestCase,
     ParsedTypeField,
     ParsedVariable,
     StyleDrift,
+    auth_name_verdict,
 )
 from gristle.parsers.base import LanguageParser
 
@@ -41,11 +43,49 @@ _TEST_FILE_RE = re.compile(
     r"|\.spec\."  # file.spec.ts
     r"|(?:^|/)tests/"  # tests/ directory at segment boundary
     r"|(?:^|/)specs/"  # specs/ directory at segment boundary
-    r"|(?:^|/)test[-_][^/]*\.[tj]sx?$"  # test-foo.ts or test_foo.ts (filename, not directory)
-    r"|(?:^|/)spec[-_][^/]*\.[tj]sx?$"  # spec-foo.ts or spec_foo.ts (filename, not directory)
     r")",
     re.IGNORECASE,
 )
+# `test-foo.ts` / `spec_foo.ts` is as often a production file about tests (a coverage
+# route, a test runner) as a test. A file that only matches this counts as a test
+# when it also has top-level describe/it/test blocks.
+_TEST_NAMED_FILE_RE = re.compile(r"(?:^|/)(?:test|spec)[-_][^/]*\.[tj]sx?$", re.IGNORECASE)
+_TEST_BLOCK_FUNCTIONS = frozenset({"describe", "it", "test", "suite", "context"})
+
+# A function that reads one of these and rejects with 401/403 is an auth check.
+_CREDENTIAL_READS = (".header(", ".headers", "getheader(", ".cookie(", ".cookies", "getcookie(", "authorization")
+_REJECT_STATUSES = frozenset({"401", "403"})
+# Request headers that never authenticate the caller. A 403 that depends only on these
+# (an Origin allow-list, a CORS preflight) is not an authentication check.
+_NON_CREDENTIAL_HEADERS = frozenset(
+    {
+        "origin",
+        "referer",
+        "referrer",
+        "host",
+        "content-type",
+        "content-length",
+        "accept",
+        "accept-language",
+        "accept-encoding",
+        "user-agent",
+        "x-real-ip",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "x-request-id",
+        "access-control-request-method",
+        "access-control-request-headers",
+        "if-none-match",
+        "if-modified-since",
+        "cache-control",
+        "range",
+        "x-github-event",
+    }
+)
+
+# Router-building calls: `Router()`, `express()`, `express.Router()`, `new Hono()`.
+_ROUTER_CONSTRUCTORS = frozenset({"hono", "openapihono", "express", "fastify", "koa", "router"})
 
 # Test function names
 _TEST_FUNC_RE = re.compile(r"^(?:test|it|describe|beforeAll|beforeEach|afterAll|afterEach|expect)$")
@@ -132,7 +172,8 @@ class TypeScriptParser(LanguageParser):
             self._collect_flag_const_bindings(root, src) if settings.flag_detection_enabled else {}
         )
 
-        is_test_file = bool(_TEST_FILE_RE.search(file_path))
+        is_test_file = self._is_test_file(file_path, root, src)
+        self._dispatch_tables = self._collect_dispatch_tables(root, src)
         functions = self._extract_module_functions(root, src, file_path)
         is_tsx = file_path.endswith(".tsx") or file_path.endswith(".jsx")
 
@@ -168,7 +209,8 @@ class TypeScriptParser(LanguageParser):
         routes = self._extract_routes(root, src, file_path)
         # Inline arrow/function route handlers become real Function nodes.
         functions.extend(self._synth_route_handlers)
-        auth_mw_paths, router_auth_uses, router_mounts = self._extract_router_wiring(root, src)
+        auth_mw_paths, router_uses, router_mounts = self._extract_router_wiring(root, src)
+        router_exports = self._extract_router_exports(root, src)
         # Extract test cases (describe/it/test blocks) from test files
         test_cases = self._extract_test_cases(root, src, file_path) if is_test_file else []
 
@@ -225,7 +267,8 @@ class TypeScriptParser(LanguageParser):
             security_findings=file_security,
             auth_middleware_paths=auth_mw_paths,
             router_mounts=router_mounts,
-            router_auth_uses=router_auth_uses,
+            router_uses=router_uses,
+            router_exports=router_exports,
             react_directive=self._detect_react_directive(root, src),
         )
 
@@ -658,6 +701,8 @@ class TypeScriptParser(LanguageParser):
             return_type=return_text,
             complexity=self._cyclomatic_complexity(body) if body else 1,
             calls=calls,
+            auth_guard=self._detect_auth_guard(body, src) if body else False,
+            dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
             renders=renders,
             calls_with_args=calls_with_args,
             callback_refs=callback_refs,
@@ -740,6 +785,8 @@ class TypeScriptParser(LanguageParser):
             return_type=return_text,
             complexity=self._cyclomatic_complexity(body) if body else 1,
             calls=calls,
+            auth_guard=self._detect_auth_guard(body, src) if body else False,
+            dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
             renders=renders,
             calls_with_args=calls_with_args,
             callback_refs=callback_refs,
@@ -800,6 +847,8 @@ class TypeScriptParser(LanguageParser):
                     return_type=return_text,
                     complexity=self._cyclomatic_complexity(body) if body else 1,
                     calls=calls,
+                    auth_guard=self._detect_auth_guard(body, src) if body else False,
+                    dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
                     renders=renders,
                     calls_with_args=calls_with_args,
                     callback_refs=callback_refs,
@@ -2240,40 +2289,68 @@ class TypeScriptParser(LanguageParser):
         return routes
 
     # Auth keywords for detecting auth middleware in .use() calls
-    _AUTH_MW_KEYWORDS = frozenset(
-        {
-            "auth",
-            "login",
-            "permission",
-            "protect",
-            "jwt",
-            "token",
-            "verify",
-            "guard",
-            "session",
-            "bearer",
-            "oauth",
-            "apikey",
-            "api_key",
-            "credentials",
-            "clerk",
-            "passport",
-            "unkey",
-        }
-    )
+    _AUTH_MW_KEYWORDS = AUTH_MIDDLEWARE_KEYWORDS
+
+    # Calls that return the router they are called on, so a chain like
+    # `Router().use(a).get('/x', h)` is one router. `basePath()` is left out: it
+    # returns a router with a different prefix.
+    _ROUTER_CHAIN_METHODS = frozenset(_ROUTE_METHODS | {"use", "route", "openapi", "on", "mount"})
+
+    def _router_chain_base(self, node: Node | None, src: bytes) -> Node | None:
+        """Walk ``X.use(...).get(...)`` back to ``X``: the expression the chain starts from."""
+        while node is not None:
+            if node.type == "parenthesized_expression":
+                node = node.named_children[0] if node.named_children else None
+                continue
+            if node.type != "call_expression":
+                return node
+            func = node.child_by_field_name("function")
+            if func is None or func.type != "member_expression":
+                return node
+            prop = func.child_by_field_name("property")
+            if prop is None or self._text(prop, src) not in self._ROUTER_CHAIN_METHODS:
+                return node
+            node = func.child_by_field_name("object")
+        return None
+
+    def _is_router_constructor(self, node: Node, src: bytes) -> bool:
+        """``new Hono()``, ``Router()``, ``express()``, ``express.Router()``."""
+        if node.type == "new_expression":
+            ctor = node.child_by_field_name("constructor")
+            return ctor is not None and self._text(ctor, src).split("<")[0].lower() in _ROUTER_CONSTRUCTORS
+        if node.type == "call_expression":
+            func = node.child_by_field_name("function")
+            if func is None or func.type not in ("identifier", "member_expression"):
+                return False
+            parts = self._text(func, src).split(".")
+            return parts[0].lower() in _ROUTER_CONSTRUCTORS or parts[-1].lower() == "router"
+        return False
+
+    def _router_name_for(self, node: Node | None, src: bytes) -> str | None:
+        """The router an expression refers to, or None if it is not a router.
+
+        A variable bound to a router gives its lower-cased name; a router built in
+        place (``export default Router().use('/api', api)``) gets a synthetic name
+        from its position, so its uses, mounts, and routes still line up.
+        """
+        base = self._router_chain_base(node, src)
+        if base is None:
+            return None
+        if base.type in ("new_expression", "call_expression"):
+            if not self._is_router_constructor(base, src):
+                return None
+            named = getattr(self, "_chain_root_names", {}).get(base.start_byte)
+            return named or f"<router@L{base.start_point[0] + 1}:{base.start_point[1] + 1}>"
+        if base.type not in ("identifier", "member_expression", "this"):
+            return None
+        text = self._text(base, src).lower()
+        name = text.split(".")[-1]
+        dynamic: set[str] = getattr(self, "_dynamic_router_names", set())
+        return name if name in _ROUTER_OBJECT_NAMES or name in dynamic else None
 
     def _router_receiver(self, func_node: Node, src: bytes) -> str | None:
-        """Lower-cased base name of a call's receiver when it is a router/app object
-        (not ``req.query`` / ``c.req``), else None."""
-        obj = func_node.child_by_field_name("object")
-        if not obj:
-            return None
-        obj_text = self._text(obj, src).lower()
-        obj_base = obj_text.split(".")[-1] if "." in obj_text else obj_text
-        dynamic: set[str] = getattr(self, "_dynamic_router_names", set())
-        if obj_base in _ROUTER_OBJECT_NAMES or obj_base in dynamic:
-            return obj_base
-        return None
+        """The router a ``x.get(...)`` / ``x.use(...)`` call is made on (not ``req.query`` / ``c.req``)."""
+        return self._router_name_for(func_node.child_by_field_name("object"), src)
 
     def _middleware_names(self, node: Node, src: bytes) -> list[str]:
         """Names a ``.use()`` argument refers to, for the auth-keyword check.
@@ -2306,23 +2383,38 @@ class TypeScriptParser(LanguageParser):
                         names.append(fn_name)
         return names
 
+    def _mount_target(self, node: Node, src: bytes) -> tuple[str | None, bool]:
+        """``(name, is_call)`` when an argument could be a mounted router: a bare
+        identifier (``chat``) or a call to one (``makeRoutes()``)."""
+        if node.type == "identifier":
+            return self._text(node, src), False
+        if node.type == "call_expression":
+            func = node.child_by_field_name("function")
+            if func is not None and func.type == "identifier":
+                return self._text(func, src), True
+        return None, False
+
     def _extract_router_wiring(
         self, root: Node, src: bytes
-    ) -> tuple[list[str], list[ParsedRouterAuthUse], list[ParsedRouterMount]]:
+    ) -> tuple[list[str], list[ParsedRouterUse], list[ParsedRouterMount]]:
         """Extract how routers are guarded and nested in this file.
 
-        Detects:
-        - auth middleware: ``app.use('/api/admin/*', clerkAuth)``,
-          ``v1.use('*', unkeyVerify, appConfigLoader)``, ``app.use(requireAuth())``
-        - sub-router mounts: ``v1.route('/chat', chat)``, ``admin.route('/', makeRoutes())``
+        Records every ``.use()`` with the names its arguments refer to, and every
+        possible sub-router mount:
 
-        Returns ``(auth path patterns, auth uses, mounts)``. The patterns feed the
-        same-file check; the uses and mounts (which carry the router variable and
-        line) let the pipeline carry a parent's auth and URL prefix down to routes
-        registered on a mounted router in another file.
+        - Hono: ``v1.route('/chat', chat)``, ``admin.route('/', makeRoutes())``
+        - Express: ``app.use(routes)``, ``api.use('/api', router)``,
+          ``app.use('/admin', requireAuth, adminRouter)``. An identifier passed to
+          ``.use()`` may be a router or a middleware; the pipeline keeps it as a
+          mount only if it resolves to a router.
+
+        Returns ``(auth path patterns, uses, mounts)``. The patterns (from names
+        alone) feed the same-file check in Phase 1; uses and mounts carry the
+        router and position so the pipeline can resolve middleware across files
+        and carry a parent's auth and URL prefix down to mounted routers.
         """
         paths: list[str] = []
-        uses: list[ParsedRouterAuthUse] = []
+        uses: list[ParsedRouterUse] = []
         mounts: list[ParsedRouterMount] = []
 
         for node in self._iter_descendants(root):
@@ -2333,7 +2425,7 @@ class TypeScriptParser(LanguageParser):
                 continue
             prop = func_node.child_by_field_name("property")
             prop_name = self._text(prop, src) if prop else ""
-            if prop_name not in ("use", "route"):
+            if prop is None or prop_name not in ("use", "route"):
                 continue
             router = self._router_receiver(func_node, src)
             if router is None:
@@ -2341,41 +2433,69 @@ class TypeScriptParser(LanguageParser):
             args = node.child_by_field_name("arguments")
             if not args:
                 continue
-            arg_nodes = [c for c in args.children if c.type not in (",", "(", ")", "comment")]
-            line = node.start_point[0] + 1
+            arg_nodes = [c for c in args.named_children if c.type != "comment"]
+            line, column = prop.start_point[0] + 1, prop.start_point[1] + 1
 
             if prop_name == "route":
                 # parent.route('/prefix', child) or parent.route('/prefix', makeChild())
                 if len(arg_nodes) != 2 or arg_nodes[0].type not in ("string", "template_string"):
                     continue
-                target: Node | None = arg_nodes[1]
-                is_call = False
-                if target is not None and target.type == "call_expression":
-                    target = target.child_by_field_name("function")
-                    is_call = True
-                if target is None or target.type != "identifier":
-                    continue
-                mounts.append(
-                    ParsedRouterMount(
-                        parent=router,
-                        prefix=self._text(arg_nodes[0], src).strip("'\"`"),
-                        child=self._text(target, src),
-                        child_is_call=is_call,
-                        line=line,
+                child, is_call = self._mount_target(arg_nodes[1], src)
+                if child is not None:
+                    mounts.append(
+                        ParsedRouterMount(
+                            parent=router,
+                            prefix=self._text(arg_nodes[0], src).strip("'\"`"),
+                            child=child,
+                            child_is_call=is_call,
+                            line=line,
+                            column=column,
+                        )
                     )
-                )
                 continue
 
-            # .use([pattern], ...middleware) — no pattern means every path
-            path_pattern = "*"
+            # .use([pattern], ...middleware or routers) — no pattern means every path
+            pattern = "*"
             mw_nodes = arg_nodes
             if arg_nodes and arg_nodes[0].type in ("string", "template_string"):
-                path_pattern = self._text(arg_nodes[0], src).strip("'\"`")
+                pattern = self._text(arg_nodes[0], src).strip("'\"`")
                 mw_nodes = arg_nodes[1:]
-            mw_names = [name for mw in mw_nodes for name in self._middleware_names(mw, src)]
-            if any(kw in mw.lower() for mw in mw_names for kw in self._AUTH_MW_KEYWORDS):
-                paths.append(path_pattern)
-                uses.append(ParsedRouterAuthUse(router=router, pattern=path_pattern, line=line))
+            names: list[str] = []
+            inline_guard = False
+            for mw in mw_nodes:
+                child, is_call = self._mount_target(mw, src)
+                if child is not None:
+                    mounts.append(
+                        ParsedRouterMount(
+                            parent=router,
+                            prefix="/" if pattern in ("*", "/*") else pattern,
+                            child=child,
+                            child_is_call=is_call,
+                            line=line,
+                            column=column,
+                            middleware=list(names),
+                            inline_guard=inline_guard,
+                        )
+                    )
+                names.extend(self._middleware_names(mw, src))
+                if mw.type in ("arrow_function", "function_expression", "function") and self._detect_auth_guard(
+                    mw, src
+                ):
+                    inline_guard = True
+            uses.append(
+                ParsedRouterUse(
+                    router=router,
+                    pattern=pattern,
+                    line=line,
+                    column=column,
+                    middleware=names,
+                    inline_guard=inline_guard,
+                )
+            )
+            # Names only: this list feeds the order-insensitive same-file check in
+            # Phase 1. An inline guard is judged in the pipeline, against route order.
+            if any(auth_name_verdict(name, self._AUTH_MW_KEYWORDS) for name in names):
+                paths.append(pattern)
 
         return paths, uses, mounts
 
@@ -2387,16 +2507,18 @@ class TypeScriptParser(LanguageParser):
         - ``export const admin = new Hono()``  (an exported declaration)
         - ``const routes = new Hono()`` inside a factory function
         - ``const docs = new OpenAPIHono()``
-        - ``const api = express()``
+        - ``const api = express()``, ``const router = Router()``
+        - ``const api = Router().use(a).use(b)``  (a chain on a new router)
 
         Declarations are found at any depth: a router is as often built inside a
         ``function makeRoutes() { ... }`` factory or behind ``export`` as at the top
         level. Also records ``const x = createRoute({...})`` definitions in
-        ``self._openapi_route_defs`` for ``router.openapi(x, handler)``.
+        ``self._openapi_route_defs`` for ``router.openapi(x, handler)``, and which
+        constructor call each named chain starts from in ``self._chain_root_names``.
         """
-        router_constructors = {"hono", "openapihono", "express", "fastify", "koa", "router"}
         names: set[str] = set()
         self._openapi_route_defs: dict[str, Node] = {}
+        self._chain_root_names: dict[int, str] = {}
 
         for decl in self._iter_descendants(root):
             if decl.type != "variable_declarator":
@@ -2405,27 +2527,258 @@ class TypeScriptParser(LanguageParser):
             value_node = decl.child_by_field_name("value")
             if not name_node or not value_node or name_node.type != "identifier":
                 continue
-
-            # new Hono(), new Fastify(), etc.
-            if value_node.type == "new_expression":
-                constructor = value_node.child_by_field_name("constructor")
-                if constructor:
-                    ctor_text = self._text(constructor, src).split("<")[0].lower()
-                    if ctor_text in router_constructors:
-                        names.add(self._text(name_node, src).lower())
-
-            # express(), Router(), createRoute({...}), etc.
-            elif value_node.type == "call_expression":
+            if value_node.type == "call_expression":
                 func = value_node.child_by_field_name("function")
-                if func:
-                    if self._text(func, src) == "createRoute":
-                        self._openapi_route_defs[self._text(name_node, src)] = value_node
-                        continue
-                    func_text = self._text(func, src).split(".")[0].lower()
-                    if func_text in router_constructors:
-                        names.add(self._text(name_node, src).lower())
+                if func is not None and self._text(func, src) == "createRoute":
+                    self._openapi_route_defs[self._text(name_node, src)] = value_node
+                    continue
+            base = self._router_chain_base(value_node, src)
+            if (
+                base is not None
+                and base.type in ("new_expression", "call_expression")
+                and self._is_router_constructor(base, src)
+            ):
+                name = self._text(name_node, src).lower()
+                names.add(name)
+                self._chain_root_names[base.start_byte] = name
 
         return names
+
+    def _extract_router_exports(self, root: Node, src: bytes) -> dict[str, str]:
+        """Which routers this file exports, by export name (``"default"`` for a default export).
+
+        Lets the pipeline tell ``import admin from './admin'`` (the default router)
+        and ``import { chat } from './chat'`` (a named one) from an imported
+        middleware with the same shape.
+        """
+        exports: dict[str, str] = {}
+        routers: set[str] = getattr(self, "_dynamic_router_names", set())
+        for node in root.children:
+            if node.type != "export_statement":
+                continue
+            value = node.child_by_field_name("value")
+            if value is not None and any(c.type == "default" for c in node.children):
+                router = self._router_name_for(value, src)
+                if router:
+                    exports["default"] = router
+                continue
+            decl = node.child_by_field_name("declaration")
+            if decl is not None and decl.type in ("lexical_declaration", "variable_declaration"):
+                for d in decl.named_children:
+                    name_node = d.child_by_field_name("name") if d.type == "variable_declarator" else None
+                    if name_node is not None and self._text(name_node, src).lower() in routers:
+                        exports[self._text(name_node, src)] = self._text(name_node, src).lower()
+                continue
+            for clause in node.named_children:
+                if clause.type != "export_clause":
+                    continue
+                for spec in clause.named_children:
+                    if spec.type != "export_specifier":
+                        continue
+                    name_node = spec.child_by_field_name("name")
+                    alias_node = spec.child_by_field_name("alias")
+                    if name_node is not None and self._text(name_node, src).lower() in routers:
+                        exports[self._text(alias_node or name_node, src)] = self._text(name_node, src).lower()
+        return exports
+
+    def _detect_auth_guard(self, node: Node, src: bytes) -> bool:
+        """True when the code rejects with 401 or 403 in a branch whose condition
+        depends on a request credential: an authentication check, whatever it is
+        called (``operatorOnly``, a webhook handler that verifies a signature).
+
+        A credential is a cookie, or a request header that is not one of the
+        transport headers in ``_NON_CREDENTIAL_HEADERS`` (``Origin``, ``Content-Type``,
+        ...). The condition may read it directly, or test a variable assigned from it
+        (``const token = req.headers.authorization; if (!token) ...``, followed one
+        step further, ``const user = verify(token)``). That keeps a login handler that
+        answers 401 to a wrong password in the body, and an Origin allow-list that
+        answers 403, from counting as authentication.
+        """
+        # Cheap prefilter on the raw source: almost no function mentions both.
+        raw = self._text(node, src).lower()
+        if ("401" not in raw and "403" not in raw) or not any(marker in raw for marker in _CREDENTIAL_READS):
+            return False
+
+        reads = [n for n in self._iter_descendants(node) if self._is_credential_read(n, src)]
+        if not reads:
+            return False
+        read_spans = [(n.start_byte, n.end_byte) for n in reads]
+
+        def contains_read(target: Node) -> bool:
+            return any(target.start_byte <= start and end <= target.end_byte for start, end in read_spans)
+
+        tainted: set[str] = set()
+        declarators = [n for n in self._iter_descendants(node) if n.type == "variable_declarator"]
+        for _ in range(2):  # the read itself, then one assignment further
+            for decl in declarators:
+                name_node = decl.child_by_field_name("name")
+                value = decl.child_by_field_name("value")
+                if name_node is None or value is None or name_node.type != "identifier":
+                    continue
+                if contains_read(value) or any(
+                    n.type == "identifier" and self._text(n, src) in tainted for n in self._iter_descendants(value)
+                ):
+                    tainted.add(self._text(name_node, src))
+
+        for inner in self._iter_descendants(node):
+            if inner.type != "if_statement":
+                continue
+            branch = inner.child_by_field_name("consequence")
+            condition = inner.child_by_field_name("condition")
+            if branch is None or condition is None:
+                continue
+            if not any(
+                n.type == "number" and self._text(n, src) in _REJECT_STATUSES for n in self._iter_descendants(branch)
+            ):
+                continue
+            if contains_read(condition) or any(
+                n.type == "identifier" and self._text(n, src) in tainted for n in self._iter_descendants(condition)
+            ):
+                return True
+        return False
+
+    def _is_credential_read(self, node: Node, src: bytes) -> bool:
+        """A read of a cookie, or of a request header that can carry a credential.
+
+        Recognizes ``c.req.header('x')``, ``req.get('x')``, ``req.header('x')``,
+        ``request.headers.get('x')``, ``getHeader('x')``, ``req.headers.x``,
+        ``req.headers['x']``, ``getCookie(c, 'x')``, ``req.cookies``. A header given by
+        a constant rather than a literal counts: its name is unknown.
+        """
+
+        def header_name(args: Node | None, index: int = 0) -> str | None:
+            values = [a for a in args.named_children if a.type != "comment"] if args else []
+            if len(values) <= index:
+                return None
+            arg = values[index]
+            return self._text(arg, src).strip("'\"`").lower() if arg.type == "string" else None
+
+        if node.type == "call_expression":
+            func = node.child_by_field_name("function")
+            if func is None:
+                return False
+            callee = self._text(func, src).lower()
+            args = node.child_by_field_name("arguments")
+            if callee.endswith(("getcookie", ".cookie", ".signedcookie")):
+                return True
+            obj = func.child_by_field_name("object") if func.type == "member_expression" else None
+            obj_text = self._text(obj, src).lower() if obj is not None else ""
+            is_header_call = (
+                callee.endswith((".header", "getheader"))
+                or callee.endswith(".headers.get")
+                or (callee.endswith(".get") and obj_text.split(".")[-1] in ("req", "request"))
+            )
+            if not is_header_call:
+                return False
+            name = header_name(args)
+            return name not in _NON_CREDENTIAL_HEADERS
+        if node.type in ("member_expression", "subscript_expression"):
+            obj = node.child_by_field_name("object")
+            if obj is None:
+                return False
+            obj_text = self._text(obj, src).lower()
+            if node.type == "member_expression" and self._text(node, src).lower().endswith(
+                (".cookies", ".signedcookies")
+            ):
+                return True
+            if not obj_text.endswith(".headers"):
+                return False
+            if node.type == "member_expression":
+                prop = node.child_by_field_name("property")
+                name = self._text(prop, src).lower() if prop is not None else None
+                if name == "get":  # `.headers.get(...)` is handled as a call
+                    return False
+            else:
+                index = node.child_by_field_name("index")
+                name = (
+                    self._text(index, src).strip("'\"`").lower()
+                    if index is not None and index.type == "string"
+                    else None
+                )
+            return name not in _NON_CREDENTIAL_HEADERS
+        return False
+
+    def _code_text(self, node: Node, src: bytes) -> str:
+        """A node's source with string literals and comments blanked, so prose like
+        ``'missing authorization credentials'`` is not read as code."""
+        chunk = bytearray(src[node.start_byte : node.end_byte])
+        for inner in self._iter_descendants(node):
+            if inner.type in ("string", "template_string", "comment"):
+                start, end = inner.start_byte - node.start_byte, inner.end_byte - node.start_byte
+                chunk[start:end] = b" " * (end - start)
+        return chunk.decode("utf-8", errors="replace")
+
+    def _collect_dispatch_tables(self, root: Node, src: bytes) -> dict[str, list[str]]:
+        """Module-level objects whose values are references: ``const handlers = { a: onA, b }``.
+
+        Maps the variable to the names it holds, so ``handlers[kind](x)`` can be
+        linked to each function it may call.
+        """
+        tables: dict[str, list[str]] = {}
+        for stmt in root.children:
+            decl = stmt.child_by_field_name("declaration") if stmt.type == "export_statement" else stmt
+            if decl is None or decl.type not in ("lexical_declaration", "variable_declaration"):
+                continue
+            for d in decl.named_children:
+                if d.type != "variable_declarator":
+                    continue
+                name_node = d.child_by_field_name("name")
+                value = d.child_by_field_name("value")
+                while value is not None and value.type in (
+                    "as_expression",
+                    "satisfies_expression",
+                    "parenthesized_expression",
+                ):
+                    value = value.named_children[0] if value.named_children else None
+                if name_node is None or value is None or value.type != "object":
+                    continue
+                targets: list[str] = []
+                for member in value.named_children:
+                    if member.type == "pair":
+                        target = member.child_by_field_name("value")
+                        if target is not None and target.type == "identifier":
+                            targets.append(self._text(target, src))
+                    elif member.type == "shorthand_property_identifier":
+                        targets.append(self._text(member, src))
+                if targets:
+                    tables[self._text(name_node, src)] = targets
+        return tables
+
+    def _extract_dispatch_calls(self, node: Node, src: bytes) -> list[str]:
+        """Names reachable through a dispatch-table call in this body (``handlers[kind](x)``)."""
+        tables: dict[str, list[str]] = getattr(self, "_dispatch_tables", {})
+        if not tables:
+            return []
+        found: list[str] = []
+        for inner in self._iter_descendants(node):
+            if inner.type != "call_expression":
+                continue
+            func = inner.child_by_field_name("function")
+            if func is None or func.type != "subscript_expression":
+                continue
+            obj = func.child_by_field_name("object")
+            if obj is None or obj.type != "identifier":
+                continue
+            for target in tables.get(self._text(obj, src), []):
+                if target not in found:
+                    found.append(target)
+        return found
+
+    def _is_test_file(self, file_path: str, root: Node, src: bytes) -> bool:
+        """Test location or suffix (``__tests__/``, ``.test.ts``), or a ``test-*.ts`` /
+        ``spec-*.ts`` file that actually contains top-level test blocks."""
+        if _TEST_FILE_RE.search(file_path):
+            return True
+        if not _TEST_NAMED_FILE_RE.search(file_path):
+            return False
+        for stmt in root.children:
+            if stmt.type != "expression_statement" or not stmt.named_children:
+                continue
+            call = stmt.named_children[0]
+            func = call.child_by_field_name("function") if call.type == "call_expression" else None
+            if func is not None and self._text(func, src).split(".")[0] in _TEST_BLOCK_FUNCTIONS:
+                return True
+        return False
 
     def _openapi_route_spec(self, node: Node, src: bytes) -> tuple[str, str] | None:
         """``(method, path)`` of a ``createRoute({ method, path, ... })`` definition
@@ -2470,16 +2823,17 @@ class TypeScriptParser(LanguageParser):
         if not func_node or func_node.type != "member_expression":
             return None
 
-        # Only match router-like objects, not request/response objects
-        router = self._router_receiver(func_node, src)
-        if router is None:
-            return None
-
+        # The method name first: it is the cheap test, and most member calls fail it.
         prop = func_node.child_by_field_name("property")
         if not prop:
             return None
         method_name = self._text(prop, src).lower()
         if method_name not in _ROUTE_METHODS and method_name != "openapi":
+            return None
+
+        # Only match router-like objects, not request/response objects
+        router = self._router_receiver(func_node, src)
+        if router is None:
             return None
 
         args = node.child_by_field_name("arguments")
@@ -2528,7 +2882,10 @@ class TypeScriptParser(LanguageParser):
             path=path_arg,
             handler_name=handler_name or "<anonymous>",
             file_path=file_path,
-            line=node.start_point[0] + 1,
+            # The method name's position, not the call's: every call in a chain
+            # (`Router().get(...).post(...)`) starts where the chain starts.
+            line=prop.start_point[0] + 1,
+            column=prop.start_point[1] + 1,
             end_line=node.end_point[0] + 1,
             middleware=middleware,
             router=router,
@@ -2561,6 +2918,8 @@ class TypeScriptParser(LanguageParser):
             calls=self._extract_calls(body, src) if body else [],
             renders=self._extract_renders(body, src) if body else [],
             calls_with_args=self._extract_call_arg_refs(body, src) if body else [],
+            auth_guard=self._detect_auth_guard(body, src) if body else False,
+            dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
         )
 
     def _try_get_exported_func_name(self, node: Node, src: bytes) -> str | None:
@@ -2846,7 +3205,7 @@ class JavaScriptParser(LanguageParser):
         root = tree.root_node
         src = content.encode()
 
-        is_test_file = bool(_TEST_FILE_RE.search(file_path))
+        is_test_file = self._ts_parser._is_test_file(file_path, root, src)
         # Delegate to TS parser's parse_file logic but with JS language tag
         # Extract env var references
         from gristle.parsers.env_vars import extract_env_var_refs
@@ -2861,13 +3220,15 @@ class JavaScriptParser(LanguageParser):
             detect_unsafe_calls,
         )
 
+        self._ts_parser._dispatch_tables = self._ts_parser._collect_dispatch_tables(root, src)
         classes = self._ts_parser._extract_classes(root, src, file_path)
         functions = self._ts_parser._extract_module_functions(root, src, file_path)
         # Extract routes now so inline arrow/function handlers can be drained into
         # `functions` (becoming Function nodes) before the security scan below.
         routes = self._ts_parser._extract_routes(root, src, file_path)
         functions.extend(self._ts_parser._synth_route_handlers)
-        auth_mw_paths, router_auth_uses, router_mounts = self._ts_parser._extract_router_wiring(root, src)
+        auth_mw_paths, router_uses, router_mounts = self._ts_parser._extract_router_wiring(root, src)
+        router_exports = self._ts_parser._extract_router_exports(root, src)
 
         file_security = (
             detect_hardcoded_secrets(content, "javascript") + detect_sql_injection(content, "javascript")
@@ -2909,7 +3270,8 @@ class JavaScriptParser(LanguageParser):
             security_findings=file_security,
             auth_middleware_paths=auth_mw_paths,
             router_mounts=router_mounts,
-            router_auth_uses=router_auth_uses,
+            router_uses=router_uses,
+            router_exports=router_exports,
             react_directive=self._ts_parser._detect_react_directive(root, src),
         )
 

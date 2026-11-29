@@ -19,6 +19,13 @@ export async function ownerDelegation(c: Context, next: Next) {
   await next();
 }
 
+// Lets every request through; sets the user when a token is present.
+export async function optionalAuth(c: Context, next: Next) {
+  const token = c.req.header('authorization');
+  if (token) c.set('user', token);
+  await next();
+}
+
 // Rejects every caller that is not an operator. Nothing in its name says so.
 export async function operatorOnly(c: Context, next: Next) {
   if (c.req.header('x-operator') !== 'expected') return c.json({ error: 'forbidden' }, 403);

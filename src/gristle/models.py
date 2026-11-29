@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 # How a CALLS edge was resolved, ranked by confidence (higher = more reliable).
@@ -15,9 +16,68 @@ RESOLUTION_RANK: dict[str, int] = {
     "import": 4,  # name/method imported from a resolved file
     "dotted": 4,  # self/this, ClassName.method, imported-module method
     "same_file": 3,  # bare name defined in the same file
+    "dispatch": 3,  # a call through a dispatch table (`handlers[kind](x)`): may reach this entry
     "method_name": 2,  # obj.method(), receiver unidentified: matched on the method name alone
     "unique_global": 2,  # only one function with that name repo-wide (weakest)
 }
+
+
+# Names that mark middleware as authentication. Shared by the TS/JS parser (for
+# `.use()` registrations) and the pipeline (for resolving middleware across files).
+AUTH_MIDDLEWARE_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "auth",
+        "login",
+        "permission",
+        "protect",
+        "jwt",
+        "token",
+        "verify",
+        "guard",
+        "session",
+        "bearer",
+        "oauth",
+        "apikey",
+        "api_key",
+        "credentials",
+        "clerk",
+        "passport",
+        "unkey",
+    }
+)
+
+# A name with one of these lets unauthenticated requests through: `auth.optional`,
+# `optionalAuth`, `maybeUser`. Checked before the keywords, so it wins.
+NOT_AUTH_MARKERS: tuple[str, ...] = ("optional", "maybe")
+
+
+# "author" contains "auth" but is not about authentication (`authorMapper`, `coAuthor`);
+# "authorize" / "authorization" / "unauthorized" are.
+_AUTHOR_RE = re.compile(r"author(?!i[sz])")
+
+
+def auth_name_verdict(name: str, keywords: frozenset[str] = AUTH_MIDDLEWARE_KEYWORDS) -> bool | None:
+    """What a middleware or decorator NAME says about authentication.
+
+    False when it is marked optional, True when it carries an auth keyword, None when
+    the name says nothing (the caller may then look at what the function does).
+    """
+    lower = name.lower()
+    if any(marker in lower for marker in NOT_AUTH_MARKERS):
+        return False
+    scrubbed = _AUTHOR_RE.sub("", lower)
+    if any(keyword in scrubbed for keyword in keywords):
+        return True
+    return None
+
+
+def mentions_auth(name: str) -> bool:
+    """Whether a called function's name is about authentication: ``requireAuth``,
+    ``authorize``, ``isAuthenticated``; not ``authorMapper`` or ``optionalAuth``."""
+    lower = name.lower()
+    if any(marker in lower for marker in NOT_AUTH_MARKERS):
+        return False
+    return "auth" in _AUTHOR_RE.sub("", lower)
 
 
 def resolution_confidence(resolution: str | None) -> str:
@@ -116,6 +176,12 @@ class ParsedFunction:
     )  # Exception type names raised/thrown (Python raise, JS/TS throw new)
     catches: list[str] = field(default_factory=list)  # Exception type names caught (Python except <Type>)
     has_error_handling: bool = False  # Body contains a try/except (Python) or try/catch (JS/TS)
+    # Reads a request header or cookie and rejects with 401/403 in a branch: an
+    # authentication check, whatever the function is called (JS/TS only).
+    auth_guard: bool = False
+    # Functions a dispatch table this body indexes and calls may reach:
+    # `const handlers = { a: onA }` ... `handlers[kind](x)` gives ["onA"] (JS/TS only).
+    dispatch_calls: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -182,7 +248,8 @@ class ParsedRoute:
     line: int
     end_line: int = 0  # End line of handler body (for source loading)
     middleware: list[str] = field(default_factory=list)
-    router: str = ""  # Lower-cased router/app variable the route was registered on
+    router: str = ""  # Router the route was registered on (lower-cased variable, or a synthetic name)
+    column: int = 0  # Column of the registration, to order it against `.use()` on the same router
 
 
 @dataclass(slots=True)
@@ -192,20 +259,31 @@ class ParsedRouterMount:
     Lets the pipeline give the child's routes their full URL prefix and the auth
     the parent applied before the mount, across files."""
 
-    parent: str  # Lower-cased parent router variable
-    prefix: str  # Mount path, e.g. "/chat"
+    parent: str  # Parent router (lower-cased variable, or a synthetic name)
+    prefix: str  # Mount path, e.g. "/chat"; "/" for Express `app.use(router)`
     child: str  # Mounted identifier as written (router variable or factory function)
     child_is_call: bool  # True for ``parent.route('/x', makeRouter())``
     line: int
+    column: int = 0
+    # Express: middleware passed before the router in the same call,
+    # `app.use('/admin', requireAuth, adminRouter)` gives ["requireAuth"].
+    middleware: list[str] = field(default_factory=list)
+    inline_guard: bool = False  # an inline middleware before the router is an auth check
 
 
 @dataclass(slots=True)
-class ParsedRouterAuthUse:
-    """Auth middleware registered on a router: ``v1.use('*', keyAuth)``."""
+class ParsedRouterUse:
+    """Middleware registered on a router: ``v1.use('*', keyAuth)``, ``app.use(cors())``.
 
-    router: str  # Lower-cased router variable
+    Every ``.use()`` is recorded; whether it authenticates is decided in the pipeline,
+    where a middleware name can be resolved to the function it refers to."""
+
+    router: str  # Router (lower-cased variable, or a synthetic name)
     pattern: str  # Path pattern, "*" when none was given
     line: int
+    column: int = 0
+    middleware: list[str] = field(default_factory=list)  # names referenced by the arguments
+    inline_guard: bool = False  # an inline middleware argument is an auth check
 
 
 @dataclass(slots=True)
@@ -277,7 +355,9 @@ class ParsedFile:
     security_findings: list[SecurityFinding] = field(default_factory=list)  # File-level findings
     auth_middleware_paths: list[str] = field(default_factory=list)  # Path patterns with auth middleware
     router_mounts: list[ParsedRouterMount] = field(default_factory=list)  # parent.route(prefix, child)
-    router_auth_uses: list[ParsedRouterAuthUse] = field(default_factory=list)  # router.use(pattern, auth)
+    router_uses: list[ParsedRouterUse] = field(default_factory=list)  # router.use(pattern, ...middleware)
+    # Export name -> router it exports ("default" for a default export)
+    router_exports: dict[str, str] = field(default_factory=dict)
     react_directive: str | None = None  # "use client" or "use server" (Next.js)
 
 

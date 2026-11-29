@@ -18,7 +18,7 @@ from gristle.ingestion.batch import BatchCollector
 from gristle.ingestion.textio import read_text_file
 from gristle.ingestion.walker import WalkedFile, walk_config_files, walk_repo
 from gristle.logging import Timer
-from gristle.models import RESOLUTION_RANK
+from gristle.models import AUTH_MIDDLEWARE_KEYWORDS, RESOLUTION_RANK, ParsedFunction, auth_name_verdict, mentions_auth
 from gristle.parsers.config import parse_config_file
 from gristle.parsers.markdown import MarkdownParser
 from gristle.parsers.registry import ParserRegistry
@@ -29,7 +29,6 @@ if TYPE_CHECKING:
         CodeReference,
         ParsedClass,
         ParsedFile,
-        ParsedFunction,
         ParsedImport,
         ParsedRoute,
         ParsedRouterMount,
@@ -156,6 +155,8 @@ class IngestionPipeline:
         self._func_return_types: dict[str, str] = {}
         # Route auth: func_id -> decorators list (for has_auth resolution)
         self._func_decorators: dict[str, list[str]] = {}
+        # Functions that read a request credential and reject with 401/403 (auth checks)
+        self._auth_guard_ids: set[str] = set()
         # Import resolution tracking: import_id -> resolved boolean
         self._import_resolved: dict[str, bool] = {}
         # Test file import targets: test_file_path -> set of production file_ids (JS/TS only)
@@ -230,6 +231,7 @@ class IngestionPipeline:
         self._func_typed_params.clear()
         self._func_return_types.clear()
         self._func_decorators.clear()
+        self._auth_guard_ids.clear()
         self._import_resolved.clear()
         self._test_file_import_targets.clear()
         self._auth_middleware_paths.clear()
@@ -853,16 +855,14 @@ class IngestionPipeline:
         """Detect whether a route has authentication based on middleware, decorators, and app-level middleware."""
         # Check route middleware for auth keywords
         for mw in route.middleware:
-            mw_lower = mw.lower()
-            if any(kw in mw_lower for kw in self._AUTH_KEYWORDS):
+            if auth_name_verdict(mw, self._AUTH_KEYWORDS):
                 return True
 
         # Check handler function decorators for auth keywords
         if handler_id:
             decorators = self._func_decorators.get(handler_id, [])
             for dec in decorators:
-                dec_lower = dec.lower()
-                if any(kw in dec_lower for kw in self._AUTH_KEYWORDS):
+                if auth_name_verdict(dec, self._AUTH_KEYWORDS):
                     return True
 
         # Check app-level auth middleware paths
@@ -927,7 +927,7 @@ class IngestionPipeline:
     _MAX_MOUNT_DEPTH = 8
 
     def _resolve_router_mounts(self, parsed_files: list[ParsedFile]) -> int:
-        """Carry each parent router's URL prefix and auth down to mounted routers.
+        """Give routes their served URL and the auth that guards them, across files.
 
         A route is registered against its own router with a file-local path
         (``chat.post('/stream')``); the prefix and usually the auth come from where
@@ -936,39 +936,70 @@ class IngestionPipeline:
             v1.use('*', keyAuth)          // index.ts
             v1.route('/chat', chat)       // index.ts  -> POST /v1/chat/stream, authenticated
 
-        Follows ``parent.route(prefix, child)`` mounts (Hono) from each router up to
-        its roots and updates the Route nodes: ``full_path`` gets the joined
-        prefixes, and ``has_auth`` becomes true when EVERY mount chain passes an
-        auth ``.use()`` registered before the mount (middleware added after a mount
-        does not apply to it). A router mounted both behind auth and in the open
-        stays unauthenticated. Returns the number of routes updated.
+        Follows mounts from each router up to its roots: Hono ``parent.route(prefix,
+        child)`` and Express ``parent.use([prefix], [middleware...], child)``, where
+        the child is a router variable, an imported router, or a factory call.
+        Updates the Route nodes: ``full_path`` gets the joined prefixes, and
+        ``has_auth`` becomes true when any of these holds:
+
+        - every mount chain passes an auth ``.use()`` registered before the mount
+          (middleware added after a mount does not apply to it), or auth middleware
+          given in the mounting call itself;
+        - an auth ``.use()`` on the route's own router precedes the route;
+        - a per-route middleware resolves to an auth check;
+        - the route's handler is itself an auth check (it reads a credential and
+          rejects with 401/403).
+
+        "Auth" for a middleware name: its name says so (``auth_name_verdict``), or it
+        resolves to a function that is an auth check. A router also mounted somewhere
+        unguarded stays unauthenticated. Returns the number of routes updated.
         """
+        Position = tuple[int, int]
+        pf_by_path = {pf.path: pf for pf in parsed_files}
         routes_by_router: dict[tuple[str, str], list[ParsedRoute]] = {}
         file_routers: dict[str, set[str]] = {}
-        auth_uses: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        router_exports: dict[str, dict[str, str]] = {}
         for pf in parsed_files:
+            routers = file_routers.setdefault(pf.path, set())
             for route in pf.routes:
                 if route.router:
                     routes_by_router.setdefault((pf.path, route.router), []).append(route)
-                    file_routers.setdefault(pf.path, set()).add(route.router)
-            for mount in pf.router_mounts:
-                file_routers.setdefault(pf.path, set()).add(mount.parent)
-            for use in pf.router_auth_uses:
-                auth_uses.setdefault((pf.path, use.router), []).append((use.line, use.pattern))
+                    routers.add(route.router)
+            routers.update(m.parent for m in pf.router_mounts)
+            routers.update(u.router for u in pf.router_uses)
+            routers.update(pf.router_exports.values())
+            if pf.router_exports:
+                router_exports[pf.path] = pf.router_exports
 
-        # child router -> [(parent router, prefix, line of the mount)]
-        mounted_at: dict[tuple[str, str], list[tuple[tuple[str, str], str, int]]] = {}
+        # child router -> [(parent router, prefix, position of the mount, guarded by the mounting call)]
+        mounted_at: dict[tuple[str, str], list[tuple[tuple[str, str], str, Position, bool]]] = {}
+        # (file, parent, position, name): arguments that turned out to be routers, not middleware
+        mounted_args: set[tuple[str, str, Position, str]] = set()
         for pf in parsed_files:
             for mount in pf.router_mounts:
-                child = self._resolve_mounted_router(pf, mount, file_routers)
+                child = self._resolve_mounted_router(pf, mount, file_routers, router_exports)
+                if child is None or child == (pf.path, mount.parent):
+                    continue
                 # A test that mounts a production router on a bare app
                 # (`new Hono().route('/', chat)`) is not a way to reach it.
-                if child is not None and pf.is_test_file and child[0] not in self._test_file_paths:
+                if pf.is_test_file and child[0] not in self._test_file_paths:
                     continue
-                if child is not None:
-                    mounted_at.setdefault(child, []).append(((pf.path, mount.parent), mount.prefix, mount.line))
-        if not mounted_at:
-            return 0
+                position = (mount.line, mount.column)
+                mounted_args.add((pf.path, mount.parent, position, mount.child))
+                guarded = mount.inline_guard or any(self._is_auth_middleware(n, pf) for n in mount.middleware)
+                mounted_at.setdefault(child, []).append(((pf.path, mount.parent), mount.prefix, position, guarded))
+
+        # router -> [(position, pattern)] of .use() calls that authenticate
+        auth_uses: dict[tuple[str, str], list[tuple[Position, str]]] = {}
+        for pf in parsed_files:
+            for use in pf.router_uses:
+                position = (use.line, use.column)
+                names = [n for n in use.middleware if (pf.path, use.router, position, n) not in mounted_args]
+                if use.inline_guard or any(self._is_auth_middleware(n, pf) for n in names):
+                    auth_uses.setdefault((pf.path, use.router), []).append((position, use.pattern))
+
+        def covers(pattern: str, path: str) -> bool:
+            return pattern in ("*", "/*") or self._path_matches_pattern(path, pattern)
 
         def join(prefix: str, path: str) -> str:
             joined = f"{prefix.rstrip('/')}/{path.lstrip('/')}"
@@ -980,10 +1011,10 @@ class IngestionPipeline:
             if not mounts or depth >= self._MAX_MOUNT_DEPTH:
                 return [("", False)]
             found: list[tuple[str, bool]] = []
-            for parent, prefix, line in mounts:
-                guarded_here = any(
-                    use_line < line and (pattern in ("*", "/*") or self._path_matches_pattern(prefix, pattern))
-                    for use_line, pattern in auth_uses.get(parent, [])
+            for parent, prefix, position, mount_guarded in mounts:
+                guarded_here = mount_guarded or any(
+                    use_position < position and covers(pattern, prefix)
+                    for use_position, pattern in auth_uses.get(parent, [])
                 )
                 for parent_prefix, parent_guarded in chains(parent, depth + 1):
                     found.append((join(parent_prefix, prefix), parent_guarded or guarded_here))
@@ -991,16 +1022,27 @@ class IngestionPipeline:
 
         updates: list[dict[str, Any]] = []
         for router, routes in routes_by_router.items():
-            if router not in mounted_at:
-                continue
-            reachable = sorted(chains(router, 0))
+            pf = pf_by_path[router[0]]
+            mounted = router in mounted_at
+            reachable = sorted(chains(router, 0)) if mounted else [("", False)]
             prefix = reachable[0][0]
-            guarded = all(is_guarded for _, is_guarded in reachable)
+            chain_guarded = mounted and all(is_guarded for _, is_guarded in reachable)
+            own_uses = auth_uses.get(router, [])
             for route in routes:
+                guarded = (
+                    chain_guarded
+                    or any(
+                        position < (route.line, route.column) and covers(pattern, route.path)
+                        for position, pattern in own_uses
+                    )
+                    or any(self._is_auth_middleware(n, pf) for n in route.middleware)
+                )
+                if not mounted and not guarded:
+                    continue
                 updates.append(
                     {
                         "id": f"route::{route.file_path}::L{route.line}::{route.method}",
-                        "full_path": join(prefix, route.path),
+                        "full_path": join(prefix, route.path) if mounted else route.path,
                         "guarded": guarded,
                     }
                 )
@@ -1010,20 +1052,43 @@ class IngestionPipeline:
                 "SET r.full_path = item.full_path, r.has_auth = (r.has_auth OR item.guarded)",
                 {"items": updates[i : i + self._batch_size]},
             )
+        # A handler that rejects unauthenticated requests itself guards its route.
+        self.graph.execute("MATCH (r:Route)-[:HANDLES]->(f:Function) WHERE f.auth_guard = true SET r.has_auth = true")
         return len(updates)
+
+    def _is_auth_middleware(self, name: str, pf: ParsedFile) -> bool:
+        """Whether a middleware named in *pf* authenticates: its name says so, or it
+        resolves to a function that is an auth check (``operatorOnly`` that rejects
+        a request without the right header). A name marked optional never does."""
+        verdict = auth_name_verdict(name, AUTH_MIDDLEWARE_KEYWORDS)
+        if verdict is not None:
+            return verdict
+        caller = ParsedFunction(
+            name="<module>",
+            qualified_name=f"{pf.path}::<module>",
+            file_path=pf.path,
+            start_line=0,
+            end_line=0,
+            signature="",
+        )
+        match = self._find_callee(name, caller, pf)
+        return match is not None and match[0] in self._auth_guard_ids
 
     def _resolve_mounted_router(
         self,
         pf: ParsedFile,
         mount: ParsedRouterMount,
         file_routers: dict[str, set[str]],
+        router_exports: dict[str, dict[str, str]],
     ) -> tuple[str, str] | None:
-        """Find the ``(file, router variable)`` a mount refers to, or None.
+        """Find the ``(file, router)`` a mount refers to, or None when the argument is
+        not a router (an ordinary middleware passed to ``.use()``).
 
         ``mount.child`` is a router variable or, for ``parent.route('/x', make())``,
         a factory function. Resolved in the mounting file first, then through that
-        file's imports. A factory (or a default export under another name) maps to
-        its file's router only when that file defines exactly one.
+        file's imports: a named import must name a router the target exports, a
+        default import maps to the target's default-exported router, and a factory
+        maps to its file's router only when that file builds exactly one.
         """
         name = mount.child
         if not mount.child_is_call and name.lower() in file_routers.get(pf.path, set()):
@@ -1044,12 +1109,17 @@ class IngestionPipeline:
         if target_path is None:
             return None
 
-        routers = file_routers.get(target_path, set())
-        if not mount.child_is_call and original.lower() in routers:
-            return target_path, original.lower()
-        candidates = routers - {mount.parent} if target_path == pf.path else routers
-        if len(candidates) == 1:
-            return target_path, next(iter(candidates))
+        if mount.child_is_call:
+            routers = file_routers.get(target_path, set())
+            candidates = routers - {mount.parent} if target_path == pf.path else routers
+            return (target_path, next(iter(candidates))) if len(candidates) == 1 else None
+
+        exports = router_exports.get(target_path, {})
+        if original in exports:
+            return target_path, exports[original]
+        named = self._exported_file_entities.get(target_path, {})
+        if "default" in exports and original not in named:  # a default import
+            return target_path, exports["default"]
         return None
 
     def _build_variable(self, file_id: str, var: ParsedVariable, batch: BatchCollector) -> None:
@@ -1208,12 +1278,14 @@ class IngestionPipeline:
         # Store decorators for route auth detection
         if func.decorators:
             self._func_decorators[func_id] = func.decorators
+        if func.auth_guard:
+            self._auth_guard_ids.add(func_id)
 
         # Whether the body calls an auth/session helper (Next.js `auth()`,
         # NextAuth `getServerSession`, Clerk `currentUser`, ...). Captured from
         # raw call names so it works even when the callee import doesn't resolve.
         calls_auth = any(
-            "auth" in c.lower()
+            mentions_auth(c)
             or c.lower() in ("getserversession", "getsession", "currentuser", "getcurrentuser", "requireuser")
             for c in func.calls
         )
@@ -1226,6 +1298,7 @@ class IngestionPipeline:
                 "qualified_name": func.qualified_name,
                 "file_path": func.file_path,
                 "calls_auth": calls_auth,
+                "auth_guard": func.auth_guard,
                 "start_line": func.start_line,
                 "end_line": func.end_line,
                 "signature": func.signature,
@@ -1817,6 +1890,15 @@ class IngestionPipeline:
             if bare_name.startswith("use") and len(bare_name) > 3 and bare_name[3].isupper():
                 batch.add_merge_relationship("USES_HOOK", caller_id, callee_id)
 
+        # `handlers[kind](x)`: the body may call any function in the table. Linked at
+        # low confidence, and only where no direct call already links the pair.
+        for name in func.dispatch_calls:
+            match = self._find_callee(name, func, pf)
+            if match is None or not match[0].startswith("func::") or match[0] in best:
+                continue
+            best[match[0]] = "dispatch"
+            self._calls_adjacency.setdefault(caller_id, []).append(match[0])
+
         for callee_id, method in best.items():
             batch.add_merge_relationship("CALLS", caller_id, callee_id, {"resolution": method})
 
@@ -1922,7 +2004,7 @@ class IngestionPipeline:
             if typed:
                 return typed, "typed_receiver"
             # Weak dotted fallbacks (bare method name in same file / unique global).
-            # Labelled apart from the strong matches above: the receiver was never
+            # Labeled apart from the strong matches above: the receiver was never
             # identified, so this is a guess on the method name alone.
             result = self._resolve_dotted_call(call_name, caller, context_file, allow_method_fallback=True)
             if result:

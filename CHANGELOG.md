@@ -6,11 +6,27 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 10. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 11. Existing graphs should be re-ingested** — they hold false call
 edges and unauthenticated-route flags that this release stops producing. A consumer that keys
-re-ingestion on `schema_version` (Ziggy does) will refresh on its next access.
+re-ingestion on `schema_version` (Ziggy does) will refresh on its next access. (10 brought the
+call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones below.)
 
 ### Fixed
+- **Auth checks recognized by what they do, not their name.** Middleware such as `operatorOnly`
+  that rejects with 401/403 when a request credential is missing, and a handler that verifies
+  a webhook signature itself, now authenticate their routes (`Function.auth_guard`). An Origin
+  allow-list answering 403 does not count, nor a login that answers 401 to a wrong password.
+- **`auth.optional` and `optionalAuth` no longer count as authentication**, and names containing
+  `author` (`authorMapper`) no longer count as auth anywhere. On a public Express app the five
+  routes using `auth.optional` were reported as authenticated, and three of them were also
+  hidden from the unauthenticated list by a helper named `authorMapper`.
+- **Express mounts are followed.** `app.use(routes)`, `Router().use('/api', api)`, default-exported
+  and chained routers now give routes their served URL (`/api/tags`, not `/tags`) and carry
+  auth from the mounting call (`app.use('/admin', requireAuth, adminRouter)`).
+- **`gristle_unauthenticated_routes` no longer hides a route because it has any middleware.** It
+  relies on `has_auth`, so a route whose only middleware is a validator is reported.
+- **Production files named `test-*.ts` were classified as tests** (a coverage route, a test
+  runner). Such a file is a test only if it has top-level `describe`/`it`/`test` blocks.
 - **False `CALLS` edges from method calls on built-ins.** `JSON.parse`, `console.warn`,
   `items.join`, `cache.set`, `c.req.param` were bound to whichever repo function shared the
   method name and reported at *medium* confidence. On a 2,000-file Hono app this was at least
@@ -72,6 +88,9 @@ re-ingestion on `schema_version` (Ziggy does) will refresh on its next access.
   also returns `has_auth`.
 - `Dependency.resolved_version` — the version the lockfile installs (empty when none is found).
 - `CALLS.resolution = "method_name"` (see Fixed). Additive: existing labels are unchanged.
+- `CALLS.resolution = "dispatch"` (low confidence): `handlers[kind](x)` with a module-level
+  `const handlers = { create: onCreate, ... }` links to each entry.
+- `Function.auth_guard` (see Fixed).
 
 ### Changed
 - **`gristle_flag_analysis` precision (labelling fixes, no schema change).** These change the

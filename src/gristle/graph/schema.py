@@ -48,7 +48,11 @@ logger = logging.getLogger(__name__)
 # nodes gain `full_path` and inherit `has_auth` from the router they are mounted on, and
 # routes on exported / factory-built / OpenAPIHono routers are now detected; (c) Dependency
 # nodes gain `resolved_version` (lockfile) and are advisory-checked against it.
-GRAPH_SCHEMA_VERSION = 10
+# 11 = auth and dispatch: Function.auth_guard (reads a request credential and rejects with
+# 401/403); Route.has_auth now honors middleware that resolves to such a function, a
+# handler that is one, Express `.use()` mounts, and `optional` auth names; CALLS edges
+# with resolution "dispatch" for calls through a dispatch table.
+GRAPH_SCHEMA_VERSION = 11
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).

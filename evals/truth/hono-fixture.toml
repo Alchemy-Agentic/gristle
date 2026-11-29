@@ -1,8 +1,8 @@
 # Truth set for evals/fixtures/hono-app.
 #
 # Every expectation below was written from the fixture's source, not from Gristle's
-# output. Where Gristle is wrong today the check carries `known_gap` with the reason;
-# the harness reports it without failing, and fails if it ever starts passing while
+# output. A check Gristle fails for an understood reason carries `known_gap` with the
+# reason; the harness reports it without failing, and fails if it starts passing while
 # still marked (so a fix has to be acknowledged here).
 
 [repo]
@@ -35,10 +35,14 @@ expected = ["src/services/room.ts::describeRoom", "src/services/dispatch.ts::onC
 target = "src/services/room.ts::RoomService.announce"
 expected = ["src/services/room.ts::RoomService.join"]
 
+# Called only through the dispatch table (`handlers[kind](name)`).
 [[callers]]
 target = "src/services/dispatch.ts::onCreate"
 expected = ["src/services/dispatch.ts::dispatch"]
-known_gap = "Dispatch through a map (`handlers[kind](name)`) has no call edge; name-based resolution cannot see it."
+
+[[callers]]
+target = "src/services/dispatch.ts::onDelete"
+expected = ["src/services/dispatch.ts::dispatch"]
 
 # ---------------------------------------------------------------- routes
 # route = "METHOD full path as served"; auth = is the route behind an authentication check.
@@ -58,7 +62,14 @@ expected = [
 [[routes]]
 file = "src/routes/ops.ts"
 expected = [{ route = "GET /ops/status", auth = true }]
-auth_known_gap = "`operatorOnly` is an auth check that no keyword in its name reveals."
+
+[[routes]]
+file = "src/routes/session.ts"
+expected = [{ route = "POST /session/login", auth = false }]
+
+[[routes]]
+file = "src/routes/feed.ts"
+expected = [{ route = "GET /feed/latest", auth = false }]
 
 [[routes]]
 file = "src/routes/v1/admin.ts"
@@ -71,7 +82,6 @@ expected = [{ route = "GET /v1/admin/agents/:id", auth = true }]
 [[routes]]
 file = "src/routes/v1/webhooks.ts"
 expected = [{ route = "POST /v1/webhooks/github", auth = true }]
-auth_known_gap = "The handler verifies a signature in its own body; only middleware and decorators are examined."
 
 [[routes]]
 file = "src/routes/v1/chat.ts"
@@ -91,10 +101,16 @@ expected = [
 file = "src/routes/v1/test-gaps.ts"
 expected = [{ route = "GET /v1/test-gaps", auth = true }]
 
-# What gristle_unauthenticated_routes should report: the four routes that really are open.
+# What gristle_unauthenticated_routes should report: the routes that really are open.
 [unauthenticated]
-expected = ["GET /health", "GET /docs/items", "POST /docs/items", "GET /docs/reference"]
-known_gap = "Also reports GET /ops/status and POST /v1/webhooks/github (see the two auth gaps above)."
+expected = [
+    "GET /health",
+    "GET /docs/items",
+    "POST /docs/items",
+    "GET /docs/reference",
+    "POST /session/login",
+    "GET /feed/latest",
+]
 
 # ---------------------------------------------------------------- imports, tests, exports
 
@@ -115,12 +131,11 @@ expected = [
 
 [[tests_for]]
 target = "src/services/util.ts::formatLabel"
-expected_files = ["src/__tests__/util.test.ts"]
+expected_files = ["src/__tests__/util.test.ts", "scripts/test-smoke.ts"]
 
 [test_files]
-test = ["src/__tests__/util.test.ts"]
+test = ["src/__tests__/util.test.ts", "scripts/test-smoke.ts"]
 not_test = ["src/routes/v1/test-gaps.ts", "src/services/util.ts"]
-known_gap = "A production file named `test-*.ts` is classified as a test file by its name."
 
 # `dead`: exported and imported nowhere. `live`: exported and imported by another file.
 [dead_exports]
