@@ -381,7 +381,7 @@ class TestWrappedMiddleware:
         parsed = _parse(
             "src/mw.ts",
             "export const operatorOnly = createMiddleware<Env>(async (c, next) => {\n"
-            "  const verdict = verifyOperator(c.req.header('X-Admin-Key'));\n"
+            "  const verdict = verifyOperator(c.req.header('X-Operator-Key'));\n"
             "  if (verdict !== 'ok') return c.json({ error: 'operator key required' }, 401);\n"
             "  return next();\n});\n",
         )
@@ -430,7 +430,7 @@ class TestUsePathsFromVariables:
 
     MIDDLEWARE = (
         "export const operatorOnly = createMiddleware(async (c, next) => {\n"
-        "  if (c.req.header('X-Admin-Key') !== 'ok') return c.json({}, 401);\n  return next();\n});\n"
+        "  if (c.req.header('X-Operator-Key') !== 'ok') return c.json({}, 401);\n  return next();\n});\n"
     )
 
     def test_loop_applied_wrapped_middleware_guards_the_mounted_routes(self):
@@ -476,14 +476,14 @@ class TestAuthExemptions:
 
     def test_method_and_set_of_paths(self):
         exemptions = self._guard(
-            "const PUBLIC_READS = new Set(['/support/brand']);\n"
+            "const PUBLIC_PATHS = new Set(['/public/info']);\n"
             "export const operatorOnly = createMiddleware(async (c, next) => {\n"
             "  const read = c.req.method === 'GET' || c.req.method === 'HEAD';\n"
-            "  if (read && PUBLIC_READS.has(c.req.path)) return next();\n"
-            "  if (c.req.header('X-Admin-Key') !== 'ok') return c.json({}, 401);\n"
+            "  if (read && PUBLIC_PATHS.has(c.req.path)) return next();\n"
+            "  if (c.req.header('X-Operator-Key') !== 'ok') return c.json({}, 401);\n"
             "  return next();\n});\n"
         )
-        assert exemptions == ["GET /support/brand", "HEAD /support/brand"]
+        assert exemptions == ["GET /public/info", "HEAD /public/info"]
 
     @pytest.mark.parametrize(
         ("condition", "expected"),
@@ -513,7 +513,7 @@ class TestAuthExemptions:
         "const PUBLIC = new Set(['/legacy/status']);\n"
         "export const operatorOnly = createMiddleware(async (c, next) => {\n"
         "  if (c.req.method === 'GET' && PUBLIC.has(c.req.path)) return next();\n"
-        "  if (c.req.header('X-Admin-Key') !== 'ok') return c.json({}, 401);\n"
+        "  if (c.req.header('X-Operator-Key') !== 'ok') return c.json({}, 401);\n"
         "  return next();\n});\n"
     )
     LEGACY = (

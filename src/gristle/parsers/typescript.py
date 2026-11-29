@@ -2703,7 +2703,7 @@ class TypeScriptParser(LanguageParser):
         (``const read = method === 'GET' || method === 'HEAD'``), combined with
         ``&&`` and ``||``. A part of the condition that is none of these (a runtime
         flag) is assumed possibly true, so the routes it narrows count as exempt.
-        Returns ``"METHODS PATTERN"`` strings, e.g. ``"GET,HEAD /support/brand"``.
+        Returns ``"METHODS PATTERN"`` strings, e.g. ``"GET,HEAD /public/info"``.
         """
         if not self._detect_auth_guard(node, src):
             return []

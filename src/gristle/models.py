@@ -180,7 +180,7 @@ class ParsedFunction:
     # authentication check, whatever the function is called (JS/TS only).
     auth_guard: bool = False
     # Requests the auth check lets through before checking, as "METHODS PATTERN":
-    # "GET,HEAD /support/brand", "* /public/*", "OPTIONS *" (JS/TS only).
+    # "GET,HEAD /public/info", "* /public/*", "OPTIONS *" (JS/TS only).
     auth_exemptions: list[str] = field(default_factory=list)
     # Functions a dispatch table this body indexes and calls may reach:
     # `const handlers = { a: onA }` ... `handlers[kind](x)` gives ["onA"] (JS/TS only).

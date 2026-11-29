@@ -1091,7 +1091,7 @@ class IngestionPipeline:
 
     @staticmethod
     def _parse_exemptions(entries: list[str]) -> list[tuple[frozenset[str] | None, str]]:
-        """``["GET,HEAD /support/brand", "* /public/*"]`` -> ``[(methods or None, pattern)]``."""
+        """``["GET,HEAD /public/info", "* /public/*"]`` -> ``[(methods or None, pattern)]``."""
         parsed: list[tuple[frozenset[str] | None, str]] = []
         for entry in entries:
             methods, _, pattern = entry.partition(" ")
