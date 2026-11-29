@@ -134,6 +134,23 @@ class TestRouterWiringExtraction:
         )
         assert [(u.pattern, u.line) for u in parsed.router_auth_uses] == [("*", 3), ("/api", 4)]
 
+    def test_session_loaders_are_not_auth(self):
+        """`session()` and `passport.initialize()` load a session when there is one and
+        let every request through; only `passport.authenticate(...)` rejects."""
+        parsed = _parse(
+            "src/app.ts",
+            "import express from 'express';\n"
+            "import session from 'express-session';\n"
+            "import passport from 'passport';\n"
+            "const app = express();\n"
+            "app.use(session({ secret: 's', resave: false, saveUninitialized: false }));\n"
+            "app.use(passport.initialize());\n"
+            "app.use(passport.session());\n"
+            "app.use('/api', passport.authenticate('jwt', { session: false }));\n",
+        )
+        assert [(u.pattern, u.line) for u in parsed.router_auth_uses] == [("/api", 8)]
+        assert parsed.auth_middleware_paths == ["/api"]
+
     def test_javascript_files_carry_wiring_too(self):
         parsed = JavaScriptParser().parse_file(
             "src/app.js",
