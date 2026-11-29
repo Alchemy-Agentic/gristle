@@ -56,10 +56,11 @@ _SECRET_SKIP_RE = re.compile(
 )
 
 
-# A real credential is one unbroken token. Markup, selectors, prose and template
+# A real credential is one unbroken string. Markup, selectors, prose and template
 # placeholders ("${API_KEY}", 'input[type="password"]', "Enter your password here")
-# contain characters a token never does.
-_SECRET_VALUE_RE = re.compile(r"[A-Za-z0-9_\-+/=.:~]+")
+# contain whitespace, a `${`, or brackets, which a key or password almost never does.
+# Other punctuation is allowed: human-chosen passwords use `!`, `#`, `$`, `%`, `&`.
+_NOT_A_SECRET_RE = re.compile(r"\s|\$\{|[<>\[\]{}()]")
 
 
 def detect_hardcoded_secrets(content: str, language: str) -> list[SecurityFinding]:
@@ -94,8 +95,8 @@ def detect_hardcoded_secrets(content: str, language: str) -> list[SecurityFindin
             m = _GENERIC_SECRET_RE.search(line)
             if m:
                 value = m.group(1)
-                # Skip placeholders, short values, and values that are not token-shaped.
-                if not _SECRET_SKIP_RE.search(value) and _SECRET_VALUE_RE.fullmatch(value):
+                # Skip placeholders, short values, and prose, markup, or template values.
+                if not _SECRET_SKIP_RE.search(value) and not _NOT_A_SECRET_RE.search(value):
                     findings.append(
                         SecurityFinding(
                             category="hardcoded_secret",
@@ -124,6 +125,23 @@ _SQL_STATEMENT_RE = re.compile(
     r"|\bDROP\s+(?:TABLE|DATABASE|INDEX|VIEW)\b",
     re.IGNORECASE,
 )
+# The same check over a whole string literal, which may span lines.
+_SQL_STATEMENT_ANY_LINE_RE = re.compile(_SQL_STATEMENT_RE.pattern, re.IGNORECASE | re.DOTALL)
+# Template literals and triple-quoted strings: the literals that are written over
+# several lines (`SELECT ${cols}` on one line, `FROM users` on the next).
+_MULTILINE_LITERAL_RE = re.compile(r"`(?:[^`\\]|\\.)*`|\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''")
+
+
+def _lines_in_sql_literals(content: str) -> set[int]:
+    """0-based numbers of the lines inside a multi-line string literal whose full
+    text reads as a SQL statement."""
+    lines: set[int] = set()
+    for m in _MULTILINE_LITERAL_RE.finditer(content):
+        if "\n" in m.group() and _SQL_STATEMENT_ANY_LINE_RE.search(m.group()):
+            first = content.count("\n", 0, m.start())
+            lines.update(range(first, first + m.group().count("\n") + 1))
+    return lines
+
 
 # Python f-string with SQL + interpolation: f"SELECT ... {var}"
 _PY_FSTRING_SQL_RE = re.compile(
@@ -204,12 +222,13 @@ def detect_sql_injection(content: str, language: str) -> list[SecurityFinding]:
     else:
         patterns = [_TS_TEMPLATE_SQL_RE, _CONCAT_SQL_RE]
 
+    in_sql_literal = _lines_in_sql_literals(content)
     for line_num_0, line in enumerate(lines):
         # Skip comments.
         stripped = line.lstrip()
         if stripped.startswith("#") or stripped.startswith("//"):
             continue
-        if not _SQL_STATEMENT_RE.search(line):
+        if not _SQL_STATEMENT_RE.search(line) and line_num_0 not in in_sql_literal:
             continue
 
         for pat in patterns:
