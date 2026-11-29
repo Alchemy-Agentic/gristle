@@ -98,7 +98,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["gristle"]
+known-first-party = ["gristle", "evals"]
 
 [tool.mypy]
 python_version = "3.11"

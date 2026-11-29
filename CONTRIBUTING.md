@@ -24,12 +24,23 @@ must pass before a PR is merged:
 
 ```bash
 pytest                    # run the test suite
-ruff check src/ tests/    # lint
-ruff format src/ tests/   # format (use --check in CI)
+ruff check src/ tests/ evals/    # lint
+ruff format src/ tests/ evals/   # format (use --check in CI)
 mypy src/                 # type check
 ```
 
 Please add or update tests for any behavior change.
+
+The suite above runs against a mock graph, so it cannot tell a right answer from a
+wrong one. For a change to parsing, call resolution, routes, or any query, also run the
+precision harness against a real FalkorDB (CI does, in the `precision` job):
+
+```bash
+python -m evals.precision   # see evals/README.md
+```
+
+If it reports `STALE GAP`, your change fixed a known gap: remove that `known_gap`
+marker from the truth set in the same PR.
 
 ## Conventions
 

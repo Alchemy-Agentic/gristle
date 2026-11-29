@@ -1,0 +1,464 @@
+"""Precision harness: ingest a repository and score the graph against a hand-verified truth set.
+
+WHY THIS EXISTS
+---------------
+The unit suite runs against a mock graph and the live smoke test only asserts that
+queries execute. Neither asks whether an answer is *right*. An assessment on a real
+application found one in six call edges false, a fifth of the routes missed, and
+nearly every route flagged unauthenticated, all under a green suite. This harness
+makes "is it right" a number that is measured on every change.
+
+A truth set is a TOML file of facts a person established by reading the code: who
+calls a function, which routes a file registers and whether each is behind auth,
+which exports are dead. The harness ingests the repository into a throwaway graph,
+asks Gristle the same questions, and reports for each check what was missing and
+what was extra.
+
+Usage::
+
+    python -m evals.precision                      # every truth set in evals/truth/
+    python -m evals.precision path/to/truth.toml   # one truth set (may live outside the repo)
+    python -m evals.precision --json report.json
+
+Needs a reachable FalkorDB (``GRISTLE_FALKORDB_HOST`` / ``GRISTLE_FALKORDB_PORT``).
+Exit status: 0 when every check passed or is a recorded known gap, 1 otherwise, 2 when
+FalkorDB is unreachable. See evals/README.md for the truth-set format.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import tomllib
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from gristle.graph.client import GraphClient
+
+TRUTH_DIR = Path(__file__).parent / "truth"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "gristle-evals"
+
+
+@dataclass
+class CheckResult:
+    """One truth-set check: what was expected, what the graph said, and the difference."""
+
+    area: str
+    name: str
+    expected: int
+    got: int
+    correct: int
+    missing: list[str] = field(default_factory=list)  # expected, absent from the graph (recall)
+    extra: list[str] = field(default_factory=list)  # in the graph, not expected (precision)
+    known_gap: str | None = None
+
+    @property
+    def passed(self) -> bool:
+        return not self.missing and not self.extra
+
+    @property
+    def status(self) -> str:
+        """``pass``; ``FAIL``; ``known gap`` (fails, and the truth set says why); or
+        ``STALE GAP`` (marked as a known gap but now passes: the marker must go, so
+        the improvement is locked in rather than silently reversible)."""
+        if self.known_gap is None:
+            return "pass" if self.passed else "FAIL"
+        return "STALE GAP" if self.passed else "known gap"
+
+    @property
+    def blocks(self) -> bool:
+        return self.status in ("FAIL", "STALE GAP")
+
+
+def compare(
+    area: str, name: str, expected: Iterable[str], got: Iterable[str], known_gap: str | None = None
+) -> CheckResult:
+    """Score a set-valued answer against its expected set."""
+    want, have = set(expected), set(got)
+    return CheckResult(
+        area=area,
+        name=name,
+        expected=len(want),
+        got=len(have),
+        correct=len(want & have),
+        missing=sorted(want - have),
+        extra=sorted(have - want),
+        known_gap=known_gap,
+    )
+
+
+# ----------------------------------------------------------------------
+# Checks. Each takes the graph and one truth-set entry and returns CheckResults.
+# ----------------------------------------------------------------------
+
+
+def _rows(graph: GraphClient, cypher: str, **params: Any) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = graph.execute(cypher, params).records
+    return records
+
+
+def check_callers(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """Direct callers of one function, by qualified name. Callers in test files are
+    left out unless the entry sets ``include_tests``."""
+    rows = _rows(
+        graph,
+        "MATCH (s:Function)-[:CALLS]->(t:Function {qualified_name: $target}) "
+        "MATCH (s)-[:DEFINED_IN]->(f:File) "
+        "RETURN DISTINCT s.qualified_name AS caller, coalesce(f.is_test_file, false) AS in_test",
+        target=entry["target"],
+    )
+    got = [r["caller"] for r in rows if entry.get("include_tests") or not r["in_test"]]
+    return [compare("callers", entry["target"], entry["expected"], got, entry.get("known_gap"))]
+
+
+def check_routes(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """Routes registered in one file. Up to three results, so that a missed route, a
+    wrong URL, and a wrong auth flag are each counted on their own:
+
+    - ``routes``: was each route found. Matched on ``registered`` (``METHOD path`` as
+      written at the registration) when the truth set gives it, else on ``route``.
+    - ``route paths``: for routes matched on ``registered``, is the served URL
+      (``full_path``, with the prefixes of the routers it is mounted on) right.
+    - ``route auth``: for routes found, does ``has_auth`` match.
+    """
+    rows = _rows(
+        graph,
+        "MATCH (r:Route {file_path: $file}) "
+        "RETURN r.method + ' ' + r.path AS registered, "
+        "r.method + ' ' + coalesce(r.full_path, r.path) AS served, coalesce(r.has_auth, false) AS auth",
+        file=entry["file"],
+    )
+    items = entry["expected"]
+    by_registration = any("registered" in item for item in items)
+    key = "registered" if by_registration else "served"
+    expected = {item.get("registered", item["route"]) if by_registration else item["route"]: item for item in items}
+    found = {r[key]: r for r in rows}
+    results = [compare("routes", entry["file"], expected, found, entry.get("known_gap"))]
+
+    shared = sorted(set(expected) & set(found))
+    if shared and by_registration:
+        results.append(
+            compare(
+                "route paths",
+                entry["file"],
+                [expected[k]["route"] for k in shared],
+                [found[k]["served"] for k in shared],
+                entry.get("path_known_gap"),
+            )
+        )
+    if shared:
+
+        def label(route: str, auth: bool) -> str:
+            return f"{route} [{'auth' if auth else 'open'}]"
+
+        results.append(
+            compare(
+                "route auth",
+                entry["file"],
+                [label(k, bool(expected[k]["auth"])) for k in shared],
+                [label(k, bool(found[k]["auth"])) for k in shared],
+                entry.get("auth_known_gap"),
+            )
+        )
+    return results
+
+
+def check_unauthenticated(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set ``gristle_unauthenticated_routes`` should report for the repository."""
+    from gristle.query.engine import QueryEngine
+
+    flagged = QueryEngine(graph).detect_unauthenticated_routes()["unauthenticated_routes"]
+    got = [f"{r['method']} {r.get('full_path') or r['path']}" for r in flagged]
+    return [compare("unauthenticated", "repository", entry["expected"], got, entry.get("known_gap"))]
+
+
+def check_dead_exports(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """Named exports that must be reported dead, and named exports that must not be.
+
+    Scored over the names listed, not the whole report. ``detect_dead_exports`` returns
+    a capped list, so on a repository with more dead exports than the cap a
+    ``dead`` name can be cut; keep such truth sets to small repositories."""
+    from gristle.query.engine import QueryEngine
+
+    reported = {item["name"] for item in QueryEngine(graph).detect_dead_exports().get("dead_exports", [])}
+    dead, live = set(entry.get("dead", [])), set(entry.get("live", []))
+    listed = dead | live
+    return [compare("dead exports", "repository", dead, reported & listed, entry.get("known_gap"))]
+
+
+def check_tests_for(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """Test files linked to one function through TESTS_FUNCTION edges."""
+    rows = _rows(
+        graph,
+        "MATCH (t)-[:TESTS_FUNCTION]->(f:Function {qualified_name: $target}) RETURN DISTINCT t.file_path AS file",
+        target=entry["target"],
+    )
+    return [
+        compare("tests", entry["target"], entry["expected_files"], [r["file"] for r in rows], entry.get("known_gap"))
+    ]
+
+
+def check_test_files(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """Which of the listed files are classified as test files."""
+    listed = [*entry.get("test", []), *entry.get("not_test", [])]
+    rows = _rows(
+        graph, "MATCH (f:File) WHERE f.path IN $paths AND f.is_test_file = true RETURN f.path AS p", paths=listed
+    )
+    return [
+        compare("test files", "classification", entry.get("test", []), [r["p"] for r in rows], entry.get("known_gap"))
+    ]
+
+
+def check_imports(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """Repository files one file imports (File-[:IMPORTS]->File), after alias, barrel,
+    and workspace resolution."""
+    rows = _rows(graph, "MATCH (:File {path: $file})-[:IMPORTS]->(t:File) RETURN t.path AS p", file=entry["file"])
+    return [compare("imports", entry["file"], entry["expected"], [r["p"] for r in rows], entry.get("known_gap"))]
+
+
+def check_security(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of security findings for the repository, as ``file: finding``."""
+    from gristle.query.engine import QueryEngine
+
+    found = QueryEngine(graph).detect_security_issues().get("findings", [])
+    got = [f"{item['file']}: {tag}" for item in found for tag in item["findings"]]
+    return [compare("security", "repository", entry["expected"], got, entry.get("known_gap"))]
+
+
+def check_models(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of data models (tables) extracted from the repository."""
+    rows = _rows(graph, "MATCH (m:Model) RETURN DISTINCT m.name AS name")
+    return [compare("models", "repository", entry["expected"], [r["name"] for r in rows], entry.get("known_gap"))]
+
+
+def check_dependencies(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """Declared and lockfile-resolved versions of the listed dependencies."""
+    names = [item["name"] for item in entry["expected"]]
+    rows = _rows(
+        graph,
+        "MATCH (d:Dependency) WHERE d.name IN $names "
+        "RETURN d.name AS name, coalesce(d.version, '') AS declared, coalesce(d.resolved_version, '') AS resolved",
+        names=names,
+    )
+
+    def label(name: str, declared: str, resolved: str) -> str:
+        return f"{name} declared={declared or '-'} resolved={resolved or '-'}"
+
+    expected = [label(i["name"], i.get("declared", ""), i.get("resolved", "")) for i in entry["expected"]]
+    got = [label(r["name"], r["declared"], r["resolved"]) for r in rows]
+    return [compare("dependencies", "versions", expected, got, entry.get("known_gap"))]
+
+
+CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
+    "callers": check_callers,
+    "routes": check_routes,
+    "unauthenticated": check_unauthenticated,
+    "dead_exports": check_dead_exports,
+    "tests_for": check_tests_for,
+    "test_files": check_test_files,
+    "imports": check_imports,
+    "models": check_models,
+    "security": check_security,
+    "dependencies": check_dependencies,
+}
+
+
+def run_checks(graph: GraphClient, truth: dict[str, Any]) -> list[CheckResult]:
+    """Run every check a truth set declares. A table name the harness does not know
+    is an error: a misspelled section must not pass by being skipped."""
+    unknown = sorted(set(truth) - set(CHECKS) - {"repo"})
+    if unknown:
+        raise ValueError(f"Unknown truth-set section(s): {', '.join(unknown)}. Known: {', '.join(sorted(CHECKS))}")
+    results: list[CheckResult] = []
+    for section, check in CHECKS.items():
+        entries = truth.get(section, [])
+        for entry in entries if isinstance(entries, list) else [entries]:
+            results.extend(check(graph, entry))
+    return results
+
+
+# ----------------------------------------------------------------------
+# Repository checkout and ingestion
+# ----------------------------------------------------------------------
+
+
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _checked_out_at(target: Path, commit: str) -> bool:
+    """True when *target* is a checkout whose HEAD is exactly *commit*."""
+    from git import Repo
+
+    if not (target / ".git").is_dir():
+        return False
+    try:
+        with Repo(target) as checkout:
+            return bool(checkout.head.commit.hexsha == commit)
+    except Exception:  # an empty or broken checkout: treat as absent
+        return False
+
+
+def resolve_repo(truth_path: Path, repo: dict[str, Any], cache_dir: Path) -> Path:
+    """The directory to ingest: a path relative to the truth file, or a clone of
+    ``url`` at exactly ``commit`` (cached by commit, so a truth set always meets the
+    code it was verified against). Cloned code is only parsed, never executed."""
+    if "path" in repo:
+        path: Path = (truth_path.parent / str(repo["path"])).resolve()
+        if not path.is_dir():
+            raise FileNotFoundError(f"{truth_path.name}: repo path {path} does not exist")
+        return path
+
+    from git import Repo
+
+    url, commit = repo["url"], str(repo["commit"]).lower()
+    if not _FULL_SHA_RE.fullmatch(commit):
+        # A branch or tag moves, and the cache below would keep the first checkout forever.
+        raise ValueError(f"{truth_path.name}: repo.commit must be a full 40-character commit SHA, not {commit!r}")
+    target = cache_dir / f"{truth_path.stem}-{commit[:12]}"
+    # Checked by HEAD, not by the directory existing: a fetch that failed or was
+    # interrupted leaves an initialized but empty checkout behind.
+    if not _checked_out_at(target, commit):
+        shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True, exist_ok=True)
+        checkout = Repo.init(target)
+        try:
+            checkout.create_remote("origin", url)
+            checkout.git.fetch("--depth", "1", "origin", commit)
+            checkout.git.checkout("--detach", "FETCH_HEAD")
+        finally:
+            checkout.close()
+    return target
+
+
+def evaluate(truth_path: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> list[CheckResult]:
+    """Ingest the truth set's repository into a throwaway graph and run its checks."""
+    from gristle.config import settings
+    from gristle.graph.client import GraphClient
+    from gristle.ingestion.pipeline import IngestionPipeline
+    from gristle.parsers.registry import ParserRegistry
+
+    truth = tomllib.loads(truth_path.read_text(encoding="utf-8"))
+    repo_dir = resolve_repo(truth_path, truth["repo"], cache_dir)
+    graph = GraphClient(
+        host=settings.falkordb_host,
+        port=settings.falkordb_port,
+        password=settings.falkordb_password,
+        repo_id=f"eval_{uuid.uuid4().hex[:8]}",
+    )
+    # Registry and advisory lookups make results depend on the network and the date.
+    # Set on the loaded settings object: it read the environment once, at import,
+    # which has already happened by now (falkordb_reachable imports it).
+    lookups_were = settings.dependency_check_enabled
+    settings.dependency_check_enabled = False
+    try:
+        IngestionPipeline(graph, ParserRegistry().build_default()).ingest_repo(str(repo_dir))
+        return run_checks(graph, truth)
+    finally:
+        settings.dependency_check_enabled = lookups_were
+        graph.drop()  # never leave an eval graph in a shared instance
+
+
+def falkordb_reachable() -> bool:
+    from gristle.config import settings
+    from gristle.graph.client import GraphClient
+
+    try:
+        return bool(
+            GraphClient(
+                host=settings.falkordb_host,
+                port=settings.falkordb_port,
+                password=settings.falkordb_password,
+                repo_id="eval_ping",
+            ).ping()
+        )
+    except Exception:
+        return False
+
+
+# ----------------------------------------------------------------------
+# Reporting
+# ----------------------------------------------------------------------
+
+
+def summarize(results: list[CheckResult]) -> dict[str, dict[str, Any]]:
+    """Per-area totals. Precision = correct / reported; recall = correct / expected."""
+    areas: dict[str, dict[str, Any]] = {}
+    for r in results:
+        a = areas.setdefault(r.area, {"checks": 0, "passed": 0, "known_gaps": 0, "expected": 0, "got": 0, "correct": 0})
+        a["checks"] += 1
+        a["passed"] += r.status == "pass"
+        a["known_gaps"] += r.status == "known gap"
+        a["expected"] += r.expected
+        a["got"] += r.got
+        a["correct"] += r.correct
+    for a in areas.values():
+        a["precision"] = round(a["correct"] / a["got"], 3) if a["got"] else None
+        a["recall"] = round(a["correct"] / a["expected"], 3) if a["expected"] else None
+    return areas
+
+
+def render(name: str, results: list[CheckResult]) -> str:
+    def pct(value: float | None) -> str:
+        return "   -  " if value is None else f"{value * 100:5.1f}%"
+
+    lines = [f"== {name}", f"{'area':<16}{'checks':>7}{'passed':>8}{'gaps':>6}{'precision':>11}{'recall':>9}"]
+    for area, a in summarize(results).items():
+        lines.append(
+            f"{area:<16}{a['checks']:>7}{a['passed']:>8}{a['known_gaps']:>6}"
+            f"{pct(a['precision']):>11}{pct(a['recall']):>9}"
+        )
+    for r in results:
+        if r.status == "pass":
+            continue
+        lines.append(f"\n[{r.status}] {r.area}: {r.name}")
+        if r.known_gap:
+            lines.append(f"    reason: {r.known_gap}")
+        if r.status == "STALE GAP":
+            lines.append("    This check now passes. Remove its known_gap marker to lock the fix in.")
+        lines.extend(f"    missing  {item}" for item in r.missing)
+        lines.extend(f"    extra    {item}" for item in r.extra)
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
+    parser.add_argument("truth", nargs="*", type=Path, help="Truth-set TOML files (default: evals/truth/*.toml)")
+    parser.add_argument("--json", type=Path, help="Also write the full report as JSON to this path")
+    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="Where pinned clones are kept")
+    args = parser.parse_args(argv)
+
+    truth_files = args.truth or sorted(TRUTH_DIR.glob("*.toml"))
+    if not truth_files:
+        print("No truth sets found.", file=sys.stderr)
+        return 1
+    if not falkordb_reachable():
+        print("FalkorDB is not reachable; set GRISTLE_FALKORDB_HOST / GRISTLE_FALKORDB_PORT.", file=sys.stderr)
+        return 2
+
+    report: dict[str, Any] = {}
+    blocking = 0
+    for truth_path in truth_files:
+        results = evaluate(truth_path, args.cache_dir)
+        print(render(truth_path.stem, results), end="\n\n")
+        blocking += sum(r.blocks for r in results)
+        report[truth_path.stem] = {
+            "areas": summarize(results),
+            "checks": [{**asdict(r), "status": r.status} for r in results],
+        }
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    print(f"{blocking} blocking check(s)." if blocking else "All checks passed or are recorded known gaps.")
+    return 1 if blocking else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

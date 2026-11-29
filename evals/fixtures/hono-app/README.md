@@ -1,0 +1,22 @@
+# hono-app fixture
+
+A small Hono service written for the precision harness (`evals/precision.py`). It is
+never run or installed; Gristle only parses it. Each file exists to exercise one
+pattern that a real application was measured to get wrong:
+
+| Pattern | Where |
+|---|---|
+| Sub-router mounted under a parent that applies auth | `src/routes/v1/index.ts` |
+| Router mounted *before* the parent's auth, with its own | `src/routes/v1/admin.ts` |
+| Exported router declaration | `src/routes/v1/chat.ts` |
+| Router built inside a factory function | `src/routes/v1/items.ts` |
+| OpenAPI routes next to zod `.openapi('Name')` schema calls | `src/routes/docs.ts` |
+| Method calls on built-ins that share a name with repo code | `src/routes/v1/chat.ts`, `src/services/items.ts` |
+| Import through a path alias and a barrel | `src/services/room.ts` |
+| Call through a typed parameter | `src/services/di.ts` |
+| Dispatch through a map | `src/services/dispatch.ts` |
+| Production file named `test-*.ts` | `src/routes/v1/test-gaps.ts` |
+| Auth that no keyword reveals | `src/routes/ops.ts`, `src/routes/v1/webhooks.ts` |
+
+The expected answers are in `evals/truth/hono-fixture.toml`. Change a file here and
+its entry there together.

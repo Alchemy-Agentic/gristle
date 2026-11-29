@@ -51,10 +51,39 @@ jobs:
         run: pip install ruff==0.17.6
 
       - name: Check formatting
-        run: ruff format --check src/ tests/
+        run: ruff format --check src/ tests/ evals/
 
       - name: Lint
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ evals/
+
+  # The only job with a real graph database. The unit suite mocks the graph, so
+  # it cannot tell a correct answer from a wrong one or a valid query from an
+  # invalid one; this job can.
+  precision:
+    runs-on: ubuntu-latest
+    services:
+      falkordb:
+        image: falkordb/falkordb:v4.12.5
+        ports:
+          - 6379:6379
+    env:
+      GRISTLE_FALKORDB_HOST: localhost
+      GRISTLE_FALKORDB_PORT: "6379"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Live database tests
+        run: pytest --tb=short -q tests/test_live_smoke.py tests/test_live_incremental.py
+
+      - name: Precision harness
+        run: python -m evals.precision
 
   typecheck:
     runs-on: ubuntu-latest
