@@ -281,25 +281,33 @@ _UNSAFE_CALLS: frozenset[str] = frozenset(
 # `exec` is nearly always `RegExp.prototype.exec` (the parser reduces a call on a
 # literal or expression receiver, `/re/.exec(s)`, to its method name).
 _JS_UNSAFE_GLOBALS: frozenset[str] = frozenset({"eval", "Function"})
-_JS_CHILD_PROCESS_CALLS: frozenset[str] = frozenset({"exec", "execSync", "spawn", "spawnSync", "execFile"})
+
+# Exports of Node's child_process that run a command. The TypeScript parser resolves
+# a call to one of these through the file's own imports and requires and passes it
+# on as ``child_process.<name>``; the bare name alone never counts.
+JS_CHILD_PROCESS_COMMANDS: frozenset[str] = frozenset(
+    {"exec", "execSync", "execFile", "execFileSync", "spawn", "spawnSync"}
+)
+CHILD_PROCESS_MODULES: frozenset[str] = frozenset({"child_process", "node:child_process"})
 
 
-def detect_unsafe_calls(calls: list[str], language: str = "python", content: str = "") -> list[str]:
+def detect_unsafe_calls(calls: list[str], language: str = "python") -> list[str]:
     """Check a function's call list for known dangerous functions.
 
     Returns tags like ``"unsafe_call:eval"`` for each match. For JavaScript and
-    TypeScript a bare ``exec``/``spawn`` counts only when the file imports
-    ``child_process`` (pass the file's source as *content*).
+    TypeScript a shell command counts only as a resolved ``child_process.<name>``
+    call (see ``TypeScriptParser._child_process_calls``).
     """
     if language == "python":
         return [f"unsafe_call:{c}" for c in calls if c in _UNSAFE_CALLS]
-    uses_child_process = "child_process" in content
     tags: list[str] = []
     for call in calls:
         if "." in call:
-            if call in _UNSAFE_CALLS:
+            if call in _UNSAFE_CALLS or (
+                call.startswith("child_process.") and call.removeprefix("child_process.") in JS_CHILD_PROCESS_COMMANDS
+            ):
                 tags.append(f"unsafe_call:{call}")
-        elif call in _JS_UNSAFE_GLOBALS or (uses_child_process and call in _JS_CHILD_PROCESS_CALLS):
+        elif call in _JS_UNSAFE_GLOBALS:
             tags.append(f"unsafe_call:{call}")
     return tags
 

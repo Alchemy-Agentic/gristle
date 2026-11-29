@@ -215,12 +215,7 @@ class TypeScriptParser(LanguageParser):
         env_var_refs = extract_env_var_refs(content, "typescript")
 
         # Security pattern detection
-        from gristle.parsers.security import (
-            detect_hardcoded_secrets,
-            detect_llm_output_risks,
-            detect_sql_injection,
-            detect_unsafe_calls,
-        )
+        from gristle.parsers.security import detect_hardcoded_secrets, detect_sql_injection
 
         file_security = (
             detect_hardcoded_secrets(content, "typescript") + detect_sql_injection(content, "typescript")
@@ -232,10 +227,7 @@ class TypeScriptParser(LanguageParser):
             all_funcs = list(functions)
             for cls in classes:
                 all_funcs.extend(cls.methods)
-            for func in all_funcs:
-                func.security_findings = detect_unsafe_calls(
-                    func.calls, "typescript", content
-                ) + detect_llm_output_risks(func.calls)
+            self._tag_unsafe_calls(all_funcs, root, src)
             for finding in file_security:
                 tag = f"{finding.category}:{finding.detail}"
                 for func in all_funcs:
@@ -1411,6 +1403,121 @@ class TypeScriptParser(LanguageParser):
                     return f"{obj_name}.{prop_name}"
                 return prop_name
         return None
+
+    # ------------------------------------------------------------------
+    # Unsafe calls
+    # ------------------------------------------------------------------
+
+    def _tag_unsafe_calls(self, funcs: list[ParsedFunction], root: Node, src: bytes) -> None:
+        """Set each function's unsafe-call and LLM-output-risk tags.
+
+        A call list holds ``exec`` both for ``/re/.exec(s)`` and for a command run
+        through ``child_process`` (a call on a literal or expression receiver is
+        reduced to its method name), so the bare command names are dropped and the
+        calls that really reach ``child_process`` are added back by line, resolved
+        through the file's own imports and requires, as ``child_process.<name>``.
+        """
+        from gristle.parsers.security import (
+            JS_CHILD_PROCESS_COMMANDS,
+            detect_llm_output_risks,
+            detect_unsafe_calls,
+        )
+
+        command_calls = self._child_process_calls(root, src)
+        for func in funcs:
+            calls = [c for c in func.calls if c not in JS_CHILD_PROCESS_COMMANDS]
+            for line, name in command_calls:
+                if func.start_line <= line <= func.end_line and name not in calls:
+                    calls.append(name)
+            func.security_findings = detect_unsafe_calls(calls, "typescript") + detect_llm_output_risks(calls)
+
+    def _child_process_calls(self, root: Node, src: bytes) -> list[tuple[int, str]]:
+        """Calls that run a command through Node's child_process, as ``(line, "child_process.<name>")``.
+
+        Resolved through the file's bindings: ``import { exec as run } from 'child_process'``,
+        ``import * as cp``, ``import cp from``, ``const { exec } = require(...)`` and
+        ``const cp = require(...)``. A file that binds nothing from child_process has none.
+        """
+        from gristle.parsers.security import JS_CHILD_PROCESS_COMMANDS
+
+        named, namespaces = self._child_process_bindings(root, src)
+        if not named and not namespaces:
+            return []
+        out: list[tuple[int, str]] = []
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type == "call_expression":
+                callee = node.child_by_field_name("function")
+                name: str | None = None
+                if callee is not None and callee.type == "identifier":
+                    name = named.get(self._text(callee, src))
+                elif callee is not None and callee.type == "member_expression":
+                    obj = callee.child_by_field_name("object")
+                    prop = callee.child_by_field_name("property")
+                    if obj is not None and prop is not None and obj.type == "identifier":
+                        method = self._text(prop, src)
+                        if self._text(obj, src) in namespaces and method in JS_CHILD_PROCESS_COMMANDS:
+                            name = method
+                if name:
+                    out.append((node.start_point[0] + 1, f"child_process.{name}"))
+            stack.extend(node.children)
+        return out
+
+    def _child_process_bindings(self, root: Node, src: bytes) -> tuple[dict[str, str], set[str]]:
+        """Local names this file binds to child_process.
+
+        Returns ``(named, namespaces)``: ``named`` maps a local name to the command it
+        is (``{"run": "exec"}`` for ``import { exec as run }``); ``namespaces`` holds the
+        local names of the module itself (``cp`` in ``import * as cp`` or ``const cp = require(...)``).
+        """
+        from gristle.parsers.security import CHILD_PROCESS_MODULES, JS_CHILD_PROCESS_COMMANDS
+
+        named: dict[str, str] = {}
+        namespaces: set[str] = set()
+        for imp in self._extract_imports(root, src):
+            if imp.module_path not in CHILD_PROCESS_MODULES:
+                continue
+            for imported in imp.imported_names:
+                if imported == "*":
+                    namespaces.add(imp.aliases["*"])
+                elif imported in JS_CHILD_PROCESS_COMMANDS:
+                    named[imp.aliases.get(imported, imported)] = imported
+                else:
+                    namespaces.add(imported)  # default import: `import cp from 'child_process'`
+
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children)
+            if node.type != "variable_declarator":
+                continue
+            value = node.child_by_field_name("value")
+            target = node.child_by_field_name("name")
+            if value is None or target is None or value.type != "call_expression":
+                continue
+            callee = value.child_by_field_name("function")
+            args = value.child_by_field_name("arguments")
+            if callee is None or self._text(callee, src) != "require" or args is None or not args.named_children:
+                continue
+            if self._text(args.named_children[0], src).strip("'\"`") not in CHILD_PROCESS_MODULES:
+                continue
+            if target.type == "identifier":
+                namespaces.add(self._text(target, src))
+            elif target.type == "object_pattern":
+                for prop in target.named_children:
+                    if prop.type == "shorthand_property_identifier_pattern":
+                        local = self._text(prop, src)
+                        if local in JS_CHILD_PROCESS_COMMANDS:
+                            named[local] = local
+                    elif prop.type == "pair_pattern":
+                        key = prop.child_by_field_name("key")
+                        local_node = prop.child_by_field_name("value")
+                        if key is not None and local_node is not None and local_node.type == "identifier":
+                            command = self._text(key, src)
+                            if command in JS_CHILD_PROCESS_COMMANDS:
+                                named[self._text(local_node, src)] = command
+        return named, namespaces
 
     def _extract_call_arg_refs(self, node: Node, src: bytes) -> list[str]:
         """Extract call descriptors that include positional identifier arguments.
@@ -3628,12 +3735,7 @@ class JavaScriptParser(LanguageParser):
         env_var_refs = extract_env_var_refs(content, "javascript")
 
         # Security pattern detection
-        from gristle.parsers.security import (
-            detect_hardcoded_secrets,
-            detect_llm_output_risks,
-            detect_sql_injection,
-            detect_unsafe_calls,
-        )
+        from gristle.parsers.security import detect_hardcoded_secrets, detect_sql_injection
 
         self._ts_parser._dispatch_tables = self._ts_parser._collect_dispatch_tables(root, src)
         self._ts_parser._collect_string_bindings(root, src)
@@ -3656,10 +3758,7 @@ class JavaScriptParser(LanguageParser):
             all_funcs = list(functions)
             for cls in classes:
                 all_funcs.extend(cls.methods)
-            for func in all_funcs:
-                func.security_findings = detect_unsafe_calls(
-                    func.calls, "typescript", content
-                ) + detect_llm_output_risks(func.calls)
+            self._ts_parser._tag_unsafe_calls(all_funcs, root, src)
             for finding in file_security:
                 tag = f"{finding.category}:{finding.detail}"
                 for func in all_funcs:
