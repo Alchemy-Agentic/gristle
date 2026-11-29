@@ -61,9 +61,7 @@ _ROUTER_OBJECT_NAMES = frozenset({"app", "router", "server", "route", "api", "bl
 # Middleware that loads a session if the request has one and never rejects a request
 # without it. Its name carries an auth keyword ("session", "passport"), but
 # `app.use(session(...))` or `app.use(passport.initialize())` authenticates nothing.
-SESSION_LOADERS = frozenset(
-    {"session", "cookiesession", "expresssession", "passport.initialize", "passport.session"}
-)
+SESSION_LOADERS = frozenset({"session", "cookiesession", "expresssession", "passport.initialize", "passport.session"})
 
 # Supabase edge function path pattern: supabase/functions/<name>/index.ts
 _SUPABASE_FUNC_RE = re.compile(r"(?:^|/)supabase/functions/([^/]+)/index\.[tj]sx?$")
