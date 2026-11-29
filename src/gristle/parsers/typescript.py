@@ -58,6 +58,12 @@ _ROUTE_METHODS = frozenset({"get", "post", "put", "delete", "patch", "all", "opt
 # Conventional names for a router/app object; variables assigned from a framework
 # constructor are detected per file on top of these.
 _ROUTER_OBJECT_NAMES = frozenset({"app", "router", "server", "route", "api", "blueprint"})
+# Middleware that loads a session if the request has one and never rejects a request
+# without it. Its name carries an auth keyword ("session", "passport"), but
+# `app.use(session(...))` or `app.use(passport.initialize())` authenticates nothing.
+SESSION_LOADERS = frozenset(
+    {"session", "cookiesession", "expresssession", "passport.initialize", "passport.session"}
+)
 
 # Supabase edge function path pattern: supabase/functions/<name>/index.ts
 _SUPABASE_FUNC_RE = re.compile(r"(?:^|/)supabase/functions/([^/]+)/index\.[tj]sx?$")
@@ -2372,7 +2378,12 @@ class TypeScriptParser(LanguageParser):
             if arg_nodes and arg_nodes[0].type in ("string", "template_string"):
                 path_pattern = self._text(arg_nodes[0], src).strip("'\"`")
                 mw_nodes = arg_nodes[1:]
-            mw_names = [name for mw in mw_nodes for name in self._middleware_names(mw, src)]
+            mw_names = [
+                name
+                for mw in mw_nodes
+                for name in self._middleware_names(mw, src)
+                if name.lower() not in SESSION_LOADERS
+            ]
             if any(kw in mw.lower() for mw in mw_names for kw in self._AUTH_MW_KEYWORDS):
                 paths.append(path_pattern)
                 uses.append(ParsedRouterAuthUse(router=router, pattern=path_pattern, line=line))
