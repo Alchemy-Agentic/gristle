@@ -1,3 +1,7 @@
+export interface Label {
+  id: string;
+}
+
 export function formatLabel(id: string): string {
   return id.trim().toUpperCase();
 }

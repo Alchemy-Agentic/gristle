@@ -115,6 +115,7 @@ class ParsedImport:
     is_relative: bool = False
     is_wildcard: bool = False
     is_reexport: bool = False  # `export { X } from` / `export * from`: passes names on, uses none
+    is_type_only: bool = False  # `import type { X }` / every specifier `type`: erased at runtime
 
 
 @dataclass(slots=True)

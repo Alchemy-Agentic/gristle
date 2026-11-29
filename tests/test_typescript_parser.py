@@ -29,6 +29,24 @@ class TestImportExtraction:
         assert "*" in result.imports[0].imported_names
         assert result.imports[0].aliases.get("*") == "path"
 
+    def test_type_only_import_flag(self):
+        """Only an import erased at runtime is type-only; its names are still recorded."""
+        cases = {
+            "import type { Client } from './c';": True,
+            "import type Client from './c';": True,
+            "import { type A, type B } from './c';": True,
+            "import { type A, b } from './c';": False,
+            "import { a } from './c';": False,
+            "import Def, { type A } from './c';": False,
+            "import * as ns from './c';": False,
+            "import './c';": False,
+        }
+        for source, expected in cases.items():
+            imp = TypeScriptParser().parse_file("test.ts", source + "\n").imports[0]
+            assert imp.is_type_only is expected, source
+        names = TypeScriptParser().parse_file("t.ts", "import type { Client } from './c';\n").imports[0]
+        assert names.imported_names == ["Client"]
+
     def test_extracts_aliased_import(self):
         parser = TypeScriptParser()
         result = parser.parse_file("test.ts", "import { foo as bar } from './utils';\n")

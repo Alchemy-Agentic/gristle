@@ -2646,7 +2646,8 @@ class IngestionPipeline:
     ) -> None:
         """Create TESTS edges from test files to the production files they import.
 
-        Skips imports that resolve to other test files or test helpers.
+        Skips imports that resolve to other test files or test helpers, and type-only
+        imports (erased at runtime, so the test never runs that file's code).
         """
         for pf in parsed_files:
             if not pf.is_test_file:
@@ -2657,6 +2658,8 @@ class IngestionPipeline:
 
             targets_seen: set[str] = set()
             for imp in pf.imports:
+                if imp.is_type_only:
+                    continue
                 target_id = self._resolve_single_import(
                     imp,
                     file_dir,
@@ -2815,8 +2818,9 @@ class IngestionPipeline:
                     split = edge_passed if imp.is_reexport else edge_used
                     split.setdefault(target_id, set()).update(imp.imported_names)
                     self._import_resolved[imp_id] = True
-                    # Track test file import targets for TESTS_FUNCTION resolution (JS/TS only)
-                    if pf.is_test_file and pf.language != "python":
+                    # Track test file import targets for TESTS_FUNCTION resolution (JS/TS only).
+                    # A type-only import is erased at runtime, so it exercises nothing.
+                    if pf.is_test_file and pf.language != "python" and not imp.is_type_only:
                         target_path = target_id[6:]  # strip "file::"
                         if target_path not in self._test_file_paths:
                             self._test_file_import_targets.setdefault(pf.path, set()).add(target_id)

@@ -309,8 +309,10 @@ class TypeScriptParser(LanguageParser):
         aliases: dict[str, str] = {}
 
         # Find the import clause
+        clause = None
         for child in node.children:
             if child.type == "import_clause":
+                clause = child
                 self._extract_import_names(child, src, names, aliases)
 
         is_relative = module_path.startswith(".")
@@ -321,7 +323,25 @@ class TypeScriptParser(LanguageParser):
             imported_names=names,
             aliases=aliases,
             is_relative=is_relative,
+            is_type_only=self._is_type_only_import(node, clause),
         )
+
+    @staticmethod
+    def _is_type_only_import(node: Node, clause: Node | None) -> bool:
+        """True when the import is erased at runtime: `import type ...`, or a clause whose
+        every specifier is `type`-qualified (`import { type A, type B }`). A test that only
+        imports types from a file cannot run that file's code."""
+        if any(child.type == "type" for child in node.children):
+            return True
+        if clause is None:
+            return False  # side-effect import: `import './x'` runs the module
+        specifiers: list[Node] = []
+        for child in clause.children:
+            if child.type in ("identifier", "namespace_import"):
+                return False  # a default or namespace import binds a runtime value
+            if child.type == "named_imports":
+                specifiers.extend(s for s in child.children if s.type == "import_specifier")
+        return bool(specifiers) and all(any(c.type == "type" for c in s.children) for s in specifiers)
 
     def _extract_import_names(self, node: Node, src: bytes, names: list[str], aliases: dict[str, str]) -> None:
         for child in node.children:

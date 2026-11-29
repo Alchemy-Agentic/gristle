@@ -471,6 +471,18 @@ class TestTestCoverageEdges:
         rels = _extract_batch_merge_rels(pipeline.graph)
         assert ("file::src/__tests__/graph/client.test.ts", "file::src/graph/client.ts", "TESTS") in rels
 
+    def test_type_only_import_creates_no_tests_edge(self):
+        """`import type` is erased at runtime: the test never runs the file's code."""
+        prod_file = _make_file("src/graph/client.ts", functions=[_make_func("query", "src/graph/client.ts")])
+        imp = _make_import("../../graph/client", imported_names=["Client"])
+        imp.is_type_only = True
+        test_file = _make_file("src/__tests__/graph/client.test.ts", imports=[imp], is_test_file=True)
+
+        pipeline, result = self._run_test_edges([prod_file, test_file])
+
+        assert result.test_coverage_edges == 0
+        assert not [r for r in _extract_batch_merge_rels(pipeline.graph) if r[2] == "TESTS"]
+
     def test_non_test_file_creates_no_tests_edge(self):
         """A non-test file importing another file does NOT create a TESTS edge."""
         prod_a = _make_func("query", "src/graph/client.ts")
@@ -2334,6 +2346,26 @@ class TestImportBasedTestFunctionEdges:
                     depths.add(item["depth"])
         assert 1 in depths
         assert 3 not in depths
+
+    def test_type_only_import_no_depth_3(self):
+        """A test that only imports a type from a file is not linked to its functions;
+        a value import of another file in the same test still is."""
+        prod_file = _make_file(
+            "src/validate.ts", functions=[_make_func("validate", "src/validate.ts", is_exported=True)]
+        )
+        other_file = _make_file("src/format.ts", functions=[_make_func("format", "src/format.ts", is_exported=True)])
+        type_imp = _make_import("../src/validate", imported_names=["Rule"])
+        type_imp.is_type_only = True
+        value_imp = _make_import("../src/format", imported_names=["format"])
+        helper = _make_func("createMock", "tests/validate.test.ts", is_test=True)
+        test_file = _make_file(
+            "tests/validate.test.ts", functions=[helper], imports=[type_imp, value_imp], is_test_file=True
+        )
+
+        pipeline, _ = self._run_full_resolve([prod_file, other_file, test_file])
+
+        targets = {t for _, t, r in _extract_batch_merge_rels(pipeline.graph) if r == "TESTS_FUNCTION"}
+        assert targets == {"func::src/format.ts::format"}
 
     def test_ts_test_imports_test_file_no_depth_3(self):
         """TS test helper importing another test file should NOT create depth-3 edges."""

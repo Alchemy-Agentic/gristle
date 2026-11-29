@@ -72,6 +72,11 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   `(await import('./x')).a`) uses only what it takes, and a type-position `import('./x').T` or
   `typeof import('./x')` only that type. On a 2,000-file Hono app: 299 dead exports -> 199, each
   of the 100 removed confirmed in use in another file, and none added.
+- **A test that imports only types from a file is no longer linked to it.** `import type { X }`
+  (or `import { type A, type B }`) is erased at runtime, but the depth-3 import fallback linked
+  the test to every exported function of that file, and a file-level `TESTS` edge was written
+  too. On the same app this removes 3,271 depth-3 `TESTS_FUNCTION` edges and 311 `TESTS`
+  edges, and adds none.
 - **`gristle_ingest_github` with a commit SHA.** `ref` was passed to `git clone --branch`,
   which accepts only branch and tag names, so every SHA failed. A full 40-character SHA is now
   fetched directly.

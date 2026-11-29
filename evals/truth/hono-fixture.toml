@@ -152,12 +152,13 @@ expected = [
     "src/routes/v1/webhooks.ts",
 ]
 
+# label-shape.test.ts only `import type { Label }` from util.ts, so it is not listed.
 [[tests_for]]
 target = "src/services/util.ts::formatLabel"
 expected_files = ["src/__tests__/util.test.ts", "scripts/test-smoke.ts"]
 
 [test_files]
-test = ["src/__tests__/util.test.ts", "scripts/test-smoke.ts"]
+test = ["src/__tests__/util.test.ts", "src/__tests__/label-shape.test.ts", "scripts/test-smoke.ts"]
 not_test = ["src/routes/v1/test-gaps.ts", "src/services/util.ts"]
 
 # `dead`: exported and imported nowhere. `live`: exported and imported by another file.

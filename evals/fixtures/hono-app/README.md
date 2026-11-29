@@ -23,6 +23,7 @@ pattern that a real application was measured to get wrong:
 | A 401 that is not authentication (wrong password in the body) | `src/routes/session.ts` |
 | Middleware named auth that lets everyone through | `src/routes/feed.ts` |
 | A real test whose file name starts with `test-` | `scripts/test-smoke.ts` |
+| A test that imports only a type from a file, so runs none of its code | `src/__tests__/label-shape.test.ts` |
 | Auth applied in a loop over paths, by middleware built with `createMiddleware(...)` | `src/app.ts`, `src/routes/legacy.ts` |
 | A path the auth middleware exempts before checking | `src/middleware/auth.ts` (`LEGACY_PUBLIC`), `GET /legacy/status` |
 
