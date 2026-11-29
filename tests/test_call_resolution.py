@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import MagicMock
 
 from gristle.ingestion.batch import BatchCollector
@@ -769,6 +770,34 @@ class TestImportEdgeNames:
                 if item["from_id"] == "file::src/app.ts" and item["to_id"] == "file::src/utils.ts":
                     names = item.get("names")
         assert names == ["helperA", "helperB"]  # unioned across both import lines, sorted
+
+    @staticmethod
+    def _edge(imports: list[ParsedImport]) -> dict[str, Any]:
+        utils = _make_file("src/utils.ts", functions=[_make_func("helperA", "src/utils.ts", is_exported=True)])
+        barrel = _make_file("src/index.ts", imports=imports)
+        pipeline = _setup_pipeline([utils, barrel])
+        batch = BatchCollector(pipeline.graph, batch_size=200)
+        pipeline._resolve_imports([utils, barrel], IngestionResult(repo_id="test", repo_path="/tmp"), batch)
+        batch.flush()
+        for call in pipeline.graph.batch_merge_relationships.call_args_list:
+            if call[0][0] == "IMPORTS":
+                for item in call[0][1]:
+                    if item["from_id"] == "file::src/index.ts":
+                        return item
+        raise AssertionError("no IMPORTS edge")
+
+    def test_star_reexport_is_recorded_as_passed_on(self):
+        imp = _make_import("./utils", imported_names=["*"], is_relative=True, is_wildcard=True)
+        imp.is_reexport = True
+        edge = self._edge([imp])
+        assert edge["names"] == ["*"]
+        assert edge["reexports"] == ["*"]
+
+    def test_a_name_both_imported_and_reexported_is_a_use(self):
+        passed = _make_import("./utils", imported_names=["helperA"], is_relative=True)
+        passed.is_reexport = True
+        used = _make_import("./utils", imported_names=["helperA"], is_relative=True)
+        assert self._edge([passed, used])["reexports"] == []
 
 
 class TestDependencyUsageEdges:

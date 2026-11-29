@@ -81,7 +81,7 @@ This clones the repo and runs full ingestion in one step.
 | `RAISES` | Function | Class | Function raises/throws a locally-defined exception class (Python `raise`, JS/TS `throw new`). Builtin/library exceptions (no Class node) stay in the function's `raises` property |
 | `CATCHES` | Function | Class | Function catches a locally-defined exception class (Python `except <Type>`). Other caught types stay in the function's `catches` property |
 | `INHERITS_FROM` | Class | Class | Class inheritance |
-| `IMPORTS` | File | File | File-level import dependency. Carries `names` — the union of the symbols the importing file pulls from the target across all its import statements (a barrel `export { X } from './x'` records `X`). Powers symbol-level dead-export detection; absent on edges written by the incremental watcher (treated conservatively as importing everything) |
+| `IMPORTS` | File | File | File-level import dependency. Carries `names` — the union of the symbols the importing file pulls from the target across all its import statements (a barrel `export { X } from './x'` records `X`; `export * from` and `import * as` record `*`). Also carries `reexports` — the names the file only re-exports and does not use itself (`["*"]` for `export * from './x'`), so dead-export detection can follow a barrel instead of reading its `*` as "uses everything". Powers symbol-level dead-export detection; both are absent on edges written by the incremental watcher (treated conservatively as importing everything) |
 | `TESTS` | File | File | Test file covers production file |
 | `TESTS_FUNCTION` | Function, TestCase | Function | A test exercises a production (or helper) function. The source is a test `Function` **or** a `TestCase` node — inline `it()`/`test()` blocks create no Function node, so their callback's calls are attributed to the `TestCase` directly. `depth` property: `0`=inline test-block call (precise), `1`=direct call from a test function, `2`=via a helper, `3`=import-based JS/TS fallback. Feeds `Function.tested_by_count`; un-orphans test helpers that are only exercised inside `it()` blocks |
 | `USES_FIXTURE` | Function | Function | Test uses pytest fixture (by parameter name) |
@@ -545,6 +545,8 @@ Config and environment variable queries.
 ### `gristle_dead_exports()`
 
 Find exported functions/classes that are never imported by other files. Identifies unused public API surface — useful for finding dead code in barrel files and libraries. Excludes entry points.
+
+An export counts as used when another file imports it by name, through any chain of `export * from` barrels (an export behind `hooks/index.ts` is used when a file imports it from that barrel). Namespace imports (`import * as ns`, `export * as ns`) and dynamic imports that keep the module object (`const m = await import('./x')`) use every export. A destructured dynamic import (`const { a } = await import('./x')`, `(await import('./x')).a`) uses only the names it takes. A type-position import (`import('./x').T`, `typeof import('./x')`) uses only that type. A named re-export (`export { X } from './x'`) counts as a use of `X`, so an export reached only that way is never reported.
 
 ---
 

@@ -2793,6 +2793,10 @@ class IngestionPipeline:
             # same target via several statements). Enables symbol-level dead-export
             # detection instead of the coarse "is the file imported at all" floor.
             edge_names: dict[str, set[str]] = {}
+            # Names only passed on (`export * from`), never used here. Kept apart so the
+            # dead-export check can follow a barrel instead of reading `*` as "uses all".
+            edge_used: dict[str, set[str]] = {}
+            edge_passed: dict[str, set[str]] = {}
 
             for imp in pf.imports:
                 imp_id = f"import::{pf.path}::{imp.line}"
@@ -2808,6 +2812,8 @@ class IngestionPipeline:
                 )
                 if target_id and target_id != file_id:
                     edge_names.setdefault(target_id, set()).update(imp.imported_names)
+                    split = edge_passed if imp.is_reexport else edge_used
+                    split.setdefault(target_id, set()).update(imp.imported_names)
                     self._import_resolved[imp_id] = True
                     # Track test file import targets for TESTS_FUNCTION resolution (JS/TS only)
                     if pf.is_test_file and pf.language != "python":
@@ -2836,8 +2842,12 @@ class IngestionPipeline:
 
             # One IMPORTS edge per (file, target) carrying the union of imported names,
             # so dead-export detection can ask "was THIS export imported by name?".
+            # `reexports` holds the names the file only re-exports (not also imports).
             for target_id, names in edge_names.items():
-                batch.add_merge_relationship("IMPORTS", file_id, target_id, {"names": sorted(names)})
+                passed = edge_passed.get(target_id, set()) - edge_used.get(target_id, set())
+                batch.add_merge_relationship(
+                    "IMPORTS", file_id, target_id, {"names": sorted(names), "reexports": sorted(passed)}
+                )
 
         # Create Dependency nodes — with optional staleness/vulnerability enrichment
         from gristle.ingestion.dependency_checker import check_dependencies

@@ -161,9 +161,12 @@ test = ["src/__tests__/util.test.ts", "scripts/test-smoke.ts"]
 not_test = ["src/routes/v1/test-gaps.ts", "src/services/util.ts"]
 
 # `dead`: exported and imported nowhere. `live`: exported and imported by another file.
+# useThing is imported only through two `export *` barrels (src/hooks, then src/lib);
+# useOrphan sits behind the same barrels and is imported nowhere. shout and whisper are
+# used through `import * as fmt`, sharpen through `export * as tools`.
 [dead_exports]
-dead = ["unusedExport"]
-live = ["formatLabel", "parse", "keyAuth", "listItems", "describeRoom"]
+dead = ["unusedExport", "useOrphan"]
+live = ["formatLabel", "parse", "keyAuth", "listItems", "describeRoom", "useThing", "shout", "whisper", "sharpen"]
 
 # ---------------------------------------------------------------- security, dependencies
 

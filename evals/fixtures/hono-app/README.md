@@ -13,6 +13,7 @@ pattern that a real application was measured to get wrong:
 | OpenAPI routes next to zod `.openapi('Name')` schema calls | `src/routes/docs.ts` |
 | Method calls on built-ins that share a name with repo code | `src/routes/v1/chat.ts`, `src/services/items.ts` |
 | Import through a path alias and a barrel | `src/services/room.ts` |
+| Exports used only through two `export *` barrels, a namespace import, and `export * as ns` | `src/hooks/`, `src/services/hooks-use.ts` |
 | Call through a typed parameter | `src/services/di.ts` |
 | `this.method()` defined on a base class, one and two levels up | `src/services/audit.ts`, `src/services/audit-use.ts` |
 | Call on another call's result, with and without a declared return type | `src/services/di.ts` (`viaFactory`, `viaUntypedFactory`) |

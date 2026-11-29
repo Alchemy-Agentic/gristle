@@ -1659,6 +1659,19 @@ class TestReexportExtraction:
         assert len(reexports) == 1
         assert reexports[0].is_wildcard is True
         assert "*" in reexports[0].imported_names
+        assert reexports[0].is_reexport is True
+
+    def test_namespace_reexport_is_a_namespace_import(self):
+        """`export * as tools from './tools'` hands on the whole module, like `import * as`."""
+        result = TypeScriptParser().parse_file("hooks/index.ts", "export * as tools from './tools';\n")
+        (imp,) = [i for i in result.imports if i.module_path == "./tools"]
+        assert imp.imported_names == ["*"]
+        assert imp.aliases == {"*": "tools"}
+        assert imp.is_reexport is False
+
+    def test_plain_import_is_not_a_reexport(self):
+        result = TypeScriptParser().parse_file("app.ts", "import { a } from './a';\n")
+        assert result.imports[0].is_reexport is False
 
     def test_aliased_reexport(self):
         parser = TypeScriptParser()
@@ -1908,3 +1921,41 @@ class TestNestJSRoutes:
     def test_non_controller_class_yields_no_routes(self):
         result = TypeScriptParser().parse_file("svc.ts", "export class PlainService {\n  doThing() { return 1; }\n}\n")
         assert result.routes == []
+
+
+class TestDestructuredDynamicImport:
+    """`const { a } = await import('./x')` names what it uses; a kept module object uses all."""
+
+    @staticmethod
+    def _imports(body: str) -> dict[str, tuple[list[str], dict[str, str], bool]]:
+        result = TypeScriptParser().parse_file("src/f.ts", f"async function f() {{\n{body}\n}}\n")
+        return {i.module_path: (i.imported_names, i.aliases, i.is_wildcard) for i in result.imports}
+
+    def test_destructured_names_and_aliases(self):
+        found = self._imports("const { a, b: c, d = 1 } = await import('./x.js');")
+        assert found["./x.js"] == (["a", "b", "d"], {"b": "c"}, False)
+
+    def test_destructured_require(self):
+        assert self._imports("const { g } = require('./w');")["./w"] == (["g"], {}, False)
+
+    def test_kept_module_object_uses_everything(self):
+        found = self._imports(
+            "const m = await import('./y');\n"
+            "const { e, ...rest } = await import('./z');\n"
+            "import('./v').then((mod) => mod.h());"
+        )
+        assert {path: names for path, (names, _, _) in found.items()} == {"./y": ["*"], "./z": ["*"], "./v": ["*"]}
+
+    def test_import_in_a_type_position_names_only_the_type(self):
+        found = self._imports("const x: import('./x.js').Ent = make();\ntype T = import('./z').Z;")
+        assert found["./x.js"] == (["Ent"], {}, False)
+        assert found["./z"] == (["Z"], {}, False)
+
+    def test_typeof_import_uses_no_export(self):
+        """`vi.mock(path, async (original) => ({ ...await original<typeof import(path)>() }))`."""
+        found = self._imports("const m = await original<typeof import('./y.js')>();")
+        assert found["./y.js"] == ([], {}, False)
+
+    def test_member_of_an_awaited_import(self):
+        found = self._imports("const n = (await import('./x.js')).noticeFor({ kind: 'none' });")
+        assert found["./x.js"] == (["noticeFor"], {}, False)

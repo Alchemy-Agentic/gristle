@@ -336,7 +336,7 @@ All parsers extend `LanguageParser` (abstract base in `parsers/base.py`) and are
 **Extensions:** `.ts`, `.tsx` (TypeScript), `.js`, `.jsx` (JavaScript)
 
 **Extracts:**
-- **Imports:** ESM `import { x } from 'y'`, default imports, namespace imports, dynamic `import()` and `require()` calls
+- **Imports:** ESM `import { x } from 'y'`, default imports, namespace imports, dynamic `import()` and `require()` calls. A dynamic import destructured at once (`const { a } = await import('y')`, `(await import('y')).a`) records the names it takes; one in a type position (`import('y').T`, `typeof import('y')`) records only the type. Re-exports (`export { x } from`, `export * from`) are flagged `is_reexport`; `export * as ns from` is recorded as a namespace import
 - **Exports:** `export function`, `export default`, `export { x }`, re-exports
 - **Classes:** ES6 classes, abstract classes
 - **Functions:** Regular, arrow, async, generators
@@ -672,7 +672,7 @@ Errors are logged with context (file path, operation, error message) via the str
 | `get_config_files()` | Config files with types and properties |
 | `get_setup_requirements()` | Full setup checklist: env vars, config files, dependencies |
 | `detect_layer_violations(config?)` | Architectural layer violations from IMPORTS edges |
-| `detect_dead_exports()` | Exported entities never imported (dead public API surface) |
+| `detect_dead_exports()` | Exported entities never imported (dead public API surface). Follows `export *` barrels through `IMPORTS.reexports`, resolved in Python because the chain is recursive per name; a namespace or whole-module dynamic import uses every export |
 | `detect_import_cycles(max_length?)` | Circular import dependencies, grouped by cycle length |
 | `get_public_api(include_internal?)` | All public API entities with documentation stats |
 | `get_data_contract(name)` | Input/output data contract for a function (ACCEPTS/RETURNS edges + fields) |

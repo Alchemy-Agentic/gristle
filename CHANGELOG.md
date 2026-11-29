@@ -64,6 +64,14 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   confidence). Without a declared type the call gets the low-confidence `method_name` guess,
   and never a file's own top-level function (`createHash(...).digest()` is not the file's
   `digest`) or the caller itself.
+- **Exports used through an `export *` barrel were reported dead.** A hook exported by
+  `hooks/useThings.ts` and imported from `@/hooks` (`export * from './useThings'`) was dead,
+  because the barrel's edge read as using no names. The barrel chain is now followed. Namespace
+  imports (`import * as ns`, `export * as ns`) and whole-module dynamic imports use every export
+  (they used none). A destructured dynamic import (`const { a } = await import('./x')`,
+  `(await import('./x')).a`) uses only what it takes, and a type-position `import('./x').T` or
+  `typeof import('./x')` only that type. On a 2,000-file Hono app: 299 dead exports -> 199, each
+  of the 100 removed confirmed in use in another file, and none added.
 - **`gristle_ingest_github` with a commit SHA.** `ref` was passed to `git clone --branch`,
   which accepts only branch and tag names, so every SHA failed. A full 40-character SHA is now
   fetched directly.
@@ -115,6 +123,8 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   also returns `has_auth`.
 - `Dependency.resolved_version` — the version the lockfile installs (empty when none is found).
 - `CALLS.resolution = "method_name"` (see Fixed). Additive: existing labels are unchanged.
+- `IMPORTS.reexports` — the names an importing file only re-exports (`["*"]` for
+  `export * from`). `IMPORTS.names` is unchanged.
 - `CALLS.resolution = "return_type"` (high confidence): a method called on a call's result,
   resolved through the inner call's declared return type.
 - `CALLS.resolution = "dispatch"` (low confidence): `handlers[kind](x)` with a module-level

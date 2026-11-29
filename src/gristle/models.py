@@ -114,6 +114,7 @@ class ParsedImport:
     aliases: dict[str, str] = field(default_factory=dict)
     is_relative: bool = False
     is_wildcard: bool = False
+    is_reexport: bool = False  # `export { X } from` / `export * from`: passes names on, uses none
 
 
 @dataclass(slots=True)

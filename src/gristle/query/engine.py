@@ -3167,26 +3167,62 @@ class QueryEngine:
         annotated graph. Barrel re-exports (`export { X } from './x'`) still count as
         a use of ``X`` (the barrel imports it), so this is a floor for barrel-heavy
         code — tighter than before, not yet exhaustive.
+
+        ``export * from './x'`` (an edge whose ``reexports`` holds ``*``) is followed:
+        an export of ``x`` is live when the barrel's own importers use its name, through
+        any chain of barrels. Any other ``*`` (``import * as ns``, a dynamic import)
+        uses every export. Liveness is resolved here rather than in Cypher because the
+        chain is recursive per name.
         """
-        # NB: FalkorDB does not support the EXISTS { subquery } form. Use an
-        # OPTIONAL MATCH anti-join: an importer keeps an export alive only when it
-        # imports that name (or the edge carries no name info -> conservative keep).
-        query = """
+        exports_query = """
         MATCH (file:File)-[:EXPORTS]->(entity)
         WHERE NOT entity.is_entry_point
           AND file.is_documentation <> true
-        OPTIONAL MATCH (importer:File)-[imp:IMPORTS]->(file)
-        WHERE importer.path <> file.path
-          AND (imp.names IS NULL OR entity.name IN imp.names)
-        WITH file, entity, count(importer) AS importers
-        WHERE importers = 0
         RETURN entity.qualified_name AS qualified_name,
                entity.name AS name,
                file.path AS file,
                labels(entity)[0] AS type
         ORDER BY file.path, entity.name
         """
-        result = self.graph.execute(query)
+        imports_query = """
+        MATCH (importer:File)-[imp:IMPORTS]->(target:File)
+        WHERE importer.path <> target.path
+        RETURN importer.path AS importer, target.path AS target,
+               imp.names AS names, imp.reexports AS reexports
+        """
+        # target path -> [(importer path, names used there or None for "all", star re-export?)]
+        incoming: dict[str, list[tuple[str, set[str] | None, bool]]] = {}
+        for r in self.graph.execute(imports_query).records:
+            names = r["names"]
+            star_reexport = "*" in (r["reexports"] or [])
+            if names is None:
+                used: set[str] | None = None  # no name info (watcher edge): keep everything
+            else:
+                # A named re-export (`export { X } from`) still counts as a use of X: its
+                # alias is not on the edge, so it cannot be followed by name.
+                used = set(names) - ({"*"} if star_reexport else set())
+                if "*" in used:
+                    used = None  # namespace or dynamic import: uses every export
+            incoming.setdefault(r["target"], []).append((r["importer"], used, star_reexport))
+
+        memo: dict[tuple[str, str], bool] = {}
+
+        def is_used(path: str, name: str, visiting: frozenset[str]) -> bool:
+            key = (path, name)
+            if key in memo:
+                return memo[key]
+            live = False
+            for importer, used, star in incoming.get(path, []):
+                if used is None or name in used:
+                    live = True
+                elif star and importer not in visiting:
+                    live = is_used(importer, name, visiting | {path})
+                if live:
+                    break
+            if live or not visiting:  # a "no" reached by cutting a barrel cycle is partial
+                memo[key] = live
+            return live
+
         exports = [
             {
                 "qualified_name": r["qualified_name"],
@@ -3194,7 +3230,8 @@ class QueryEngine:
                 "file": r["file"],
                 "type": r["type"],
             }
-            for r in result.records
+            for r in self.graph.execute(exports_query).records
+            if not is_used(r["file"], r["name"], frozenset())
         ]
         report: dict[str, Any] = {"total": len(exports), "dead_exports": exports}
         self._cap_list(report, "dead_exports", cap=50)

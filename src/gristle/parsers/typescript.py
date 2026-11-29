@@ -369,9 +369,18 @@ class TypeScriptParser(LanguageParser):
             names: list[str] = []
             aliases: dict[str, str] = {}
             is_wildcard = False
+            is_namespace = False
 
             for child in node.children:
-                if child.type == "export_clause":
+                if child.type == "namespace_export":
+                    # `export * as ns from './x'` hands on the namespace object, as
+                    # `import * as ns` would: every export of ./x is reachable through it.
+                    is_namespace = True
+                    names.append("*")
+                    alias = self._find_child(child, "identifier")
+                    if alias:
+                        aliases["*"] = self._text(alias, src)
+                elif child.type == "export_clause":
                     for spec in child.children:
                         if spec.type == "export_specifier":
                             name_node = spec.child_by_field_name("name")
@@ -393,6 +402,7 @@ class TypeScriptParser(LanguageParser):
                     aliases=aliases,
                     is_relative=is_relative,
                     is_wildcard=is_wildcard,
+                    is_reexport=not is_namespace,
                 )
             )
         return reexports
@@ -427,20 +437,96 @@ class TypeScriptParser(LanguageParser):
                         if first_arg.type == "string":
                             module_path = self._text(first_arg, src).strip("'\"")
                             is_relative = module_path.startswith(".")
+                            type_names = self._type_position_import_names(node, src)
+                            destructured = None if type_names is not None else self._destructured_names(node, src)
+                            aliases: dict[str, str]
+                            if type_names is not None:
+                                names, aliases = type_names, {}
+                            else:
+                                names, aliases = destructured or (["*"], {})
                             out.append(
                                 ParsedImport(
                                     line=node.start_point[0] + 1,
                                     module_path=module_path,
-                                    imported_names=["*"],
-                                    aliases={},
+                                    imported_names=names,
+                                    aliases=aliases,
                                     is_relative=is_relative,
-                                    is_wildcard=True,
+                                    is_wildcard=type_names is None and destructured is None,
                                 )
                             )
                             return  # Don't recurse into children
 
         for child in node.children:
             self._walk_dynamic_imports(child, src, out)
+
+    # Where an `import('./x')` names a type, not a module loaded at runtime.
+    _TYPE_CONTEXTS = frozenset(
+        {"type_annotation", "type_arguments", "type_alias_declaration", "type_query", "constraint", "default_type"}
+    )
+    _RUNTIME_BOUNDARIES = frozenset(
+        {"statement_block", "program", "expression_statement", "lexical_declaration", "arguments", "return_statement"}
+    )
+
+    def _type_position_import_names(self, call: Node, src: bytes) -> list[str] | None:
+        """``ent: import('./x').Ent`` uses the type Ent only; ``typeof import('./x')`` uses
+        the module's shape, no export at runtime. Returns the names used in a type
+        position, or None when the import runs."""
+        head, member = call, None
+        parent = call.parent
+        if parent is not None and parent.type == "member_expression" and parent.child_by_field_name("object") == call:
+            prop = parent.child_by_field_name("property")
+            member = self._text(prop, src) if prop is not None else None
+            head = parent
+        elif parent is not None and parent.type == "unary_expression" and self._text(parent, src).startswith("typeof"):
+            # Always a type: at runtime it is just "object". Inside generics tree-sitter
+            # often reads `f<typeof import('./x')>()` as a comparison, so no context check.
+            return []
+        ancestor = head.parent
+        while ancestor is not None and ancestor.type not in self._RUNTIME_BOUNDARIES:
+            if ancestor.type in self._TYPE_CONTEXTS:
+                return [member] if member else []
+            ancestor = ancestor.parent
+        return None
+
+    def _destructured_names(self, call: Node, src: bytes) -> tuple[list[str], dict[str, str]] | None:
+        """Names taken from a dynamic import by destructuring it at once:
+        ``const { a, b: c } = await import('./x')`` -> (["a", "b"], {"b": "c"}).
+
+        None when the module object is kept whole (``const m = await import(...)``,
+        ``.then(...)``) or a ``...rest`` element takes the remainder: every export may be used.
+        """
+        inner, holder = call, call.parent
+        while holder is not None and holder.type in ("await_expression", "parenthesized_expression"):
+            inner, holder = holder, holder.parent
+        # `(await import('./x')).member`
+        if inner is not call and holder is not None and holder.type == "member_expression":
+            prop = holder.child_by_field_name("property")
+            if holder.child_by_field_name("object") == inner and prop is not None:
+                return [self._text(prop, src)], {}
+        if holder is None or holder.type != "variable_declarator":
+            return None
+        pattern = holder.child_by_field_name("name")
+        if pattern is None or pattern.type != "object_pattern":
+            return None
+        names: list[str] = []
+        aliases: dict[str, str] = {}
+        for prop in pattern.named_children:
+            if prop.type == "object_assignment_pattern":  # `{ a = fallback }`
+                prop = prop.child_by_field_name("left") or prop
+            if prop.type == "shorthand_property_identifier_pattern":
+                names.append(self._text(prop, src))
+            elif prop.type == "pair_pattern":
+                key = prop.child_by_field_name("key")
+                value = prop.child_by_field_name("value")
+                if key is None or key.type != "property_identifier":
+                    return None  # computed key: the name is not known
+                name = self._text(key, src)
+                names.append(name)
+                if value is not None and value.type == "identifier":
+                    aliases[name] = self._text(value, src)
+            elif prop.type != "comment":
+                return None  # `...rest` or a nested pattern
+        return (names, aliases) if names else None
 
     # ------------------------------------------------------------------
     # Classes
