@@ -158,7 +158,7 @@ Billing features `code_graph` and `github_connection` are defined in `src/config
 | Area | Checks right | Notes |
 |---|---|---|
 | Call graph and impact | 15 of 19 | Plus one aggregate failure: at least 15.4% of TypeScript call edges are false |
-| Routes found | 504 of 627 in `src/routes` (80%) | Paths lack the parent mount prefix |
+| Routes found | 504 of 620 in `src/routes` (81%) | Paths lack the parent mount prefix |
 | Unauthenticated routes | Gristle repo 2 of 2; Ziggy at most 50 of 537 (9%) | At least 462 false, 25 in test files |
 | Models and DB functions | 6 of 6 on fixtures; 0 found on Ziggy; 0 from plain SQL | Nothing for a Cypher or raw-SQL data layer |
 | Tests | 2 of 3 | 8 production files classified as tests |
@@ -200,10 +200,10 @@ Billing features `code_graph` and `github_connection` are defined in `src/config
 
 ### 2.3 Routes and unauthenticated routes
 
-- **Detection misses 123 of 627 routes in Ziggy's `src/routes`** (measured; root cause read), all in 17 files:
+- **Detection misses 116 of 620 routes in Ziggy's `src/routes`** (measured; root cause read), all in 17 files:
   - `export const x = new Hono()` is missed, because router detection scans only top-level `const` declarations, and an exported one is wrapped in an export statement (`src/gristle/parsers/typescript.py:2329-2345`). Example: `src/routes/v1/admin-capabilities.ts` has 5 routes, Gristle finds 0.
   - A router created inside a factory function is missed (`admin-connectors.ts`, `admin-marketing.ts`, 5 more files).
-  - `new OpenAPIHono()` with `.openapi(createRoute(...))` is not recognized (`src/routes/docs.ts`, 43 routes).
+  - `new OpenAPIHono()` with `.openapi(createRoute(...))` is not recognized (`src/routes/docs.ts`, 36 routes).
   - No warning is raised; `routes_handled` reads 100% because it counts only routes that were found.
 - **Route paths are file-local** (measured). `POST /v1/architecture/analyze` is stored as `POST /analyze`. `app.route('/v1', v1)` mounts are not followed, so two routers both show `GET /stats`, and nothing can be matched to a real URL.
 - **`gristle_unauthenticated_routes` ignores Gristle's own `has_auth` flag** (read). The query uses per-route middleware and handler callees only (`src/gristle/query/engine.py:3356-3388`). On Ziggy it flags 537 of 559 routes (measured):
@@ -380,7 +380,7 @@ Size: small is under a day, medium is days, large is weeks. Type: correctness fi
 | 9 | Failures and empty or stale graphs are silent | 1.5: `catch { return []; }` on most paths; no commit check; graph cleared during re-ingest | Customers get confident answers built on nothing | Medium (return "unavailable" distinctly; stamp the commit on every ingest path; build into a new graph and swap) | Correctness |
 | 10 | GitHub token left in the stored clone; unsanitized `repo_id` used as a path; one shared key; name collisions | 2.12 | Customers with private repos | Small for the token and path; medium for per-tenant keys and collision-proof names | Correctness (security) |
 | 11 | URL-added apps never get a graph | 1.4 | Every such customer; the investment in Gristle | Medium (Ziggy product work, already planned in `docs/specs/owner-onboarding-order.md`) | Missing capability |
-| 12 | Route detection misses exported, factory-built, and OpenAPI Hono routers | 2.3: 123 of 627 missed | code-graph-intel (picks pages from routes), Cartographer, MCP users | Small | Correctness |
+| 12 | Route detection misses exported, factory-built, and OpenAPI Hono routers | 2.3: 116 of 620 missed | code-graph-intel (picks pages from routes), Cartographer, MCP users | Small | Correctness |
 
 ### 3.2 Would make it better
 
