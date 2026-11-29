@@ -1,0 +1,9 @@
+{
+  "name": "hono-app-fixture",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "hono": "^4.12.34",
+    "@hono/zod-openapi": "^1.2.1"
+  }
+}

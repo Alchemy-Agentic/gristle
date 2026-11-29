@@ -1,0 +1,119 @@
+# Truth set for a real, public application: the RealWorld example API in Express,
+# TypeScript, and Prisma, pinned to one commit so the facts below cannot drift.
+#
+# Every expectation was established by reading the source at that commit:
+#   - src/main.ts mounts `routes`; src/app/routes/routes.ts builds
+#     `Router().use('/api', api)`, so every controller route is served under /api.
+#   - src/app/routes/auth/auth.ts defines `auth.required` (rejects a request with no
+#     valid token) and `auth.optional` (credentialsRequired: false, lets anyone
+#     through). Only `auth.required` routes are authenticated.
+#
+# Checks that fail today carry a `known_gap` with the reason.
+
+[repo]
+url = "https://github.com/gothinkster/node-express-realworld-example-app"
+commit = "30b68e1e881462b2f4164ea09ab4c4f5699c7b0b"
+
+# ---------------------------------------------------------------- routes
+# registered = as written at the registration; route = as served; auth = behind a required token.
+
+[[routes]]
+file = "src/main.ts"
+expected = [{ registered = "GET /", route = "GET /", auth = false }]
+
+[[routes]]
+file = "src/app/routes/tag/tag.controller.ts"
+expected = [{ registered = "GET /tags", route = "GET /api/tags", auth = false }]
+path_known_gap = "Express `Router().use('/api', api)` mounts are not followed; only Hono `.route()` is."
+auth_known_gap = "`auth.optional` lets unauthenticated requests through, but its name contains `auth`."
+
+[[routes]]
+file = "src/app/routes/auth/auth.controller.ts"
+expected = [
+    { registered = "POST /users", route = "POST /api/users", auth = false },
+    { registered = "POST /users/login", route = "POST /api/users/login", auth = false },
+    { registered = "GET /user", route = "GET /api/user", auth = true },
+    { registered = "PUT /user", route = "PUT /api/user", auth = true },
+]
+path_known_gap = "Express `Router().use('/api', api)` mounts are not followed; only Hono `.route()` is."
+
+[[routes]]
+file = "src/app/routes/profile/profile.controller.ts"
+expected = [
+    { registered = "GET /profiles/:username", route = "GET /api/profiles/:username", auth = false },
+    { registered = "POST /profiles/:username/follow", route = "POST /api/profiles/:username/follow", auth = true },
+    { registered = "DELETE /profiles/:username/follow", route = "DELETE /api/profiles/:username/follow", auth = true },
+]
+path_known_gap = "Express `Router().use('/api', api)` mounts are not followed; only Hono `.route()` is."
+auth_known_gap = "`auth.optional` lets unauthenticated requests through, but its name contains `auth`."
+
+[[routes]]
+file = "src/app/routes/article/article.controller.ts"
+expected = [
+    { registered = "GET /articles", route = "GET /api/articles", auth = false },
+    { registered = "GET /articles/feed", route = "GET /api/articles/feed", auth = true },
+    { registered = "POST /articles", route = "POST /api/articles", auth = true },
+    { registered = "GET /articles/:slug", route = "GET /api/articles/:slug", auth = false },
+    { registered = "PUT /articles/:slug", route = "PUT /api/articles/:slug", auth = true },
+    { registered = "DELETE /articles/:slug", route = "DELETE /api/articles/:slug", auth = true },
+    { registered = "GET /articles/:slug/comments", route = "GET /api/articles/:slug/comments", auth = false },
+    { registered = "POST /articles/:slug/comments", route = "POST /api/articles/:slug/comments", auth = true },
+    { registered = "DELETE /articles/:slug/comments/:id", route = "DELETE /api/articles/:slug/comments/:id", auth = true },
+    { registered = "POST /articles/:slug/favorite", route = "POST /api/articles/:slug/favorite", auth = true },
+    { registered = "DELETE /articles/:slug/favorite", route = "DELETE /api/articles/:slug/favorite", auth = true },
+]
+path_known_gap = "Express `Router().use('/api', api)` mounts are not followed; only Hono `.route()` is."
+auth_known_gap = "`auth.optional` lets unauthenticated requests through, but its name contains `auth`."
+
+# ---------------------------------------------------------------- call graph
+
+# A default-exported arrow function, imported under its own name.
+[[callers]]
+target = "src/app/routes/auth/token.utils.ts::generateToken"
+expected = [
+    "src/app/routes/auth/auth.service.ts::createUser",
+    "src/app/routes/auth/auth.service.ts::login",
+    "src/app/routes/auth/auth.service.ts::getCurrentUser",
+    "src/app/routes/auth/auth.service.ts::updateUser",
+]
+
+[[callers]]
+target = "src/app/routes/auth/auth.service.ts::checkUserUniqueness"
+expected = ["src/app/routes/auth/auth.service.ts::createUser"]
+
+# Imported by two services in different directories.
+[[callers]]
+target = "src/app/routes/profile/profile.utils.ts::profileMapper"
+expected = [
+    "src/app/routes/profile/profile.service.ts::getProfile",
+    "src/app/routes/profile/profile.service.ts::followUser",
+    "src/app/routes/profile/profile.service.ts::unfollowUser",
+    "src/app/routes/article/article.service.ts::favoriteArticle",
+    "src/app/routes/article/article.service.ts::unfavoriteArticle",
+]
+
+# Called from inline route handlers.
+[[callers]]
+target = "src/app/routes/tag/tag.service.ts::getTags"
+expected = ["src/app/routes/tag/tag.controller.ts::GET /tags"]
+
+[[callers]]
+target = "src/app/routes/auth/auth.service.ts::getCurrentUser"
+expected = ["src/app/routes/auth/auth.controller.ts::GET /user"]
+
+# ---------------------------------------------------------------- tests, models, dependencies
+
+[[tests_for]]
+target = "src/app/routes/auth/auth.service.ts::createUser"
+expected_files = ["src/tests/services/auth.service.test.ts"]
+
+[models]
+expected = ["Article", "Comment", "Tag", "User"]
+
+[dependencies]
+expected = [
+    { name = "express", declared = "~4.18.1", resolved = "4.18.2" },
+    { name = "jsonwebtoken", declared = "^9.0.2", resolved = "9.0.2" },
+    { name = "slugify", declared = "^1.6.0", resolved = "1.6.6" },
+    { name = "@prisma/client", declared = "^4.16.1", resolved = "4.16.2" },
+]

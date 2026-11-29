@@ -244,7 +244,12 @@ pytest                    # run all tests
 ruff check src/ tests/    # lint
 ruff format src/ tests/   # format
 mypy src/                 # type check
+python -m evals.precision # precision harness: real FalkorDB, hand-verified truth sets (evals/README.md)
 ```
+
+- Mock tests cannot tell a correct graph from a wrong one. After changing a parser, call
+  resolution, route handling, or a query, run the precision harness; never write a truth-set
+  expectation from Gristle's own output.
 
 ### Project Structure
 
