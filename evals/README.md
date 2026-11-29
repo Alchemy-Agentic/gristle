@@ -109,6 +109,9 @@ not_test = ["src/routes/v1/test-gaps.ts"]
 dead = ["unusedExport"]                # exported, imported nowhere
 live = ["formatLabel"]                 # exported and imported by another file
 
+[cycles]                               # the exact set of import cycles, in import order
+expected = ["src/a.ts -> src/b.ts"]    # from the smallest path: a imports b, b imports a
+
 [models]                               # the exact set of data models
 expected = ["User", "Article"]
 

@@ -420,7 +420,7 @@ This phase creates all relationship edges that require cross-file knowledge:
 3b. **Resolve RENDERS edges** for every function's `renders` list (JSX `<Foo/>` components, de-conflated from `calls` — a render is not a call). Resolution accepts a **component** target only (a `Function`, or a concrete `Class` for a React class component) — never a `Variable` or a TS interface/type/enum. It deliberately skips the file-scoped match `_find_callee` uses first, because a lazy `const X = lazy(() => import('./X'))` creates a shadowing `Variable X` in the rendering file; the render must bind the real component (via the import map, same-file, or an unambiguous global name) instead of the dead local binding.
 4. **Resolve PASSED_TO edges** for every function's `callback_refs` list using the same 6-step resolution. Each edge carries a `context` property (middleware, route_handler, callback, array_method, argument). Target functions are marked `is_callback=true` via batch update.
 5. **Resolve INHERITS_FROM edges** between classes, populating `_class_bases` for MRO walking.
-6. **Resolve IMPORTS edges** (File -> File) based on import statements. Each import is tracked as `resolved=True` (internal) or `resolved=False` (external/unresolved).
+6. **Resolve IMPORTS edges** (File -> File) based on import statements. Each import is tracked as `resolved=True` (internal) or `resolved=False` (external/unresolved). The edge carries `type_only` (schema 12): true when every import between the two files is `import type`, which the compiler erases, so `detect_import_cycles` does not follow it.
 7. **Resolve TESTS edges** (test File -> production File) by matching import paths.
 8. **Resolve USES_FIXTURE edges** (test Function -> fixture Function) by parameter name matching.
 9. **Resolve TESTS_FUNCTION edges** (test -> production Function) by walking test functions' CALLS edges to depth 2, with import-based depth-3 fallback for JS/TS, plus depth-0 edges from inline `it()`/`test()` `TestCase` nodes (their callback calls, which create no Function node) and depth-2 edges one call beyond those, then updating `tested_by_count` on the targets.
@@ -673,7 +673,7 @@ Errors are logged with context (file path, operation, error message) via the str
 | `get_setup_requirements()` | Full setup checklist: env vars, config files, dependencies |
 | `detect_layer_violations(config?)` | Architectural layer violations from IMPORTS edges |
 | `detect_dead_exports()` | Exported entities never imported (dead public API surface). Follows `export *` barrels through `IMPORTS.reexports`, resolved in Python because the chain is recursive per name; a namespace or whole-module dynamic import uses every export |
-| `detect_import_cycles(max_length?)` | Circular import dependencies, grouped by cycle length |
+| `detect_import_cycles(max_length?)` | Circular import dependencies, grouped by cycle length. Skips `IMPORTS.type_only` edges, which are not runtime imports |
 | `get_public_api(include_internal?)` | All public API entities with documentation stats |
 | `get_data_contract(name)` | Input/output data contract for a function (ACCEPTS/RETURNS edges + fields) |
 | `get_type_usage(name)` | All usage of a type: accepted_by, returned_by, referenced_in_fields |
@@ -713,7 +713,7 @@ parameters. See [docs/graph-visualization-spec.md](docs/graph-visualization-spec
 - Debounces changes (configurable, default 2s)
 - Deduplicates changes per file
 - Calls `pipeline.update_file()` for each changed file
-- `update_file()` deletes and rebuilds the file's nodes, re-resolves its outgoing `CALLS` / `INHERITS_FROM` / `IMPORTS` / `ACCEPTS` / `RETURNS` / `TESTS` edges, and restores the edges other files hold into it (captured before the delete, merged back by node id, so an entity that was removed or renamed simply gets none). The file's edges to `Dependency` nodes and anything the later phases add (env vars, models, flags, tokens, router mounts) are not rebuilt until the next full ingest.
+- `update_file()` deletes and rebuilds the file's nodes, re-resolves its outgoing `CALLS` / `INHERITS_FROM` / `IMPORTS` / `ACCEPTS` / `RETURNS` / `TESTS` edges, and restores the edges other files hold into it (captured before the delete, merged back by node id, so an entity that was removed or renamed simply gets none). It then resets every route to the path and auth its own file gives it and re-runs router mount resolution over all files (a deleted file no longer takes part), so routes keep their `full_path` and inherited auth, and lose them when a mount or an auth `.use()` is removed. The `IMPORTS` edges it writes carry `type_only`; `names` and `reexports` are not rebuilt. It does not change the Snapshot's `commit_sha` (schema 12: the git `HEAD` each full ingest records, which `gristle_repos` compares with the checkout's `HEAD` to report `stale`), so a watched graph still reports the last full ingest's commit, alongside `watching: true`. The file's edges to `Dependency` nodes and anything the later phases add (env vars, models, flags, tokens) are not rebuilt until the next full ingest.
 - State tracked in `_active_watchers` dict, manageable via `gristle_watch` tool
 
 ---

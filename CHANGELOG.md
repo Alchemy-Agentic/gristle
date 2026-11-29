@@ -6,10 +6,11 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 11. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 12. Existing graphs should be re-ingested** — they hold false call
 edges and unauthenticated-route flags that this release stops producing. A consumer that keys
-re-ingestion on `schema_version` (Ziggy does) will refresh on its next access. (10 brought the
-call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones below.)
+re-ingestion on `schema_version` will refresh on its next access. (10 brought the
+call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the
+type-only import flag and the ingested commit below.)
 
 ### Fixed
 - **A shell command is found through the file's own `child_process` bindings.** In
@@ -145,7 +146,19 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   and `Variable` nodes are deleted before the rebuild (each edit used to add a duplicate set),
   and the file's `ACCEPTS` / `RETURNS` edges are re-created. Still not rebuilt until the next
   full ingest: the file's edges to `Dependency` nodes and what the later phases add (env vars,
-  models, flags, tokens, router mounts).
+  models, flags, tokens).
+- **Editing a router file no longer drops its routes' prefix and inherited auth.** The watcher
+  rebuilt the file's `Route` nodes with only their own path and auth, so a sub-router's routes
+  showed as `/stream` and unauthenticated until the next full ingest. Router mounts are now
+  re-resolved after each incremental update, from each route's own values, so removing a
+  mount or an auth `.use()` (or deleting the file that held it) also takes effect.
+- **Import cycles no longer count `import type`.** A cycle whose back edge is only type imports
+  is erased by the compiler and is not a runtime cycle; `gristle_cycles` reported it.
+- **A name that matches nothing is an error, and a shared name is flagged.** `gristle_tests`
+  answered "no tests found" for a misspelled function name. It now says no such function or
+  class exists. `gristle_explore`, `gristle_impact`, `gristle_impact_score` and `gristle_tests`
+  add `ambiguous_matches` and an `ambiguity_note` when several functions or classes share the
+  name, saying which one the answer is for (or that it may combine them).
 
 ### Added
 - `Route.full_path` — the route path with the prefixes of the routers it is mounted on
@@ -161,6 +174,16 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
 - `CALLS.resolution = "dispatch"` (low confidence): `handlers[kind](x)` with a module-level
   `const handlers = { create: onCreate, ... }` links to each entry.
 - `Function.auth_guard` (see Fixed).
+- `IMPORTS.type_only` — true when every import between the two files is `import type`.
+- `Snapshot.commit_sha` — the git `HEAD` the graph was ingested from. `gristle_repos` (and
+  `gristle repos`) now report `ingested_commit`, `current_commit`, and `stale` (true when the
+  checkout has moved to another commit; null when either is unknown). Uncommitted edits are not
+  detected. `gristle_repos` also reports `watching`, since a watched graph reads stale after a
+  commit even though the watcher applied each edit.
+- Ingest results name the source files skipped for exceeding `GRISTLE_MAX_FILE_SIZE_BYTES`
+  (`files_too_large`, capped at 20, with `files_too_large_count`), so a caller knows the graph
+  is missing them. They are also logged as a warning.
+- The precision harness has a `[cycles]` check: the exact set of import cycles.
 
 ### Changed
 - **`gristle_flag_analysis` precision (labelling fixes, no schema change).** These change the

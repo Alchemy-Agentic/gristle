@@ -166,6 +166,26 @@ class TestCheckDeadExports:
         assert result.missing == []
 
 
+class TestCheckCycles:
+    def _run(self, monkeypatch, cycles, expected):
+        engine = MagicMock()
+        engine.detect_import_cycles.return_value = {"cycles": [{"files": c} for c in cycles]}
+        monkeypatch.setattr("gristle.query.engine.QueryEngine", lambda graph: engine)
+        return precision.check_cycles(_Graph([]), {"expected": expected})[0]  # type: ignore[arg-type]
+
+    def test_a_cycle_reads_the_same_from_any_start(self, monkeypatch):
+        result = self._run(monkeypatch, [["b", "c", "a", "b"]], ["a -> b -> c"])
+        assert (result.missing, result.extra) == ([], [])
+
+    def test_the_same_files_in_another_order_are_another_cycle(self, monkeypatch):
+        result = self._run(monkeypatch, [["a", "c", "b", "a"]], ["a -> b -> c"])
+        assert (result.missing, result.extra) == (["a -> b -> c"], ["a -> c -> b"])
+
+    def test_a_cycle_reported_twice_is_an_extra(self, monkeypatch):
+        result = self._run(monkeypatch, [["a", "b", "a"], ["b", "a", "b"]], ["a -> b"])
+        assert result.extra == ["a -> b (reported again)"]
+
+
 class TestTruthSets:
     """Static checks on the shipped truth sets; these run in CI without a database."""
 

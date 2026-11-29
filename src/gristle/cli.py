@@ -167,10 +167,13 @@ def _cmd_repos(args: argparse.Namespace) -> int:
     if not entries:
         print("No Gristle graphs on this server. Ingest one with: gristle ingest <path>")
         return 0
-    print(f"{'REPO_ID':<40} {'NODES':>8}  {'LAST INGESTED':<26} PATH")
+    print(f"{'REPO_ID':<40} {'NODES':>8}  {'LAST INGESTED':<26} {'STALE':<6} PATH")
     for e in entries:
         nodes = e["nodes"] if e["nodes"] is not None else "?"
-        print(f"{e['repo_id']:<40} {nodes:>8}  {str(e['last_ingested_at'] or '?'):<26} {e['repo_path'] or '?'}")
+        stale = {True: "yes", False: "no"}.get(e.get("stale"), "?")
+        print(
+            f"{e['repo_id']:<40} {nodes:>8}  {str(e['last_ingested_at'] or '?'):<26} {stale:<6} {e['repo_path'] or '?'}"
+        )
     print(f"\n{len(entries)} graph(s). Remove one with: gristle drop <repo_id>")
     return 0
 

@@ -177,6 +177,11 @@ test = [
 ]
 not_test = ["src/routes/v1/test-gaps.ts", "src/services/util.ts"]
 
+# ring-a and ring-b import each other at runtime. shape-a imports shape-b, but shape-b
+# takes only `import type { Shape }` back, which the compiler erases: no cycle.
+[cycles]
+expected = ["src/cycles/ring-a.ts -> src/cycles/ring-b.ts"]
+
 # `dead`: exported and imported nowhere. `live`: exported and imported by another file.
 # useThing is imported only through two `export *` barrels (src/hooks, then src/lib);
 # useOrphan sits behind the same barrels and is imported nowhere. shout and whisper are

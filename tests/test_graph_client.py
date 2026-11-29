@@ -246,7 +246,7 @@ class TestDescribeGristleGraphs:
         client._db.list_graphs.return_value = ["gristle_alpha", "other_graph"]
         g = MagicMock()
         g.query.side_effect = [
-            self._result([["D:/projects/alpha", "2026-06-30T10:00:00"]]),  # snapshot
+            self._result([["D:/projects/alpha", "2026-06-30T10:00:00", "abc123"]]),  # snapshot
             self._result([[1234]]),  # node count
         ]
         client._db.select_graph = MagicMock(return_value=g)
@@ -258,6 +258,9 @@ class TestDescribeGristleGraphs:
                 "graph": "gristle_alpha",
                 "repo_path": "D:/projects/alpha",
                 "last_ingested_at": "2026-06-30T10:00:00",
+                "ingested_commit": "abc123",
+                "current_commit": None,  # D:/projects/alpha does not exist here
+                "stale": None,
                 "nodes": 1234,
             }
         ]
@@ -272,7 +275,7 @@ class TestDescribeGristleGraphs:
                 g.query.side_effect = RuntimeError("boom")
             else:
                 g.query.side_effect = [
-                    self._result([["D:/projects/good", "2026-06-30T10:00:00"]]),
+                    self._result([["D:/projects/good", "2026-06-30T10:00:00", None]]),
                     self._result([[7]]),
                 ]
             return g
@@ -295,6 +298,63 @@ class TestDescribeGristleGraphs:
         assert entries[0]["repo_path"] is None
         assert entries[0]["last_ingested_at"] is None
         assert entries[0]["nodes"] == 42
+        assert entries[0]["stale"] is None
+
+    def _git_repo(self, path):
+        from git import Repo
+
+        repo = Repo.init(path, initial_branch="main")
+        with repo.config_writer() as cfg:
+            cfg.set_value("user", "name", "Test")
+            cfg.set_value("user", "email", "test@example.invalid")
+        (path / "a.txt").write_text("one\n", encoding="utf-8")
+        repo.index.add(["a.txt"])
+        sha = repo.index.commit("one").hexsha
+        return repo, sha
+
+    def _describe_one(self, repo_path, commit):
+        client, _ = _make_client()
+        client._db.list_graphs.return_value = ["gristle_app"]
+        g = MagicMock()
+        g.query.side_effect = [self._result([[str(repo_path), "2026-11-29T10:00:00", commit]]), self._result([[1]])]
+        client._db.select_graph = MagicMock(return_value=g)
+        return client.describe_gristle_graphs()[0]
+
+    def test_same_commit_is_not_stale(self, tmp_path):
+        repo, sha = self._git_repo(tmp_path)
+        repo.close()
+        entry = self._describe_one(tmp_path, sha)
+        assert (entry["current_commit"], entry["stale"]) == (sha, False)
+
+    def test_a_new_commit_makes_the_graph_stale(self, tmp_path):
+        repo, sha = self._git_repo(tmp_path)
+        (tmp_path / "a.txt").write_text("two\n", encoding="utf-8")
+        repo.index.add(["a.txt"])
+        newer = repo.index.commit("two").hexsha
+        repo.close()
+        entry = self._describe_one(tmp_path, sha)
+        assert (entry["ingested_commit"], entry["current_commit"], entry["stale"]) == (sha, newer, True)
+
+    def test_no_recorded_commit_is_unknown_not_fresh(self, tmp_path):
+        repo, _sha = self._git_repo(tmp_path)
+        repo.close()
+        assert self._describe_one(tmp_path, "")["stale"] is None
+
+    def test_a_tracked_subfolder_reads_its_repository_commit(self, tmp_path):
+        repo, _ = self._git_repo(tmp_path)
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "b.txt").write_text("b\n", encoding="utf-8")
+        repo.index.add(["pkg/b.txt"])
+        sha = repo.index.commit("pkg").hexsha
+        repo.close()
+        assert GraphClient.head_commit(str(tmp_path / "pkg")) == sha
+
+    def test_an_untracked_folder_inside_a_repository_has_no_commit(self, tmp_path):
+        repo, _ = self._git_repo(tmp_path)
+        repo.close()
+        (tmp_path / "scratch" / "app").mkdir(parents=True)
+        (tmp_path / "scratch" / "app" / "main.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        assert GraphClient.head_commit(str(tmp_path / "scratch" / "app")) is None
 
 
 # ------------------------------------------------------------------

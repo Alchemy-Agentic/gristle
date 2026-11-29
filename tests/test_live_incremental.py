@@ -125,3 +125,137 @@ def test_deleting_a_file_restores_nothing(repo: Any) -> None:
     pipeline.update_file(str(root), "src/util.ts")
     assert graph.execute("MATCH (f:File {path: 'src/util.ts'}) RETURN count(f) AS n").records[0]["n"] == 0
     assert graph.execute("MATCH (f:Function {name: 'helper'}) RETURN count(f) AS n").records[0]["n"] == 0
+
+
+_V1_INDEX = (
+    "import { Hono } from 'hono';\n"
+    "import { chat } from './chat';\n"
+    "import { keyAuth } from '../keyAuth';\n\n"
+    "export const v1 = new Hono();\n"
+    "v1.use('*', keyAuth);\n"
+    "v1.route('/chat', chat);\n"
+)
+_V1_CHAT = "import { Hono } from 'hono';\n\nexport const chat = new Hono();\nchat.post('/stream', (c) => c.json({}));\n"
+_KEY_AUTH = "export async function keyAuth(c: any, next: any) {\n  await next();\n}\n"
+
+
+_CHAT_ROUTE = "MATCH (r:Route {file_path: 'src/v1/chat.ts'}) RETURN r.full_path AS p, r.has_auth AS auth"
+
+
+@pytest.fixture
+def mounted(tmp_path: Path) -> Any:
+    """chat.ts's router mounted at /chat by index.ts, behind keyAuth; dropped on teardown."""
+    (tmp_path / "src" / "v1").mkdir(parents=True)
+    (tmp_path / "src" / "v1" / "index.ts").write_text(_V1_INDEX, encoding="utf-8")
+    (tmp_path / "src" / "v1" / "chat.ts").write_text(_V1_CHAT, encoding="utf-8")
+    (tmp_path / "src" / "keyAuth.ts").write_text(_KEY_AUTH, encoding="utf-8")
+    graph = GraphClient(
+        host=settings.falkordb_host,
+        port=settings.falkordb_port,
+        password=settings.falkordb_password,
+        repo_id=f"incr_{uuid.uuid4().hex[:8]}",
+    )
+    pipeline = IngestionPipeline(graph, ParserRegistry().build_default())
+    try:
+        pipeline.ingest_repo(str(tmp_path))
+        assert graph.execute(_CHAT_ROUTE).records == [{"p": "/chat/stream", "auth": True}]
+        yield tmp_path, graph, pipeline
+    finally:
+        graph.drop()  # never leave test graphs in the shared instance
+
+
+def test_editing_a_mounted_router_keeps_its_prefix_and_inherited_auth(mounted: Any) -> None:
+    """A route's full URL and the auth it inherits come from where its router is
+    mounted, in another file. Editing the router's own file rebuilds its Route nodes,
+    which must get both back."""
+    root, graph, pipeline = mounted
+    (root / "src" / "v1" / "chat.ts").write_text(_V1_CHAT + "// edited\n", encoding="utf-8")
+    pipeline.update_file(str(root), "src/v1/chat.ts")
+    assert graph.execute(_CHAT_ROUTE).records == [{"p": "/chat/stream", "auth": True}]
+
+
+def test_removing_the_mounting_auth_unguards_routes_in_other_files(mounted: Any) -> None:
+    """Mount resolution only adds auth, so the watcher must start each route from its
+    own file's values; chat.ts is not rebuilt here."""
+    root, graph, pipeline = mounted
+    (root / "src" / "v1" / "index.ts").write_text(_V1_INDEX.replace("v1.use('*', keyAuth);\n", ""), encoding="utf-8")
+    pipeline.update_file(str(root), "src/v1/index.ts")
+    assert graph.execute(_CHAT_ROUTE).records == [{"p": "/chat/stream", "auth": False}]
+
+
+def test_deleting_the_mounting_file_drops_its_prefix_and_auth(mounted: Any) -> None:
+    """A deleted file's mounts must not keep applying, now or after later edits."""
+    root, graph, pipeline = mounted
+    (root / "src" / "v1" / "index.ts").unlink()
+    pipeline.update_file(str(root), "src/v1/index.ts")
+    assert graph.execute(_CHAT_ROUTE).records == [{"p": "/stream", "auth": False}]
+
+    (root / "src" / "v1" / "chat.ts").write_text(_V1_CHAT + "// edited\n", encoding="utf-8")
+    pipeline.update_file(str(root), "src/v1/chat.ts")
+    assert graph.execute(_CHAT_ROUTE).records == [{"p": "/stream", "auth": False}]
+
+
+def test_editing_a_type_only_importer_keeps_the_edge_type_only(tmp_path: Path) -> None:
+    """The watcher's IMPORTS edges carry type_only, so a back edge of `import type`
+    does not turn into a cycle after an edit."""
+    (tmp_path / "shape-a.ts").write_text(
+        "import { describeShape } from './shape-b';\n\nexport interface Shape {\n  sides: number;\n}\n"
+        "export function square(): string {\n  return describeShape({ sides: 4 });\n}\n",
+        encoding="utf-8",
+    )
+    shape_b = (
+        "import type { Shape } from './shape-a';\n\n"
+        "export function describeShape(shape: Shape): string {\n  return `${shape.sides}`;\n}\n"
+    )
+    (tmp_path / "shape-b.ts").write_text(shape_b, encoding="utf-8")
+    graph = GraphClient(
+        host=settings.falkordb_host,
+        port=settings.falkordb_port,
+        password=settings.falkordb_password,
+        repo_id=f"incr_{uuid.uuid4().hex[:8]}",
+    )
+    pipeline = IngestionPipeline(graph, ParserRegistry().build_default())
+    try:
+        from gristle.query.engine import QueryEngine
+
+        pipeline.ingest_repo(str(tmp_path))
+        assert QueryEngine(graph).detect_import_cycles()["total"] == 0
+        (tmp_path / "shape-b.ts").write_text(shape_b + "// edited\n", encoding="utf-8")
+        pipeline.update_file(str(tmp_path), "shape-b.ts")
+        assert QueryEngine(graph).detect_import_cycles()["total"] == 0
+    finally:
+        graph.drop()  # never leave test graphs in the shared instance
+
+
+def test_a_new_commit_after_ingest_reads_as_stale(tmp_path: Path) -> None:
+    """The ingest records the checkout's HEAD on its Snapshot; gristle_repos compares it
+    with the checkout's HEAD now."""
+    from git import Repo
+
+    repo = Repo.init(tmp_path, initial_branch="main")
+    with repo.config_writer() as cfg:
+        cfg.set_value("user", "name", "Test")
+        cfg.set_value("user", "email", "test@example.invalid")
+    (tmp_path / "util.ts").write_text(_UTIL, encoding="utf-8")
+    repo.index.add(["util.ts"])
+    repo.index.commit("one")
+    graph = GraphClient(
+        host=settings.falkordb_host,
+        port=settings.falkordb_port,
+        password=settings.falkordb_password,
+        repo_id=f"incr_{uuid.uuid4().hex[:8]}",
+    )
+    try:
+        IngestionPipeline(graph, ParserRegistry().build_default()).ingest_repo(str(tmp_path))
+
+        def entry() -> dict[str, Any]:
+            return next(e for e in graph.describe_gristle_graphs() if e["graph"] == graph.graph_name)
+
+        assert entry()["stale"] is False
+        (tmp_path / "util.ts").write_text(_UTIL + "// two\n", encoding="utf-8")
+        repo.index.add(["util.ts"])
+        repo.index.commit("two")
+        assert entry()["stale"] is True
+    finally:
+        repo.close()
+        graph.drop()  # never leave test graphs in the shared instance
