@@ -605,7 +605,7 @@ class TestSecurityRulePrecision:
     @pytest.mark.parametrize(
         "line",
         [
-            'const snippet = `apiKey="${ZIGGY_PROXY_API_KEY_FOR_THE_BROWSER}"`;',
+            'const snippet = `apiKey="${PLACEHOLDER_API_KEY_FOR_THE_BROWSER}"`;',
             "const selector = { password: 'input[autocomplete=\"current-password\"]' };",
             'const label = { password: "Enter the password you use to sign in" };',
         ],
@@ -618,6 +618,21 @@ class TestSecurityRulePrecision:
             'const cfg = { api_key: "9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c" };', "typescript"
         )
         assert [f.detail for f in findings] == ["GENERIC_SECRET"]
+
+    def test_password_with_punctuation_is_still_a_secret(self):
+        """Human-chosen passwords use symbols; only whitespace, `${` and brackets mark
+        a value as prose, a template, or markup."""
+        findings = detect_hardcoded_secrets('const password = "Correct!Horse#Battery$2024";', "typescript")
+        assert [f.detail for f in findings] == ["GENERIC_SECRET"]
+
+    def test_statement_split_over_lines_is_still_sql(self):
+        """The statement-shape check reads the whole template literal, not one line."""
+        code = "const rows = await db.query(`SELECT ${cols}\n  FROM users\n  WHERE active`);\n"
+        assert [(f.detail, f.line) for f in detect_sql_injection(code, "typescript")] == [("dynamic_query", 1)]
+
+    def test_multiline_english_template_is_not_sql(self):
+        code = "db.query(sql);\nconst msg = `Could not delete ${name}.\n  Pick another one.`;\n"
+        assert detect_sql_injection(code, "typescript") == []
 
     def test_english_sentence_with_a_keyword_is_not_sql(self):
         code = "db.query(sql);\nconst msg = `Could not delete ${name}, select another ${thing}`;\n"

@@ -31,6 +31,18 @@ def test_self_contained_no_network():
     assert not re.search(r'(?:src|href)\s*=\s*["\']https?://', html)
 
 
+def test_resolution_ranks_match_the_python_table():
+    """The page draws low-confidence CALLS edges from its own copy of the ranks. A
+    label missing there reads as confident, so the copy must list every label."""
+    from gristle.models import RESOLUTION_RANK
+
+    html = render_html(_payload([], []))
+    table = re.search(r"const RESOLUTION_RANK = \{([^}]*)\}", html)
+    assert table is not None
+    js_ranks = {k.strip(): int(v) for k, v in (pair.split(":") for pair in table.group(1).split(","))}
+    assert js_ranks == RESOLUTION_RANK
+
+
 def test_renderer_assets_inlined():
     html = render_html(_payload([], []))
     assert "Cytoscape Consortium" in html  # cytoscape header present

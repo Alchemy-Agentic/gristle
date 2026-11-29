@@ -284,11 +284,18 @@ def _clone_repo(clone_url: str, stored_url: str, clone_dir: str, ref: str | None
     from git import Repo
 
     if ref and _FULL_SHA_RE.fullmatch(ref):
+        # The remote is recorded with the credential-free URL from the start, and
+        # the token-bearing URL is passed to this one fetch only, so a failed fetch
+        # cannot leave the token in .git/config.
         repo = Repo.init(clone_dir)
-        repo.create_remote("origin", clone_url)
-        repo.git.fetch("--depth", "1", "origin", ref)
-        repo.git.checkout("--detach", "FETCH_HEAD")
-    elif ref:
+        try:
+            repo.create_remote("origin", stored_url)
+            repo.git.fetch("--depth", "1", clone_url, ref)
+            repo.git.checkout("--detach", "FETCH_HEAD")
+        finally:
+            repo.close()
+        return
+    if ref:
         repo = Repo.clone_from(clone_url, clone_dir, depth=1, branch=ref)
     else:
         repo = Repo.clone_from(clone_url, clone_dir, depth=1)

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from git import Repo
+from git import GitCommandError, Repo
 
 from gristle.mcp import server
 
@@ -70,6 +70,27 @@ class TestCloneRepo:
         with Repo(dest) as repo:
             assert list(repo.remote("origin").urls) == [stored]
         assert src not in (Path(dest) / ".git" / "config").read_text(encoding="utf-8")
+
+    def test_credentials_are_not_left_after_a_failed_sha_fetch(self, source_repo, tmp_path):
+        """The token-bearing URL is used for the fetch only, so even a fetch that
+        fails leaves just the credential-free URL in .git/config."""
+        src, _first, _second = source_repo
+        dest = tmp_path / "clone"
+        stored = "https://github.com/owner/repo.git"
+        with pytest.raises(GitCommandError):
+            server._clone_repo(Path(src).as_uri(), stored, str(dest), "0" * 40)
+        config = (dest / ".git" / "config").read_text(encoding="utf-8")
+        assert Path(src).as_uri() not in config
+        assert stored in config
+
+    def test_sha_fetch_records_the_stored_url(self, source_repo, tmp_path):
+        src, first, _second = source_repo
+        dest = str(tmp_path / "clone")
+        stored = "https://github.com/owner/repo.git"
+        server._clone_repo(Path(src).as_uri(), stored, dest, first)
+        with Repo(dest) as repo:
+            assert repo.head.commit.hexsha == first
+            assert list(repo.remote("origin").urls) == [stored]
 
 
 class TestRepoStorageDir:
