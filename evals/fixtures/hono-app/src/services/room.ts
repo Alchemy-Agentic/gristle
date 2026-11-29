@@ -20,6 +20,16 @@ export class RoomService {
 
 export const roomService = new RoomService();
 
+// Declares what it returns, so `getRoomService().join(...)` can be followed.
+export function getRoomService(): RoomService {
+  return roomService;
+}
+
+// Declares nothing: `untypedRoomService().join(...)` cannot be told from Array.join.
+export function untypedRoomService() {
+  return roomService;
+}
+
 export function describeRoom(id: string) {
   return { id, label: formatLabel(id) };
 }

@@ -14,6 +14,8 @@ pattern that a real application was measured to get wrong:
 | Method calls on built-ins that share a name with repo code | `src/routes/v1/chat.ts`, `src/services/items.ts` |
 | Import through a path alias and a barrel | `src/services/room.ts` |
 | Call through a typed parameter | `src/services/di.ts` |
+| `this.method()` defined on a base class, one and two levels up | `src/services/audit.ts`, `src/services/audit-use.ts` |
+| Call on another call's result, with and without a declared return type | `src/services/di.ts` (`viaFactory`, `viaUntypedFactory`) |
 | Dispatch through a map | `src/services/dispatch.ts` |
 | Production file named `test-*.ts` | `src/routes/v1/test-gaps.ts` |
 | Auth that no keyword reveals | `src/routes/ops.ts`, `src/routes/v1/webhooks.ts` |

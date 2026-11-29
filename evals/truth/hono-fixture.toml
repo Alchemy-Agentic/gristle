@@ -19,7 +19,10 @@ expected = [
     "src/routes/v1/chat.ts::POST /stream",
     "src/services/room.ts::RoomService.rejoin",
     "src/services/di.ts::useRoom",
+    "src/services/di.ts::viaFactory",  # getRoomService().join(...), getRoomService(): RoomService
 ]
+# Not src/services/di.ts::viaUntypedFactory: untypedRoomService() declares no return type,
+# so nothing says its `.join` is RoomService.join rather than Array.join.
 
 # The repo's only `parse`. `JSON.parse` in chat.ts and `Item.parse` in docs.ts are not it.
 [[callers]]
@@ -34,6 +37,16 @@ expected = ["src/services/room.ts::describeRoom", "src/services/dispatch.ts::onC
 [[callers]]
 target = "src/services/room.ts::RoomService.announce"
 expected = ["src/services/room.ts::RoomService.join"]
+
+# Defined on the base class; reached by `this.record(...)` from a subclass, from a
+# sub-subclass in another file, and through `getAudit(): LoginAudit`.
+[[callers]]
+target = "src/services/audit.ts::BaseAudit.record"
+expected = [
+    "src/services/audit.ts::LoginAudit.onLogin",
+    "src/services/audit-use.ts::AdminAudit.onElevate",
+    "src/services/audit-use.ts::auditViaFactory",
+]
 
 # Called only through the dispatch table (`handlers[kind](name)`).
 [[callers]]

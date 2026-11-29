@@ -1204,11 +1204,63 @@ class TypeScriptParser(LanguageParser):
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             if func_node:
-                call_name = self._resolve_call_name(func_node, src)
+                call_name = (
+                    self._this_call_name(func_node, src)
+                    or self._chained_call_name(func_node, src)
+                    or self._resolve_call_name(func_node, src)
+                )
                 if call_name:
                     out.append(call_name)
         for child in node.children:
             self._walk_calls(child, src, out)
+
+    def _this_call_name(self, func_node: Node, src: bytes) -> str | None:
+        """``this.method()`` -> ``"this.method"``, so the pipeline resolves it on the
+        enclosing class and, failing that, its bases. Only for a call directly on
+        ``this``: ``this.field.method()`` keeps its usual ``"field.method"`` name, which
+        typed-receiver resolution reads through the field's declared type."""
+        if func_node.type != "member_expression":
+            return None
+        obj = func_node.child_by_field_name("object")
+        prop = func_node.child_by_field_name("property")
+        if obj is None or prop is None or obj.type != "this":
+            return None
+        return f"this.{self._text(prop, src)}"
+
+    def _chained_call_name(self, func_node: Node, src: bytes, depth: int = 0) -> str | None:
+        """Name a method call made on another call's result, or on a new object.
+
+        ``getRoomService(graph).join(x)`` gives ``"getRoomService().join"`` and
+        ``a().b().c()`` gives ``"a().b().c"``, so the pipeline can follow each call's
+        declared return type. ``new Foo().bar()`` gives ``"Foo.bar"``. ``(await
+        getX()).m()`` is read through the ``await``. Anything else gives None and the
+        call is named as before.
+        """
+        if func_node.type != "member_expression" or depth > 4:
+            return None
+        prop = func_node.child_by_field_name("property")
+        obj = func_node.child_by_field_name("object")
+        while obj is not None and obj.type in ("parenthesized_expression", "await_expression", "non_null_expression"):
+            obj = obj.named_children[0] if obj.named_children else None
+        if prop is None or obj is None:
+            return None
+        method = self._text(prop, src)
+        if obj.type == "new_expression":
+            ctor = obj.child_by_field_name("constructor")
+            if ctor is not None and ctor.type == "identifier":
+                return f"{self._text(ctor, src)}.{method}"
+            return None
+        if obj.type != "call_expression":
+            return None
+        inner = obj.child_by_field_name("function")
+        if inner is None:
+            return None
+        head = (
+            self._this_call_name(inner, src)
+            or self._chained_call_name(inner, src, depth + 1)
+            or self._resolve_call_name(inner, src)
+        )
+        return f"{head}().{method}" if head else None
 
     def _extract_renders(self, node: Node, src: bytes) -> list[str]:
         """Component names rendered as JSX in a function body (de-conflated from calls).

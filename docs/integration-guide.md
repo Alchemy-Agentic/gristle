@@ -74,7 +74,7 @@ This clones the repo and runs full ingestion in one step.
 | `CONTAINS` | File, Class | Function, Class, Import, Route, TestCase, Variable, Model, Flag, Token | Container relationship |
 | `DEFINED_IN` | Function, Class | File | Reverse of CONTAINS |
 | `EXPORTS` | File | Function, Class, Variable | Module exports |
-| `CALLS` | Function | Function | Function call. Carries a `resolution` property recording how the callee was resolved, by confidence: `exact` / `file_scoped` / `import` / `typed_receiver` / `dotted` / `same_file` / `unique_global` — lets consumers weight or filter by reliability. JSX renders are **not** CALLS — see `RENDERS` |
+| `CALLS` | Function | Function | Function call. Carries a `resolution` property recording how the callee was resolved, by confidence: `exact` / `file_scoped` / `typed_receiver` / `return_type` / `import` / `dotted` / `same_file` / `dispatch` / `method_name` / `unique_global` — lets consumers weight or filter by reliability. JSX renders are **not** CALLS — see `RENDERS` |
 | `RENDERS` | Function | Function, Class | JSX component render (`<Foo/>` in a component's body → `Foo`). De-conflated from `CALLS` so the call graph and the render tree stay separate — a `<Foo/>` never appears as a CALLS edge. Targets a component only: a `Function`, or a concrete `Class` (a React class component), never a `Variable` or a TS interface/type/enum. Carries a `resolution` confidence like CALLS. Resolves lazy/dynamic-imported components (`const X = lazy(() => import('./X'))`) to the real component, not the local lazy binding. Query the render tree with the `component_tree` subgraph view |
 | `PASSED_TO` | Function | Function | Function reference passed as argument (with `context` property: middleware, route_handler, callback, array_method, argument, jsx_callback) |
 | `USES_HOOK` | Function | Function | React hook usage (subset of CALLS) |
@@ -293,7 +293,7 @@ that into a `confidence` you can act on:
 
 | `confidence` | `resolution` strategies | How to treat it |
 |--------------|------------------------|-----------------|
-| `high` | `exact`, `file_scoped`, `typed_receiver` | Trust it |
+| `high` | `exact`, `file_scoped`, `typed_receiver`, `return_type` | Trust it. `return_type` means a method called on another call's result (`getService().join()`), followed through the inner call's declared return type |
 | `medium` | `import`, `dotted` | Normally right; spot-check on risky edits |
 | `low` | `same_file`, `dispatch`, `method_name`, `unique_global` | Verify the call site by hand before relying on it. `dispatch` means a call through a dispatch table that may reach this function |
 | `unknown` | (edge has no label) | Graph ingested before `resolution` existed — re-ingest |

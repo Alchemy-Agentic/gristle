@@ -13,6 +13,7 @@ RESOLUTION_RANK: dict[str, int] = {
     "exact": 6,  # exact qualified name — always unique
     "file_scoped": 5,  # qualified within the calling file
     "typed_receiver": 5,  # obj.method() where obj's type annotation names a class
+    "return_type": 5,  # make().method() where make() declares the class it returns
     "import": 4,  # name/method imported from a resolved file
     "dotted": 4,  # self/this, ClassName.method, imported-module method
     "same_file": 3,  # bare name defined in the same file

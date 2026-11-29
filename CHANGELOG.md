@@ -51,6 +51,19 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   class method, to a name imported from a package, or (from production code) into a test file.
   `import { db as database }` receivers now resolve through the import (the alias lookup was
   reversed).
+- **Inherited methods were missed during ingestion.** `self.m()` / `this.m()` reaching a base
+  class's method looked up the inheritance map before Phase 2 had built it, so the call fell to
+  a name guess or produced no edge. The map is now built first; on a 2,000-file Hono app this
+  added 141 `dotted` edges and moved 1,457 `this.m()` edges from `same_file` to `dotted`.
+- **TypeScript `this.m()` was recorded as a bare `m()`**, so it could not reach an inherited
+  method, and a `this.m()` the class does not define (`this.setState` on a React component) was
+  bound to another class's `m`. The call keeps its receiver, and such a call gets no edge.
+- **A method called on another call's result is followed through the return type.**
+  `getService().join()`, `this.clone().run()` (a `this` return type), `new Foo().bar()`, and
+  chains of them resolve to the declared return type's method, labeled **`return_type`** (high
+  confidence). Without a declared type the call gets the low-confidence `method_name` guess,
+  and never a file's own top-level function (`createHash(...).digest()` is not the file's
+  `digest`) or the caller itself.
 - **`gristle_ingest_github` with a commit SHA.** `ref` was passed to `git clone --branch`,
   which accepts only branch and tag names, so every SHA failed. A full 40-character SHA is now
   fetched directly.
@@ -102,6 +115,8 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   also returns `has_auth`.
 - `Dependency.resolved_version` — the version the lockfile installs (empty when none is found).
 - `CALLS.resolution = "method_name"` (see Fixed). Additive: existing labels are unchanged.
+- `CALLS.resolution = "return_type"` (high confidence): a method called on a call's result,
+  resolved through the inner call's declared return type.
 - `CALLS.resolution = "dispatch"` (low confidence): `handlers[kind](x)` with a module-level
   `const handlers = { create: onCreate, ... }` links to each entry.
 - `Function.auth_guard` (see Fixed).

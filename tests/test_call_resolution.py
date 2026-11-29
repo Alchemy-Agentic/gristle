@@ -3156,3 +3156,134 @@ class TestIncomingEdgeRestore:
         first_capture = next(i for i, q in enumerate(statements) if "properties(r) AS props" in q)
         first_delete = next(i for i, q in enumerate(statements) if "DETACH DELETE" in q)
         assert first_capture < first_delete
+
+
+class TestCallResultReceivers:
+    """`getRoomService().join()`: a method called on another call's result is linked
+    through the inner function's declared return type."""
+
+    ROOM = (
+        "export class RoomService {\n  async join(id: string): Promise<string> { return id; }\n}\n"
+        "export class Base {\n  greet(): string { return 'hi'; }\n}\n"
+        "export class Child extends Base {}\n"
+        "const service = new RoomService();\n"
+        "export function getRoomService(): RoomService { return service; }\n"
+        "export async function loadRoomService(): Promise<RoomService> { return service; }\n"
+        "export function maybeRoomService(): RoomService | null { return service; }\n"
+        "export function untypedRoomService() { return service; }\n"
+        "export function getChild(): Child { return new Child(); }\n"
+    )
+
+    @staticmethod
+    def _parse(path: str, source: str) -> ParsedFile:
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(path, source)
+        assert parsed is not None
+        return parsed
+
+    def _callee(self, body: str) -> tuple[str, str] | None:
+        room = self._parse("src/room.ts", self.ROOM)
+        api = self._parse(
+            "src/api.ts",
+            "import { RoomService, getRoomService, loadRoomService, maybeRoomService, untypedRoomService, getChild } "
+            "from './room';\n"
+            f"export async function handler() {{ {body} }}\n",
+        )
+        caller = next(f for f in api.functions if f.name == "handler")
+        # With Phase 2 run, as in a real ingest: the inheritance map must be built
+        # before calls are resolved.
+        pipeline = _setup_pipeline_with_resolution([room, api])
+        assert len(caller.calls) >= 1
+        call = next(c for c in caller.calls if "()." in c or c.count(".") == 1)
+        return pipeline._find_callee(call, caller, api)
+
+    def test_parser_names_the_call_on_a_call_result(self):
+        api = self._parse(
+            "src/api.ts",
+            "export async function h() {\n"
+            "  getRoomService(graph).join('a');\n"
+            "  a().b().c();\n"
+            "  (await loadRoomService()).join('b');\n"
+            "  new Foo().bar();\n}\n",
+        )
+        calls = api.functions[0].calls
+        assert "getRoomService().join" in calls
+        assert "a().b().c" in calls
+        assert "loadRoomService().join" in calls
+        assert "Foo.bar" in calls
+        assert "join" not in calls  # the bare method name is no longer recorded
+
+    def test_declared_return_type(self):
+        assert self._callee("getRoomService().join('x');") == ("func::src/room.ts::RoomService.join", "return_type")
+
+    def test_promise_and_nullable_return_types_unwrap(self):
+        expected = "func::src/room.ts::RoomService.join"
+        assert self._callee("(await loadRoomService()).join('x');") == (expected, "return_type")
+        assert self._callee("maybeRoomService()!.join('x');") == (expected, "return_type")
+
+    def test_inherited_method_on_the_returned_class(self):
+        assert self._callee("getChild().greet();") == ("func::src/room.ts::Base.greet", "return_type")
+
+    def test_no_declared_return_type_falls_back_to_the_fenced_name_rule(self):
+        """`join` is a built-in method name, so the name-only fallback refuses it."""
+        assert self._callee("untypedRoomService().join('x');") is None
+
+    def test_new_object_method(self):
+        assert self._callee("new RoomService().join('x');") == ("func::src/room.ts::RoomService.join", "dotted")
+
+    def test_return_type_is_high_confidence(self):
+        assert resolution_confidence("return_type") == "high"
+
+
+class TestCallResultPrecision:
+    """Guesses the call-result rule must not make (found measuring a 2,000-file app)."""
+
+    @staticmethod
+    def _resolve(path: str, source: str, caller_name: str, call: str) -> tuple[str, str] | None:
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(path, source)
+        assert parsed is not None
+        functions = [*parsed.functions, *(m for c in parsed.classes for m in c.methods)]
+        caller = next(f for f in functions if f.name == caller_name)
+        assert call in caller.calls, caller.calls
+        pipeline = _setup_pipeline_with_resolution([parsed])
+        return pipeline._find_callee(call, caller, parsed)
+
+    def test_this_return_type_resolves_on_the_callers_own_class(self):
+        source = (
+            "class Base {\n  clone(): this { return this; }\n}\n"
+            "class Worker extends Base {\n"
+            "  start() { return this.clone().run(); }\n"
+            "  private run() { return 1; }\n}\n"
+        )
+        result = self._resolve("src/worker.ts", source, "start", "this.clone().run")
+        assert result == ("func::src/worker.ts::Worker.run", "return_type")
+
+    def test_method_on_a_library_result_is_not_the_files_own_function(self):
+        source = (
+            "import { createHash } from 'node:crypto';\n"
+            "const digest = (text: string) => createHash('sha256').update(text).digest('hex');\n"
+            "export function sign(text: string) { return digest(text); }\n"
+        )
+        assert self._resolve("src/sign.ts", source, "digest", "createHash().update().digest") is None
+
+    def test_a_guess_never_lands_on_the_caller_itself(self):
+        source = (
+            "interface Runtime {\n  review(): Promise<string>;\n}\n"
+            "export class Reviewer {\n"
+            "  private runtime(): Runtime { return {} as Runtime; }\n"
+            "  async review() { return this.runtime().review(); }\n}\n"
+        )
+        assert self._resolve("src/reviewer.ts", source, "review", "this.runtime().review") is None
+
+    def test_this_call_missing_from_the_class_is_not_another_classes_method(self):
+        """`this.setState` on a React component is the library base's, not the repo's one setState."""
+        source = (
+            "import { Component } from 'react';\n"
+            "export class Bridge {\n  setState(next: string) { return next; }\n}\n"
+            "export class Boundary extends Component {\n"
+            "  reset() { this.setState({ failed: false }); }\n}\n"
+        )
+        assert self._resolve("src/boundary.ts", source, "reset", "this.setState") is None

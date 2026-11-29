@@ -1442,16 +1442,10 @@ class IngestionPipeline:
         self._import_cache.clear()
         self._external_names_cache.clear()
 
-        for pf in parsed_files:
-            # Module-level functions
-            for func in pf.functions:
-                self._resolve_function_calls(func, pf, batch)
-            # Methods
-            for cls in pf.classes:
-                for method in cls.methods:
-                    self._resolve_function_calls(method, pf, batch)
-
-        # Resolve INHERITS_FROM edges and build inheritance map
+        # Resolve INHERITS_FROM edges and build the inheritance map FIRST: call
+        # resolution walks it (`this.method()` defined on a base class, a method on a
+        # returned or typed receiver's base). Built after the calls, it was empty when
+        # they were resolved, and inherited calls fell to the name-only guess or nothing.
         for pf in parsed_files:
             for cls in pf.classes:
                 class_id = f"class::{cls.qualified_name}"
@@ -1463,6 +1457,15 @@ class IngestionPipeline:
                         bases.append(base_id)
                 if bases:
                     self._class_bases[class_id] = bases
+
+        for pf in parsed_files:
+            # Module-level functions
+            for func in pf.functions:
+                self._resolve_function_calls(func, pf, batch)
+            # Methods
+            for cls in pf.classes:
+                for method in cls.methods:
+                    self._resolve_function_calls(method, pf, batch)
 
         # Resolve IMPORTS (File -> File) edges
         self._resolve_imports(parsed_files, result, batch)
@@ -2074,6 +2077,21 @@ class IngestionPipeline:
         if scoped in self._qualified_map:
             return self._qualified_map[scoped], "file_scoped"
 
+        # 2b. A method called on another call's result: `getRoomService().join`.
+        # Followed through the inner call's declared return type; without one, only
+        # the fenced name-only fallback applies (as for an untyped `obj.method()`).
+        if "()." in call_name:
+            via_return = self._resolve_call_result_method(call_name, caller, context_file, 0)
+            if via_return:
+                return via_return, "return_type"
+            method = call_name.rsplit(".", 1)[1]
+            guessed = self._resolve_dotted_call(f"<call>.{method}", caller, context_file, allow_method_fallback=True)
+            # A name guess that lands on the caller itself is the receiver's own same-named
+            # method (an interface's `review` called from a class's `review`).
+            if guessed and guessed != f"func::{caller.qualified_name}":
+                return guessed, "method_name"
+            return None
+
         # 3. Dotted calls: self.method, ClassName.method, obj.method
         if "." in call_name:
             # Strong dotted resolution first (self/this, ClassName.method, imports)
@@ -2283,6 +2301,12 @@ class IngestionPipeline:
                     inherited = self._resolve_inherited_method(class_id, method)
                     if inherited:
                         return inherited
+                # `this.m()` names the receiver: m is the class's own or inherited from a
+                # base outside the repo (`this.setState` on a React component), so a guess
+                # at another class's m would be wrong. Python's `self.m()` keeps the guess,
+                # since mixins call methods only the final class defines.
+                if obj == "this" and len(parts) == 2:
+                    return None
 
         # Try file-scoped "ClassName.method" (defined in the same file)
         file_scoped = f"{context_file.path}::{call_name}"
@@ -2359,9 +2383,11 @@ class IngestionPipeline:
         ):
             return None
 
-        # Last resort: method name in same file
+        # Last resort: a method of that name in the same file. `x.method()` reaches a
+        # class member, never the file's own top-level function of the same name
+        # (`createHash(...).digest()` is not the file's `digest`).
         file_entities = self._file_entities.get(context_file.path, {})
-        if method in file_entities:
+        if method in file_entities and self._is_method_node(file_entities[method]):
             return file_entities[method]
 
         # Single-candidate for the method name. `x.method()` can only reach a class
@@ -2418,6 +2444,50 @@ class IngestionPipeline:
             "boolean",
         }
     )
+
+    # Resolutions precise enough to follow a declared return type from. A head guessed
+    # from its name alone is not followed: the guess would compound.
+    _FOLLOWABLE_RESOLUTIONS = frozenset(
+        {"exact", "file_scoped", "typed_receiver", "return_type", "import", "dotted", "same_file"}
+    )
+
+    def _resolve_call_result_method(
+        self, call_name: str, caller: ParsedFunction, context_file: ParsedFile, depth: int
+    ) -> str | None:
+        """Resolve ``make().method`` (or ``a().b().method``) through declared return types.
+
+        The inner call is resolved first; its function's return annotation must name
+        exactly one known class (``RoomService``, ``Promise<RoomService>``,
+        ``RoomService | null``), and the method is looked up on that class and its
+        bases. Untyped, ambiguous, or name-guessed steps give None.
+        """
+        if depth > 4:
+            return None
+        head, _, method = call_name.rpartition("().")
+        if not head or not method:
+            return None
+        if "()." in head:
+            head_id = self._resolve_call_result_method(head, caller, context_file, depth + 1)
+        else:
+            match = self._find_callee(head, caller, context_file)
+            head_id = match[0] if match and match[1] in self._FOLLOWABLE_RESOLUTIONS else None
+        if not head_id or not head_id.startswith("func::"):
+            return None
+        return_type = self._func_return_types.get(head_id)
+        if not return_type:
+            return None
+        if return_type.strip() == "this":
+            # `clone(): this` returns the receiver's own class. Known for `this.clone()`:
+            # the caller's class, which may be a subclass of the one that declares clone.
+            local = caller.qualified_name.split("::")[-1]
+            if not head.startswith("this.") or "." not in local:
+                return None
+            class_id = self._id_map.get(f"{context_file.path}::{local.split('.')[0]}")
+            if not class_id or not class_id.startswith("class::"):
+                return None
+            method_qn = f"{class_id[len('class::') :]}.{method}"
+            return self._qualified_map.get(method_qn) or self._resolve_inherited_method(class_id, method)
+        return self._resolve_method_on_type(return_type, method)
 
     def _resolve_typed_receiver_call(
         self,

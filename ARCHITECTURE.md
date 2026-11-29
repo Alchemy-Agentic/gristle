@@ -482,14 +482,17 @@ When resolving a call like `validate_email` or `self.dump()`:
 3. **Dotted calls** — Handle `self.method`, `this.method`, `ClassName.method`, `obj.method`:
    - `self.*` / `this.*`: resolve to the enclosing class's method.
    - `ClassName.method`: check file-scoped class methods.
-   - If not found on the class, **walk the inheritance chain** (MRO) via `_resolve_inherited_method`.
+   - If not found on the class, **walk the inheritance chain** (MRO) via `_resolve_inherited_method`. The inheritance map (`INHERITS_FROM`, `_class_bases`) is built at the start of call resolution, before any call is resolved; built later, every inherited call silently missed.
+   - A `this.m()` that neither the class nor a repo base defines gets no edge: its `m` belongs to a base outside the repo (`this.setState` on a React component). Python `self.m()` keeps the step 3 guess, since mixins call methods only the final class defines.
+   - **Call results** (`getService().join()`, `this.clone().run()`, `new Foo().bar()`, chains): the TypeScript parser records the call as `getService().join`. The inner call is resolved first, then the method is looked up on its declared return type (a `this` return type means the caller's own class), labeled `return_type` (high confidence). With no declared type it falls to the fenced `method_name` guess below, which never lands on the caller itself.
+   - Then a **typed receiver** (`obj.method()` where `obj` is a parameter or field annotated with a class), labeled `typed_receiver`.
 4. **Import-aware** — Check what the file imports, resolve through imported entities. This includes resolution through barrel files (Python `__init__.py` and TS/JS `index.ts`) — re-exported names are followed to their original definition.
 5. **Same-file entity** — Check if the name exists in the same file's entity map.
 6. **Single-candidate global** — If exactly one function globally has this name, use it as fallback.
 
 Steps 3 and 6 each end in a guess made on the name alone, and those guesses are fenced:
 
-- `obj.method()` whose receiver could not be identified is matched on the method name only as a last resort, labeled `method_name` (low confidence), and only onto a class member. It is refused when the receiver is a runtime global (`JSON`, `console`, `Math`), a name imported from outside the repo (`path.join`, `z.object`), or the method is a built-in type's (`join`, `set`, `map`, `then`) — an untyped receiver calling those is almost always an array, map, string, or promise.
+- `obj.method()` whose receiver could not be identified is matched on the method name only as a last resort, labeled `method_name` (low confidence), and only onto a class member (in the same file first, then a single repo-wide candidate). It is refused when the receiver is a runtime global (`JSON`, `console`, `Math`), a name imported from outside the repo (`path.join`, `z.object`), or the method is a built-in type's (`join`, `set`, `map`, `then`) — an untyped receiver calling those is almost always an array, map, string, or promise.
 - A bare `name()` is never bound to a class method, to a name the file imports from a package, or (from production code) to a function in a test file.
 
 A call through a dispatch table is linked too, at low confidence: for `const handlers = { create: onCreate, delete: onDelete }` at module level, a body that calls `handlers[kind](x)` gets a CALLS edge to each entry with resolution `dispatch` (unless a direct call already links the pair). Tables built inside a function or imported from another file are not followed.
