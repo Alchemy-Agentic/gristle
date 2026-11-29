@@ -179,6 +179,9 @@ class ParsedFunction:
     # Reads a request header or cookie and rejects with 401/403 in a branch: an
     # authentication check, whatever the function is called (JS/TS only).
     auth_guard: bool = False
+    # Requests the auth check lets through before checking, as "METHODS PATTERN":
+    # "GET,HEAD /support/brand", "* /public/*", "OPTIONS *" (JS/TS only).
+    auth_exemptions: list[str] = field(default_factory=list)
     # Functions a dispatch table this body indexes and calls may reach:
     # `const handlers = { a: onA }` ... `handlers[kind](x)` gives ["onA"] (JS/TS only).
     dispatch_calls: list[str] = field(default_factory=list)
@@ -307,6 +310,7 @@ class ParsedVariable:
     # A middleware built by a wrapper call whose function argument is an auth check:
     # `const mw = createMiddleware(async (c, next) => { ...401... })` (JS/TS only).
     auth_guard: bool = False
+    auth_exemptions: list[str] = field(default_factory=list)  # as on ParsedFunction
 
 
 @dataclass(slots=True)

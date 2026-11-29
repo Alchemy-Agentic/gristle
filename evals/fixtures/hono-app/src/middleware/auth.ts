@@ -20,8 +20,12 @@ export async function ownerDelegation(c: Context, next: Next) {
   await next();
 }
 
+// Read without a key: the one public legacy route.
+const LEGACY_PUBLIC = new Set(['/legacy/status']);
+
 // Built with a wrapper, so it is a variable holding a call, not a function.
 export const operatorKeyOnly = createMiddleware(async (c, next) => {
+  if (c.req.method === 'GET' && LEGACY_PUBLIC.has(c.req.path)) return next();
   const verdict = c.req.header('x-operator-key') === 'expected' ? 'ok' : 'denied';
   if (verdict !== 'ok') return c.json({ error: 'operator key required' }, 401);
   return next();

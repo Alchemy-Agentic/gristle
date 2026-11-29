@@ -25,6 +25,11 @@ call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file one
   operator-only routes reported as open. A parent's `.use()` pattern is now matched against
   each route's path rather than the mount prefix, so `use('/admin', mw)` no longer covers
   `/admin/stats`.
+- **Paths an auth middleware exempts stay open.** `if (read && PUBLIC.has(c.req.path)) return
+  next()` ahead of the check (literal paths, `startsWith`, method tests) is read, and the matching
+  routes and methods are not marked authenticated by that middleware. On the same app this
+  returns one deliberately public route to the unauthenticated list. A condition that cannot
+  be read (`isPublic(c)`) gives no exemption.
 - **`auth.optional` and `optionalAuth` no longer count as authentication**, and names containing
   `author` (`authorMapper`) no longer count as auth anywhere. On a public Express app the five
   routes using `auth.optional` were reported as authenticated, and three of them were also

@@ -21,6 +21,7 @@ pattern that a real application was measured to get wrong:
 | Middleware named auth that lets everyone through | `src/routes/feed.ts` |
 | A real test whose file name starts with `test-` | `scripts/test-smoke.ts` |
 | Auth applied in a loop over paths, by middleware built with `createMiddleware(...)` | `src/app.ts`, `src/routes/legacy.ts` |
+| A path the auth middleware exempts before checking | `src/middleware/auth.ts` (`LEGACY_PUBLIC`), `GET /legacy/status` |
 
 The expected answers are in `evals/truth/hono-fixture.toml`. Change a file here and
 its entry there together.

@@ -71,7 +71,10 @@ expected = [{ route = "POST /session/login", auth = false }]
 # app.ts, where operatorKeyOnly is built with createMiddleware(...).
 [[routes]]
 file = "src/routes/legacy.ts"
-expected = [{ route = "POST /legacy/run", auth = true }]
+expected = [
+    { route = "POST /legacy/run", auth = true },
+    { route = "GET /legacy/status", auth = false },  # exempted inside operatorKeyOnly
+]
 
 [[routes]]
 file = "src/routes/feed.ts"
@@ -116,6 +119,7 @@ expected = [
     "GET /docs/reference",
     "POST /session/login",
     "GET /feed/latest",
+    "GET /legacy/status",
 ]
 
 # ---------------------------------------------------------------- imports, tests, exports

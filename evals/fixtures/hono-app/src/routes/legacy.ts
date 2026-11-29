@@ -4,3 +4,6 @@ import { Hono } from 'hono';
 export const legacy = new Hono();
 
 legacy.post('/run', (c) => c.json({ ok: true }));
+
+// Exempted inside operatorKeyOnly: open.
+legacy.get('/status', (c) => c.json({ status: 'ok' }));

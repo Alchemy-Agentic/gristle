@@ -168,6 +168,7 @@ class TypeScriptParser(LanguageParser):
 
         is_test_file = self._is_test_file(file_path, root, src)
         self._dispatch_tables = self._collect_dispatch_tables(root, src)
+        self._collect_string_bindings(root, src)
         functions = self._extract_module_functions(root, src, file_path)
         is_tsx = file_path.endswith(".tsx") or file_path.endswith(".jsx")
 
@@ -696,6 +697,7 @@ class TypeScriptParser(LanguageParser):
             complexity=self._cyclomatic_complexity(body) if body else 1,
             calls=calls,
             auth_guard=self._detect_auth_guard(body, src) if body else False,
+            auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
             renders=renders,
             calls_with_args=calls_with_args,
@@ -780,6 +782,7 @@ class TypeScriptParser(LanguageParser):
             complexity=self._cyclomatic_complexity(body) if body else 1,
             calls=calls,
             auth_guard=self._detect_auth_guard(body, src) if body else False,
+            auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
             renders=renders,
             calls_with_args=calls_with_args,
@@ -842,6 +845,7 @@ class TypeScriptParser(LanguageParser):
                     complexity=self._cyclomatic_complexity(body) if body else 1,
                     calls=calls,
                     auth_guard=self._detect_auth_guard(body, src) if body else False,
+                    auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
                     dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
                     renders=renders,
                     calls_with_args=calls_with_args,
@@ -919,9 +923,20 @@ class TypeScriptParser(LanguageParser):
                     is_exported=is_exported,
                     value_kind=self._VALUE_KIND_MAP.get(value_node.type, "other") if value_node else "",
                     auth_guard=self._wrapped_auth_guard(value_node, src),
+                    auth_exemptions=self._wrapped_auth_exemptions(value_node, src),
                 )
             )
         return out
+
+    def _wrapped_auth_exemptions(self, value: Node | None, src: bytes) -> list[str]:
+        """Exemptions of the auth check inside a wrapper call (see ``_wrapped_auth_guard``)."""
+        if value is None or value.type != "call_expression":
+            return []
+        args = value.child_by_field_name("arguments")
+        for arg in args.named_children if args else []:
+            if arg.type in ("arrow_function", "function_expression", "function") and self._detect_auth_guard(arg, src):
+                return self._detect_auth_exemptions(arg, src)
+        return []
 
     def _wrapped_auth_guard(self, value: Node | None, src: bytes) -> bool:
         """True for ``createMiddleware(async (c, next) => { ... })`` and similar wrappers
@@ -2587,8 +2602,6 @@ class TypeScriptParser(LanguageParser):
         names: set[str] = set()
         self._openapi_route_defs: dict[str, Node] = {}
         self._chain_root_names: dict[int, str] = {}
-        self._string_consts: dict[str, str] = {}
-        self._string_arrays: dict[str, list[str]] = {}
 
         for decl in self._iter_descendants(root):
             if decl.type != "variable_declarator":
@@ -2596,14 +2609,6 @@ class TypeScriptParser(LanguageParser):
             name_node = decl.child_by_field_name("name")
             value_node = decl.child_by_field_name("value")
             if not name_node or not value_node or name_node.type != "identifier":
-                continue
-            if value_node.type == "string":
-                self._string_consts.setdefault(self._text(name_node, src), self._text(value_node, src).strip("'\"`"))
-                continue
-            if value_node.type == "array":
-                values = self._string_list(value_node, src)
-                if values is not None:
-                    self._string_arrays.setdefault(self._text(name_node, src), values)
                 continue
             if value_node.type == "call_expression":
                 func = value_node.child_by_field_name("function")
@@ -2658,6 +2663,174 @@ class TypeScriptParser(LanguageParser):
                     if name_node is not None and self._text(name_node, src).lower() in routers:
                         exports[self._text(alias_node or name_node, src)] = self._text(name_node, src).lower()
         return exports
+
+    def _collect_string_bindings(self, root: Node, src: bytes) -> None:
+        """``const P = '/x'`` and ``const PATHS = ['/a', '/b']`` / ``new Set(['/a'])`` anywhere in
+        the file, for resolving ``.use(P, mw)`` paths and path exemptions in middleware."""
+        self._string_consts: dict[str, str] = {}
+        self._string_arrays: dict[str, list[str]] = {}
+        for decl in self._iter_descendants(root):
+            if decl.type != "variable_declarator":
+                continue
+            name_node = decl.child_by_field_name("name")
+            value = decl.child_by_field_name("value")
+            if name_node is None or value is None or name_node.type != "identifier":
+                continue
+            name = self._text(name_node, src)
+            if value.type == "string":
+                self._string_consts.setdefault(name, self._text(value, src).strip("'\"`"))
+                continue
+            if value.type == "new_expression":  # new Set([...])
+                ctor = value.child_by_field_name("constructor")
+                args = value.child_by_field_name("arguments")
+                if ctor is None or self._text(ctor, src).split("<")[0] != "Set" or not args or not args.named_children:
+                    continue
+                value = args.named_children[0]
+            values = self._string_list(value, src) if value.type == "array" else None
+            if values is not None:
+                self._string_arrays.setdefault(name, values)
+
+    _PATH_READS = (".path", ".url", "pathname", "originalurl")
+
+    def _detect_auth_exemptions(self, node: Node, src: bytes) -> list[str]:
+        """Requests an auth check lets through before it checks: an
+        ``if (...) return next()`` ahead of the rejecting branch whose condition tests
+        the request path against literals, optionally narrowed by method.
+
+        Recognized tests: ``PUBLIC.has(path)`` / ``.includes(path)`` against a const
+        array or ``new Set([...])``, ``path === '/x'``, ``path.startsWith('/x/')``,
+        ``c.req.method === 'GET'``, and a const in the function bound to one of these
+        (``const read = method === 'GET' || method === 'HEAD'``), combined with
+        ``&&`` and ``||``. A part of the condition that is none of these (a runtime
+        flag) is assumed possibly true, so the routes it narrows count as exempt.
+        Returns ``"METHODS PATTERN"`` strings, e.g. ``"GET,HEAD /support/brand"``.
+        """
+        if not self._detect_auth_guard(node, src):
+            return []
+        ifs = [n for n in self._iter_descendants(node) if n.type == "if_statement"]
+
+        def rejects(stmt: Node) -> bool:
+            branch = stmt.child_by_field_name("consequence")
+            return branch is not None and any(
+                n.type == "number" and self._text(n, src) in _REJECT_STATUSES for n in self._iter_descendants(branch)
+            )
+
+        first_reject = next((stmt.start_byte for stmt in ifs if rejects(stmt)), None)
+        if first_reject is None:
+            return []
+        locals_: dict[str, Node] = {}
+        for decl in self._iter_descendants(node):
+            if decl.type == "variable_declarator":
+                name_node = decl.child_by_field_name("name")
+                value = decl.child_by_field_name("value")
+                if name_node is not None and value is not None and name_node.type == "identifier":
+                    locals_.setdefault(self._text(name_node, src), value)
+
+        exemptions: list[str] = []
+        for stmt in ifs:
+            if stmt.start_byte >= first_reject or rejects(stmt):
+                continue
+            branch = stmt.child_by_field_name("consequence")
+            if (
+                branch is None
+                or "next(" not in self._code_text(branch, src)
+                or "return" not in self._code_text(branch, src)
+            ):
+                continue
+            condition = stmt.child_by_field_name("condition")
+            for clause in self._exemption_clauses(condition, src, locals_, 0) if condition is not None else []:
+                if clause is None:
+                    continue
+                methods, paths = clause
+                if methods is None and paths is None:
+                    continue
+                method_text = ",".join(sorted(methods)) if methods else "*"
+                for path in paths or ["*"]:
+                    entry = f"{method_text} {path}"
+                    if entry not in exemptions:
+                        exemptions.append(entry)
+        return exemptions
+
+    def _exemption_clauses(
+        self, node: Node | None, src: bytes, locals_: dict[str, Node], depth: int
+    ) -> list[tuple[frozenset[str] | None, list[str] | None] | None]:
+        """Disjunction of ``(methods, paths)`` clauses under which *node* is true. ``None``
+        stands for a part that is not a path or method test."""
+        if node is None or depth > 4:
+            return [None]
+        if node.type == "parenthesized_expression":
+            return self._exemption_clauses(node.named_children[0] if node.named_children else None, src, locals_, depth)
+        if node.type == "identifier" and self._text(node, src) in locals_:
+            return self._exemption_clauses(locals_[self._text(node, src)], src, locals_, depth + 1)
+        if node.type == "binary_expression":
+            op = node.child_by_field_name("operator")
+            op_text = self._text(op, src) if op is not None else ""
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if op_text == "||":
+                clauses: list[tuple[frozenset[str] | None, list[str] | None] | None] = [
+                    c
+                    for c in self._exemption_clauses(left, src, locals_, depth)
+                    + self._exemption_clauses(right, src, locals_, depth)
+                    if c is not None
+                ]
+                return clauses or [None]
+            if op_text == "&&":
+                lhs = self._exemption_clauses(left, src, locals_, depth)
+                rhs = self._exemption_clauses(right, src, locals_, depth)
+                if lhs == [None]:
+                    return rhs
+                if rhs == [None]:
+                    return lhs
+                combined: list[tuple[frozenset[str] | None, list[str] | None] | None] = []
+                for a in lhs:
+                    for b in rhs:
+                        if a is None or b is None:
+                            combined.append(a or b)
+                            continue
+                        methods = a[0] & b[0] if a[0] is not None and b[0] is not None else (a[0] or b[0])
+                        if a[1] is not None and b[1] is not None:
+                            paths: list[str] | None = [p for p in a[1] if p in b[1]]
+                        else:
+                            paths = a[1] if a[1] is not None else b[1]
+                        if methods == frozenset() or paths == []:
+                            continue  # can never be true together
+                        combined.append((methods, paths))
+                return combined or [None]
+            if op_text in ("===", "=="):
+                for one, other in ((left, right), (right, left)):
+                    if one is None or other is None or other.type != "string":
+                        continue
+                    literal = self._text(other, src).strip("'\"`")
+                    text = self._code_text(one, src).lower()
+                    if text.endswith(".method"):
+                        return [(frozenset({literal.upper()}), None)]
+                    if any(marker in text for marker in self._PATH_READS):
+                        return [(None, [literal])]
+            return [None]
+        if node.type == "call_expression":
+            func = node.child_by_field_name("function")
+            args = node.child_by_field_name("arguments")
+            values = [a for a in args.named_children if a.type != "comment"] if args else []
+            if func is None or func.type != "member_expression" or not values:
+                return [None]
+            prop = func.child_by_field_name("property")
+            obj = func.child_by_field_name("object")
+            method = self._text(prop, src) if prop is not None else ""
+            arg_text = self._code_text(values[0], src).lower()
+            if method in ("has", "includes") and obj is not None and obj.type == "identifier":
+                listed = getattr(self, "_string_arrays", {}).get(self._text(obj, src))
+                if listed and any(marker in arg_text for marker in self._PATH_READS):
+                    return [(None, list(listed))]
+            if (
+                method == "startsWith"
+                and obj is not None
+                and values[0].type == "string"
+                and any(marker in self._code_text(obj, src).lower() for marker in self._PATH_READS)
+            ):
+                prefix = self._text(values[0], src).strip("'\"`").rstrip("/")
+                return [(None, [f"{prefix}/*" if prefix else "*"])]
+        return [None]
 
     def _detect_auth_guard(self, node: Node, src: bytes) -> bool:
         """True when the code rejects with 401 or 403 in a branch whose condition
@@ -2997,6 +3170,7 @@ class TypeScriptParser(LanguageParser):
             renders=self._extract_renders(body, src) if body else [],
             calls_with_args=self._extract_call_arg_refs(body, src) if body else [],
             auth_guard=self._detect_auth_guard(body, src) if body else False,
+            auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
         )
 
@@ -3299,6 +3473,7 @@ class JavaScriptParser(LanguageParser):
         )
 
         self._ts_parser._dispatch_tables = self._ts_parser._collect_dispatch_tables(root, src)
+        self._ts_parser._collect_string_bindings(root, src)
         classes = self._ts_parser._extract_classes(root, src, file_path)
         functions = self._ts_parser._extract_module_functions(root, src, file_path)
         # Extract routes now so inline arrow/function handlers can be drained into

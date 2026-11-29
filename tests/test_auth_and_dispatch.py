@@ -462,3 +462,89 @@ class TestUsePathsFromVariables:
         )
         assert written["src/admin.ts::GET /"] == ("/admin", True)
         assert written["src/admin.ts::GET /stats"] == ("/admin/stats", False)
+
+
+class TestAuthExemptions:
+    """An auth check that lets some requests through first: those routes stay open."""
+
+    @staticmethod
+    def _guard(code: str) -> list[str]:
+        parsed = _parse("src/mw.ts", code)
+        guards = [h for h in [*parsed.functions, *parsed.variables] if h.auth_guard]
+        assert len(guards) == 1
+        return guards[0].auth_exemptions
+
+    def test_method_and_set_of_paths(self):
+        exemptions = self._guard(
+            "const PUBLIC_READS = new Set(['/support/brand']);\n"
+            "export const operatorOnly = createMiddleware(async (c, next) => {\n"
+            "  const read = c.req.method === 'GET' || c.req.method === 'HEAD';\n"
+            "  if (read && PUBLIC_READS.has(c.req.path)) return next();\n"
+            "  if (c.req.header('X-Admin-Key') !== 'ok') return c.json({}, 401);\n"
+            "  return next();\n});\n"
+        )
+        assert exemptions == ["GET /support/brand", "HEAD /support/brand"]
+
+    @pytest.mark.parametrize(
+        ("condition", "expected"),
+        [
+            ("c.req.method === 'OPTIONS'", ["OPTIONS *"]),
+            ("c.req.path === '/health' || c.req.path.startsWith('/public/')", ["* /health", "* /public/*"]),
+            ("featureOn && c.req.path === '/beta'", ["* /beta"]),  # a runtime flag is assumed possibly on
+            ("isPublic(c)", []),  # cannot be read: no exemption, the check covers everything
+        ],
+    )
+    def test_condition_shapes(self, condition, expected):
+        exemptions = self._guard(
+            f"export async function guard(c, next) {{\n  if ({condition}) return next();\n"
+            "  if (!c.req.header('authorization')) return c.json({}, 401);\n  await next();\n}\n"
+        )
+        assert exemptions == expected
+
+    def test_a_pass_through_after_the_rejection_is_not_an_exemption(self):
+        exemptions = self._guard(
+            "export async function guard(c, next) {\n"
+            "  if (!c.req.header('authorization')) return c.json({}, 401);\n"
+            "  if (c.req.path === '/x') return next();\n  await next();\n}\n"
+        )
+        assert exemptions == []
+
+    MIDDLEWARE = (
+        "const PUBLIC = new Set(['/legacy/status']);\n"
+        "export const operatorOnly = createMiddleware(async (c, next) => {\n"
+        "  if (c.req.method === 'GET' && PUBLIC.has(c.req.path)) return next();\n"
+        "  if (c.req.header('X-Admin-Key') !== 'ok') return c.json({}, 401);\n"
+        "  return next();\n});\n"
+    )
+    LEGACY = (
+        "import { Hono } from 'hono';\nexport const legacy = new Hono();\n"
+        "legacy.get('/status', (c) => c.json({}));\nlegacy.patch('/status', (c) => c.json({}));\n"
+        "legacy.post('/run', (c) => c.json({}));\n"
+    )
+
+    def test_exempt_route_stays_open_and_other_methods_stay_guarded(self):
+        written, _ = _route_writes(
+            {
+                "src/mw.ts": self.MIDDLEWARE,
+                "src/legacy.ts": self.LEGACY,
+                "src/app.ts": "import { Hono } from 'hono';\nimport { operatorOnly } from './mw';\n"
+                "import { legacy } from './legacy';\nconst app = new Hono();\n"
+                "for (const path of ['/legacy', '/legacy/*']) app.use(path, operatorOnly);\n"
+                "app.route('/legacy', legacy);\n",
+            }
+        )
+        assert written["src/legacy.ts::GET /status"] == ("/legacy/status", False)
+        assert written["src/legacy.ts::PATCH /status"] == ("/legacy/status", True)
+        assert written["src/legacy.ts::POST /run"] == ("/legacy/run", True)
+
+    def test_a_second_auth_middleware_without_the_exemption_still_guards(self):
+        written, _ = _route_writes(
+            {
+                "src/mw.ts": self.MIDDLEWARE,
+                "src/legacy.ts": self.LEGACY,
+                "src/app.ts": "import { Hono } from 'hono';\nimport { operatorOnly } from './mw';\n"
+                "import { legacy } from './legacy';\nconst app = new Hono();\n"
+                "app.use('/legacy/*', operatorOnly, keyAuth);\napp.route('/legacy', legacy);\n",
+            }
+        )
+        assert written["src/legacy.ts::GET /status"] == ("/legacy/status", True)

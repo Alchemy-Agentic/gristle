@@ -157,6 +157,8 @@ class IngestionPipeline:
         self._func_decorators: dict[str, list[str]] = {}
         # Functions that read a request credential and reject with 401/403 (auth checks)
         self._auth_guard_ids: set[str] = set()
+        # auth check id -> requests it lets through: [(methods or None for any, path pattern)]
+        self._auth_exemptions: dict[str, list[tuple[frozenset[str] | None, str]]] = {}
         # Import resolution tracking: import_id -> resolved boolean
         self._import_resolved: dict[str, bool] = {}
         # Test file import targets: test_file_path -> set of production file_ids (JS/TS only)
@@ -232,6 +234,7 @@ class IngestionPipeline:
         self._func_return_types.clear()
         self._func_decorators.clear()
         self._auth_guard_ids.clear()
+        self._auth_exemptions.clear()
         self._import_resolved.clear()
         self._test_file_import_targets.clear()
         self._auth_middleware_paths.clear()
@@ -971,8 +974,14 @@ class IngestionPipeline:
             if pf.router_exports:
                 router_exports[pf.path] = pf.router_exports
 
-        # child router -> [(parent router, prefix, position of the mount, guarded by the mounting call)]
-        mounted_at: dict[tuple[str, str], list[tuple[tuple[str, str], str, Position, bool]]] = {}
+        # A guard is a list of exemption lists, one per authenticating middleware in a
+        # call: the call authenticates a request unless EVERY one of them lets it through.
+        Guard = list[list[tuple[frozenset[str] | None, str]]]
+        # (parent router, position of the mount, path as the parent sees it, guard from the mounting call)
+        Hop = tuple[tuple[str, str], Position, str, Guard]
+
+        # child router -> [(parent router, prefix, position of the mount, guard from the mounting call)]
+        mounted_at: dict[tuple[str, str], list[tuple[tuple[str, str], str, Position, Guard]]] = {}
         # (file, parent, position, name): arguments that turned out to be routers, not middleware
         mounted_args: set[tuple[str, str, Position, str]] = set()
         for pf in parsed_files:
@@ -986,17 +995,18 @@ class IngestionPipeline:
                     continue
                 position = (mount.line, mount.column)
                 mounted_args.add((pf.path, mount.parent, position, mount.child))
-                guarded = mount.inline_guard or any(self._is_auth_middleware(n, pf) for n in mount.middleware)
-                mounted_at.setdefault(child, []).append(((pf.path, mount.parent), mount.prefix, position, guarded))
+                guard = self._guard_for(mount.middleware, pf, mount.inline_guard)
+                mounted_at.setdefault(child, []).append(((pf.path, mount.parent), mount.prefix, position, guard))
 
-        # router -> [(position, pattern)] of .use() calls that authenticate
-        auth_uses: dict[tuple[str, str], list[tuple[Position, str]]] = {}
+        # router -> [(position, pattern, guard)] of .use() calls that authenticate
+        auth_uses: dict[tuple[str, str], list[tuple[Position, str, Guard]]] = {}
         for pf in parsed_files:
             for use in pf.router_uses:
                 position = (use.line, use.column)
                 names = [n for n in use.middleware if (pf.path, use.router, position, n) not in mounted_args]
-                if use.inline_guard or any(self._is_auth_middleware(n, pf) for n in names):
-                    auth_uses.setdefault((pf.path, use.router), []).append((position, use.pattern))
+                guard = self._guard_for(names, pf, use.inline_guard)
+                if guard:
+                    auth_uses.setdefault((pf.path, use.router), []).append((position, use.pattern, guard))
 
         def covers(pattern: str, path: str) -> bool:
             return pattern in ("*", "/*") or self._path_matches_pattern(path, pattern)
@@ -1005,24 +1015,37 @@ class IngestionPipeline:
             joined = f"{prefix.rstrip('/')}/{path.lstrip('/')}"
             return joined.rstrip("/") or "/"
 
-        def chains(router: tuple[str, str], path_below: str, depth: int) -> list[tuple[str, bool]]:
-            """Every (url prefix, is behind auth) under which a route at *path_below* on
-            *router* is reachable. A parent's auth ``.use()`` guards the route when it was
-            registered before the mount and its pattern covers the route's path as the
-            parent sees it (the mount prefix joined to the path below)."""
+        def applies(guard: Guard, method: str, paths: tuple[str, ...]) -> bool:
+            """Whether *guard* authenticates *method* on a route seen at *paths* (the
+            full path, and the path as the guarding router sees it: Hono's c.req.path
+            is the first, Express's req.path the second)."""
+            return any(not self._exempted(exemptions, method, paths) for exemptions in guard)
+
+        def chains(router: tuple[str, str], path_below: str, depth: int) -> list[tuple[str, list[Hop]]]:
+            """Every (url prefix, hops) by which a route at *path_below* on *router* is
+            reachable; each hop is (parent, position of the mount, path as the parent
+            sees it, guard from the mounting call)."""
             mounts = mounted_at.get(router)
             if not mounts or depth >= self._MAX_MOUNT_DEPTH:
-                return [("", False)]
-            found: list[tuple[str, bool]] = []
-            for parent, prefix, position, mount_guarded in mounts:
+                return [("", [])]
+            found: list[tuple[str, list[Hop]]] = []
+            for parent, prefix, position, mount_guard in mounts:
                 path_at_parent = join(prefix, path_below)
-                guarded_here = mount_guarded or any(
-                    use_position < position and covers(pattern, path_at_parent)
-                    for use_position, pattern in auth_uses.get(parent, [])
-                )
-                for parent_prefix, parent_guarded in chains(parent, path_at_parent, depth + 1):
-                    found.append((join(parent_prefix, prefix), parent_guarded or guarded_here))
+                hop = (parent, position, path_at_parent, mount_guard)
+                for parent_prefix, hops in chains(parent, path_at_parent, depth + 1):
+                    found.append((join(parent_prefix, prefix), [hop, *hops]))
             return found
+
+        def hop_guarded(hop: tuple[tuple[str, str], Position, str, Guard], method: str, full_path: str) -> bool:
+            parent, position, path_at_parent, mount_guard = hop
+            if mount_guard and applies(mount_guard, method, (full_path, path_at_parent)):
+                return True
+            return any(
+                use_position < position
+                and covers(pattern, path_at_parent)
+                and applies(guard, method, (full_path, path_at_parent))
+                for use_position, pattern, guard in auth_uses.get(parent, [])
+            )
 
         updates: list[dict[str, Any]] = []
         for router, routes in routes_by_router.items():
@@ -1030,23 +1053,29 @@ class IngestionPipeline:
             mounted = router in mounted_at
             own_uses = auth_uses.get(router, [])
             for route in routes:
-                reachable = sorted(chains(router, route.path, 0)) if mounted else [("", False)]
-                prefix = reachable[0][0]
-                chain_guarded = mounted and all(is_guarded for _, is_guarded in reachable)
+                reachable = sorted(chains(router, route.path, 0), key=lambda chain: chain[0]) if mounted else [("", [])]
+                full_path = join(reachable[0][0], route.path) if mounted else route.path
+                chain_guarded = mounted and all(
+                    any(hop_guarded(hop, route.method, join(prefix, route.path)) for hop in hops)
+                    for prefix, hops in reachable
+                )
+                route_guard = self._guard_for(route.middleware, pf, False)
                 guarded = (
                     chain_guarded
                     or any(
-                        position < (route.line, route.column) and covers(pattern, route.path)
-                        for position, pattern in own_uses
+                        position < (route.line, route.column)
+                        and covers(pattern, route.path)
+                        and applies(guard, route.method, (full_path, route.path))
+                        for position, pattern, guard in own_uses
                     )
-                    or any(self._is_auth_middleware(n, pf) for n in route.middleware)
+                    or (bool(route_guard) and applies(route_guard, route.method, (full_path, route.path)))
                 )
                 if not mounted and not guarded:
                     continue
                 updates.append(
                     {
                         "id": f"route::{route.file_path}::L{route.line}::{route.method}",
-                        "full_path": join(prefix, route.path) if mounted else route.path,
+                        "full_path": full_path,
                         "guarded": guarded,
                     }
                 )
@@ -1060,13 +1089,50 @@ class IngestionPipeline:
         self.graph.execute("MATCH (r:Route)-[:HANDLES]->(f:Function) WHERE f.auth_guard = true SET r.has_auth = true")
         return len(updates)
 
-    def _is_auth_middleware(self, name: str, pf: ParsedFile) -> bool:
-        """Whether a middleware named in *pf* authenticates: its name says so, or it
-        resolves to a function that is an auth check (``operatorOnly`` that rejects
-        a request without the right header). A name marked optional never does."""
+    @staticmethod
+    def _parse_exemptions(entries: list[str]) -> list[tuple[frozenset[str] | None, str]]:
+        """``["GET,HEAD /support/brand", "* /public/*"]`` -> ``[(methods or None, pattern)]``."""
+        parsed: list[tuple[frozenset[str] | None, str]] = []
+        for entry in entries:
+            methods, _, pattern = entry.partition(" ")
+            parsed.append((None if methods == "*" else frozenset(methods.split(",")), pattern))
+        return parsed
+
+    def _exempted(
+        self, exemptions: list[tuple[frozenset[str] | None, str]], method: str, paths: tuple[str, ...]
+    ) -> bool:
+        """Whether an auth check lets *method* on any of *paths* through unchecked. A
+        route registered for every method (``ALL``) is exempt only from a method-agnostic
+        exemption."""
+        for methods, pattern in exemptions:
+            if methods is not None and method not in methods:
+                continue
+            for path in paths:
+                normalized = path.rstrip("/") or "/"
+                if pattern == "*" or self._path_matches_pattern(normalized, pattern.rstrip("/") or "/"):
+                    return True
+        return False
+
+    def _guard_for(
+        self, names: list[str], pf: ParsedFile, inline_guard: bool
+    ) -> list[list[tuple[frozenset[str] | None, str]]]:
+        """The guard a set of middleware names forms: one exemption list per name that
+        authenticates (empty when none does). An inline auth check adds an unexempted entry."""
+        guard: list[list[tuple[frozenset[str] | None, str]]] = [[]] if inline_guard else []
+        for name in names:
+            exemptions = self._middleware_auth(name, pf)
+            if exemptions is not None:
+                guard.append(exemptions)
+        return guard
+
+    def _middleware_auth(self, name: str, pf: ParsedFile) -> list[tuple[frozenset[str] | None, str]] | None:
+        """None when a middleware named in *pf* does not authenticate; otherwise the
+        requests it lets through (empty when it checks every request). Authenticates
+        when its name says so, or when it resolves to an auth check (a function, or a
+        middleware built by a wrapper call). A name marked optional never does."""
         verdict = auth_name_verdict(name, AUTH_MIDDLEWARE_KEYWORDS)
         if verdict is not None:
-            return verdict
+            return [] if verdict else None
         caller = ParsedFunction(
             name="<module>",
             qualified_name=f"{pf.path}::<module>",
@@ -1076,7 +1142,13 @@ class IngestionPipeline:
             signature="",
         )
         match = self._find_callee(name, caller, pf)
-        return match is not None and match[0] in self._auth_guard_ids
+        if match is None or match[0] not in self._auth_guard_ids:
+            return None
+        return self._auth_exemptions.get(match[0], [])
+
+    def _is_auth_middleware(self, name: str, pf: ParsedFile) -> bool:
+        """Whether a middleware named in *pf* authenticates (see ``_middleware_auth``)."""
+        return self._middleware_auth(name, pf) is not None
 
     def _resolve_mounted_router(
         self,
@@ -1138,6 +1210,8 @@ class IngestionPipeline:
             self._exported_file_entities.setdefault(var.file_path, {}).setdefault(var.name, var_id)
         if var.auth_guard:
             self._auth_guard_ids.add(var_id)
+            if var.auth_exemptions:
+                self._auth_exemptions[var_id] = self._parse_exemptions(var.auth_exemptions)
 
         batch.add_node(
             "Variable",
@@ -1286,6 +1360,8 @@ class IngestionPipeline:
             self._func_decorators[func_id] = func.decorators
         if func.auth_guard:
             self._auth_guard_ids.add(func_id)
+            if func.auth_exemptions:
+                self._auth_exemptions[func_id] = self._parse_exemptions(func.auth_exemptions)
 
         # Whether the body calls an auth/session helper (Next.js `auth()`,
         # NextAuth `getServerSession`, Clerk `currentUser`, ...). Captured from
