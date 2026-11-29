@@ -56,6 +56,12 @@ _SECRET_SKIP_RE = re.compile(
 )
 
 
+# A real credential is one unbroken token. Markup, selectors, prose and template
+# placeholders ("${API_KEY}", 'input[type="password"]', "Enter your password here")
+# contain characters a token never does.
+_SECRET_VALUE_RE = re.compile(r"[A-Za-z0-9_\-+/=.:~]+")
+
+
 def detect_hardcoded_secrets(content: str, language: str) -> list[SecurityFinding]:
     """Detect hardcoded secrets in source code using known patterns."""
     from gristle.models import SecurityFinding
@@ -88,8 +94,8 @@ def detect_hardcoded_secrets(content: str, language: str) -> list[SecurityFindin
             m = _GENERIC_SECRET_RE.search(line)
             if m:
                 value = m.group(1)
-                # Skip placeholders and short values.
-                if not _SECRET_SKIP_RE.search(value):
+                # Skip placeholders, short values, and values that are not token-shaped.
+                if not _SECRET_SKIP_RE.search(value) and _SECRET_VALUE_RE.fullmatch(value):
                     findings.append(
                         SecurityFinding(
                             category="hardcoded_secret",
@@ -108,6 +114,14 @@ def detect_hardcoded_secrets(content: str, language: str) -> list[SecurityFindin
 
 _SQL_KEYWORDS_RE = re.compile(
     r"\b(SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|WHERE|JOIN)\b",
+    re.IGNORECASE,
+)
+
+# The line must read as a SQL statement, not merely contain an English word that
+# is also a keyword ("Could not delete ${name}", "Select a plan: ${plan}").
+_SQL_STATEMENT_RE = re.compile(
+    r"\bSELECT\b.+\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\b.+\bSET\b|\bDELETE\s+FROM\b"
+    r"|\bDROP\s+(?:TABLE|DATABASE|INDEX|VIEW)\b",
     re.IGNORECASE,
 )
 
@@ -164,9 +178,15 @@ _SQL_EXECUTORS = frozenset(
 )
 
 
+_SQL_EXECUTOR_CALL_RE = re.compile(
+    r"(?:" + "|".join(re.escape(ex) for ex in sorted(_SQL_EXECUTORS, key=len, reverse=True)) + r")\s*[(`]"
+)
+
+
 def _has_sql_executor(content: str) -> bool:
-    """Check if the file contains any SQL executor calls."""
-    return any(ex in content for ex in _SQL_EXECUTORS)
+    """Check if the file CALLS a SQL executor (``execute(``, ``$queryRaw` ``) —
+    the bare word appearing somewhere (``text``, ``query``) is not a call."""
+    return bool(_SQL_EXECUTOR_CALL_RE.search(content))
 
 
 def detect_sql_injection(content: str, language: str) -> list[SecurityFinding]:
@@ -188,6 +208,8 @@ def detect_sql_injection(content: str, language: str) -> list[SecurityFinding]:
         # Skip comments.
         stripped = line.lstrip()
         if stripped.startswith("#") or stripped.startswith("//"):
+            continue
+        if not _SQL_STATEMENT_RE.search(line):
             continue
 
         for pat in patterns:
@@ -236,12 +258,31 @@ _UNSAFE_CALLS: frozenset[str] = frozenset(
 )
 
 
-def detect_unsafe_calls(calls: list[str]) -> list[str]:
+# In JS/TS only these are code-execution globals. A bare `exec` / `compile` is not:
+# `exec` is nearly always `RegExp.prototype.exec` (the parser reduces a call on a
+# literal or expression receiver, `/re/.exec(s)`, to its method name).
+_JS_UNSAFE_GLOBALS: frozenset[str] = frozenset({"eval", "Function"})
+_JS_CHILD_PROCESS_CALLS: frozenset[str] = frozenset({"exec", "execSync", "spawn", "spawnSync", "execFile"})
+
+
+def detect_unsafe_calls(calls: list[str], language: str = "python", content: str = "") -> list[str]:
     """Check a function's call list for known dangerous functions.
 
-    Returns tags like ``"unsafe_call:eval"`` for each match.
+    Returns tags like ``"unsafe_call:eval"`` for each match. For JavaScript and
+    TypeScript a bare ``exec``/``spawn`` counts only when the file imports
+    ``child_process`` (pass the file's source as *content*).
     """
-    return [f"unsafe_call:{c}" for c in calls if c in _UNSAFE_CALLS]
+    if language == "python":
+        return [f"unsafe_call:{c}" for c in calls if c in _UNSAFE_CALLS]
+    uses_child_process = "child_process" in content
+    tags: list[str] = []
+    for call in calls:
+        if "." in call:
+            if call in _UNSAFE_CALLS:
+                tags.append(f"unsafe_call:{call}")
+        elif call in _JS_UNSAFE_GLOBALS or (uses_child_process and call in _JS_CHILD_PROCESS_CALLS):
+            tags.append(f"unsafe_call:{call}")
+    return tags
 
 
 # ======================================================================

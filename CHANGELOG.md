@@ -6,6 +6,64 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
+**Graph schema version 9 -> 10. Existing graphs should be re-ingested** — they hold false call
+edges and unauthenticated-route flags that this release stops producing. A consumer that keys
+re-ingestion on `schema_version` (Ziggy does) will refresh on its next access.
+
+### Fixed
+- **False `CALLS` edges from method calls on built-ins.** `JSON.parse`, `console.warn`,
+  `items.join`, `cache.set`, `c.req.param` were bound to whichever repo function shared the
+  method name and reported at *medium* confidence. On a 2,000-file Hono app this was at least
+  15% of all call edges (one method showed 515 callers; it has 3). A name-only match on an
+  unidentified receiver now carries the new resolution label **`method_name`** (low
+  confidence), targets class members only, and is refused for runtime globals, receivers
+  imported from a package, and built-in method names. A bare `name()` is no longer bound to a
+  class method, to a name imported from a package, or (from production code) into a test file.
+  `import { db as database }` receivers now resolve through the import (the alias lookup was
+  reversed).
+- **`gristle_ingest_github` with a commit SHA.** `ref` was passed to `git clone --branch`,
+  which accepts only branch and tag names, so every SHA failed. A full 40-character SHA is now
+  fetched directly.
+- **Access token left on disk.** The token-bearing clone URL stayed in the stored clone's
+  `.git/config`. The remote is reset to the plain URL after cloning, and the token is redacted
+  from the error returned (and logged) when a clone fails.
+- **`repo_id` used as an unchecked directory name.** `gristle_ingest_github` and `gristle_drop`
+  joined the caller's `repo_id` onto the storage root and deleted recursively. An id that is
+  not a single path segment (`../x`, `a/b`, an absolute path) is now rejected for ingest and
+  skipped for stored-clone removal.
+- **Routes on exported, factory-built, and OpenAPI routers were missed.** `export const x = new
+  Hono()`, a router created inside a function, and `new OpenAPIHono()` with
+  `.openapi(createRoute({...}), handler)` are now detected (117 more routes on the same app).
+- **Unauthenticated-route false positives.** Auth applied by the router a sub-router is mounted
+  on (`v1.use('*', keyAuth); v1.route('/chat', chat)`) now reaches the mounted routes, across
+  files and through nested mounts, honoring registration order. `gristle_unauthenticated_routes`
+  now respects `Route.has_auth` (it previously ignored it) and skips routes defined in test
+  files. Same app: 537 routes flagged -> 83.
+- **Security rule false positives.** `unsafe_call:exec` no longer fires on `RegExp.exec()` in
+  JS/TS (a bare `exec`/`spawn` counts only when the file imports `child_process`);
+  `hardcoded_secret:GENERIC_SECRET` requires a token-shaped value (not a `${PLACEHOLDER}`, a
+  CSS selector, or prose); `sql_injection` requires a line that reads as a SQL statement and a
+  file that actually calls an executor.
+- **Vulnerabilities reported for versions that are not installed.** Advisories were looked up
+  for the bottom of the declared range (`^4.12.34`) even when the lockfile installs a patched
+  version. The lockfile version is used when a `package-lock.json` or `pnpm-lock.yaml` governs
+  the declaring manifest (its own directory's, or the root's for a workspace member).
+- **Workspace package dependencies had no version** (and so were never health-checked): nested
+  `package.json` manifests are now read; the root manifest wins on a clash.
+- **Dependency check downloaded every package's full history.** The npm lookup fetched the
+  package root (7 MB for `react`; the registry ignores the `fields` filter) for each
+  dependency, in parallel, which spiked ingestion memory to 500+ MB on a monorepo. It now
+  fetches the 2 KB `/latest` document.
+- JavaScript files now carry app-level auth middleware paths (only TypeScript did).
+
+### Added
+- `Route.full_path` — the route path with the prefixes of the routers it is mounted on
+  (`/v1/chat/stream` for a route registered as `/stream`). Equals `path` when no mount was
+  resolved. Returned by `gristle_routes` and `gristle_unauthenticated_routes`; `gristle_routes`
+  also returns `has_auth`.
+- `Dependency.resolved_version` — the version the lockfile installs (empty when none is found).
+- `CALLS.resolution = "method_name"` (see Fixed). Additive: existing labels are unchanged.
+
 ### Changed
 - **`gristle_flag_analysis` precision (labelling fixes, no schema change).** These change the
   tool's **output fields only** — the graph schema is unchanged, so **no re-ingest is needed**

@@ -85,7 +85,7 @@ class TestFetchNpmLatest:
     def test_success(self):
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = {"dist-tags": {"latest": "18.2.0"}}
+        mock_response.json.return_value = {"name": "react", "version": "18.2.0"}
         mock_response.raise_for_status = MagicMock()
 
         mock_client = MagicMock(spec=httpx.Client)
@@ -93,7 +93,8 @@ class TestFetchNpmLatest:
 
         result = _fetch_npm_latest(mock_client, "react")
         assert result == "18.2.0"
-        mock_client.get.assert_called_once()
+        # The small per-version document, not the multi-megabyte package root.
+        mock_client.get.assert_called_once_with("https://registry.npmjs.org/react/latest")
 
     def test_network_error(self):
         mock_client = MagicMock(spec=httpx.Client)
@@ -104,7 +105,7 @@ class TestFetchNpmLatest:
 
     def test_scoped_package(self):
         mock_response = MagicMock()
-        mock_response.json.return_value = {"dist-tags": {"latest": "1.0.0"}}
+        mock_response.json.return_value = {"name": "@hono/zod-validator", "version": "1.0.0"}
         mock_response.raise_for_status = MagicMock()
 
         mock_client = MagicMock(spec=httpx.Client)
