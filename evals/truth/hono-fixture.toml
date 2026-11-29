@@ -189,7 +189,7 @@ live = ["formatLabel", "parse", "keyAuth", "listItems", "describeRoom", "useThin
 
 # Only the child_process call. Not RegExp.exec, the placeholder, or the sentence in unsafe.ts.
 [security]
-expected = ["src/services/unsafe.ts: unsafe_call:exec"]
+expected = ["src/services/unsafe.ts: unsafe_call:child_process.exec"]
 
 [dependencies]
 expected = [

@@ -594,10 +594,117 @@ class TestSecurityRulePrecision:
             "scripts/run.ts",
             "import { exec } from 'node:child_process';\nexport function run(cmd: string) {\n  exec(cmd);\n}\n",
         )
-        assert parsed.functions[0].security_findings == ["unsafe_call:exec"]
+        assert parsed.functions[0].security_findings == ["unsafe_call:child_process.exec"]
+
+    def test_regexp_exec_in_a_file_that_also_uses_child_process(self):
+        """The file imports child_process, but this function only runs a regex."""
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(
+            "src/backup.ts",
+            "import { execSync } from 'child_process';\n"
+            "export function backupDay(key: string) {\n"
+            "  return /^backups\\/(\\d{4}-\\d{2}-\\d{2})\\.sql$/.exec(key)?.[1];\n"
+            "}\n"
+            "export function dump() {\n  execSync('pg_dump');\n}\n",
+        )
+        by_name = {f.name: f.security_findings for f in parsed.functions}
+        assert by_name["backupDay"] == []
+        assert by_name["dump"] == ["unsafe_call:child_process.execSync"]
+
+    def test_a_comment_naming_child_process_binds_nothing(self):
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(
+            "src/text.ts",
+            "// unlike child_process, this exec() only matches a pattern\n"
+            "export function firstWord(s: string) {\n  return new RegExp('\\\\w+').exec(s);\n}\n",
+        )
+        assert parsed.functions[0].security_findings == []
+
+    def test_a_local_function_named_exec_is_not_a_shell_call(self):
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(
+            "src/db.ts",
+            "import { exec } from './query';\nexport function load(id: string) {\n  return exec('select', id);\n}\n",
+        )
+        assert parsed.functions[0].security_findings == []
+
+    @pytest.mark.parametrize(
+        ("source", "tag"),
+        [
+            (
+                "import { exec as run } from 'child_process';\nexport function go(c: string) {\n  run(c);\n}\n",
+                "unsafe_call:child_process.exec",
+            ),
+            (
+                "import * as cp from 'node:child_process';\nexport function go(c: string) {\n  cp.spawnSync(c);\n}\n",
+                "unsafe_call:child_process.spawnSync",
+            ),
+            (
+                "import cp from 'child_process';\nexport function go(c: string) {\n  cp.execFile(c);\n}\n",
+                "unsafe_call:child_process.execFile",
+            ),
+            (
+                "const { exec } = require('child_process');\nfunction go(c) {\n  exec(c);\n}\n",
+                "unsafe_call:child_process.exec",
+            ),
+            (
+                "const { execSync: sh } = require('child_process');\nfunction go(c) {\n  sh(c);\n}\n",
+                "unsafe_call:child_process.execSync",
+            ),
+            (
+                "const cp = require('node:child_process');\nfunction go(c) {\n  cp.spawn(c);\n}\n",
+                "unsafe_call:child_process.spawn",
+            ),
+        ],
+    )
+    def test_commands_resolved_through_the_files_bindings(self, source, tag):
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file("src/run.ts", source)
+        assert parsed.functions[0].security_findings == [tag]
+
+    def test_javascript_files_resolve_the_same_way(self):
+        from gristle.parsers.typescript import JavaScriptParser
+
+        parsed = JavaScriptParser().parse_file(
+            "src/run.js",
+            "const { exec } = require('child_process');\n"
+            "function parse(raw) {\n  return /^(\\d+)(K|M)?$/i.exec(raw);\n}\n"
+            "function go(c) {\n  exec(c);\n}\n",
+        )
+        by_name = {f.name: f.security_findings for f in parsed.functions}
+        assert by_name["parse"] == []
+        assert by_name["go"] == ["unsafe_call:child_process.exec"]
+
+    def test_llm_output_risk_ignores_a_regexp_exec(self):
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(
+            "src/reply.ts",
+            "export async function reply(client: any, q: string) {\n"
+            "  const r = await client.chat.completions.create({ messages: [] });\n"
+            "  return /\\d+/.exec(r.text);\n}\n",
+        )
+        assert parsed.functions[0].security_findings == []
+
+    def test_llm_output_into_a_shell_command_is_a_risk(self):
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(
+            "src/agent.ts",
+            "import { execSync } from 'child_process';\n"
+            "export async function act(client: any) {\n"
+            "  const r = await client.chat.completions.create({ messages: [] });\n"
+            "  execSync(r.text);\n}\n",
+        )
+        tags = parsed.functions[0].security_findings
+        assert "unsafe_call:child_process.execSync" in tags
 
     def test_js_eval_is_unsafe_without_any_import(self):
-        assert detect_unsafe_calls(["eval"], "typescript", "") == ["unsafe_call:eval"]
+        assert detect_unsafe_calls(["eval"], "typescript") == ["unsafe_call:eval"]
 
     def test_python_unsafe_calls_unchanged(self):
         assert detect_unsafe_calls(["exec", "pickle.loads"]) == ["unsafe_call:exec", "unsafe_call:pickle.loads"]

@@ -113,7 +113,7 @@ live = ["formatLabel"]                 # exported and imported by another file
 expected = ["User", "Article"]
 
 [security]                             # the exact set of findings, as "file: finding"
-expected = ["src/services/unsafe.ts: unsafe_call:exec"]
+expected = ["src/services/unsafe.ts: unsafe_call:child_process.exec"]
 
 [dependencies]                         # declared range and lockfile version
 expected = [{ name = "hono", declared = "^4.12.34", resolved = "4.13.21" }]

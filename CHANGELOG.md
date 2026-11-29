@@ -12,6 +12,18 @@ re-ingestion on `schema_version` (Ziggy does) will refresh on its next access. (
 call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones below.)
 
 ### Fixed
+- **A shell command is found through the file's own `child_process` bindings.** In
+  TypeScript and JavaScript, `exec`, `execSync`, `execFile`, `execFileSync`, `spawn` and
+  `spawnSync` are tagged only when the call reaches `child_process`: a named or aliased import
+  (`import { exec as run }`), the module itself (`import * as cp`, `import cp from`), or
+  `require('child_process')` destructured or assigned. Before, a bare `exec` counted whenever the
+  file's text contained "child_process", so a `/re/.exec(s)` in such a file, or in a file that
+  only named it in a comment, was tagged, and `cp.exec(...)` or an aliased import was missed.
+  The same resolved calls feed `llm_output_risk`, so a regex `.exec` after an LLM call is no
+  longer a risk. **Tag name change:** a command is now tagged `unsafe_call:child_process.<name>`
+  (for example `unsafe_call:child_process.exec`), not `unsafe_call:exec`; `unsafe_call:exec`
+  remains Python's builtin. On Kiln (132 TypeScript files) the four `RegExp.prototype.exec`
+  calls stay untagged, and one real `execFileSync` in a script, missed before, is found.
 - **Auth checks recognized by what they do, not their name.** Middleware such as `operatorOnly`
   that rejects with 401/403 when a request credential is missing, and a handler that verifies
   a webhook signature itself, now authenticate their routes (`Function.auth_guard`). An Origin
