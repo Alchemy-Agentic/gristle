@@ -95,15 +95,18 @@ def _is_outdated(declared: str, latest: str, ecosystem: str) -> bool:
 
 
 def _fetch_npm_latest(client: httpx.Client, name: str) -> str | None:
-    """Fetch latest version from npm registry. Returns None on failure."""
+    """Fetch latest version from npm registry. Returns None on failure.
+
+    Asks for the ``latest`` version document (a couple of kilobytes). The package
+    root returns the full packument — every version ever published, megabytes for
+    a popular package — and the registry ignores attempts to trim it.
+    """
     try:
         # Scoped packages need URL encoding: @scope/pkg → @scope%2fpkg
         url_name = name.replace("/", "%2f")
-        resp = client.get(f"https://registry.npmjs.org/{url_name}", params={"fields": "dist-tags"})
+        resp = client.get(f"https://registry.npmjs.org/{url_name}/latest")
         resp.raise_for_status()
-        data = resp.json()
-        dist_tags = data.get("dist-tags", {})
-        latest = dist_tags.get("latest")
+        latest = resp.json().get("version")
         return latest if isinstance(latest, str) else None
     except (httpx.HTTPError, KeyError, ValueError) as exc:
         logger.debug("npm fetch failed for %s: %s", name, exc)

@@ -572,3 +572,77 @@ class TestMCPUnauthRoutes:
         result = await gristle_unauthenticated_routes()
         assert result["total"] == 1
         engine.detect_unauthenticated_routes.assert_called_once()
+
+
+class TestSecurityRulePrecision:
+    """False positives measured on a production TypeScript app: 16 of 17 sampled
+    findings were one of the shapes below."""
+
+    def test_regexp_exec_is_not_an_unsafe_call(self):
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(
+            "src/money.ts",
+            "export function moneyHits(text: string) {\n  return /[0-9]+/.exec(text);\n}\n",
+        )
+        assert parsed.functions[0].security_findings == []
+
+    def test_bare_exec_from_child_process_is_still_unsafe(self):
+        from gristle.parsers.typescript import TypeScriptParser
+
+        parsed = TypeScriptParser().parse_file(
+            "scripts/run.ts",
+            "import { exec } from 'node:child_process';\nexport function run(cmd: string) {\n  exec(cmd);\n}\n",
+        )
+        assert parsed.functions[0].security_findings == ["unsafe_call:exec"]
+
+    def test_js_eval_is_unsafe_without_any_import(self):
+        assert detect_unsafe_calls(["eval"], "typescript", "") == ["unsafe_call:eval"]
+
+    def test_python_unsafe_calls_unchanged(self):
+        assert detect_unsafe_calls(["exec", "pickle.loads"]) == ["unsafe_call:exec", "unsafe_call:pickle.loads"]
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            'const snippet = `apiKey="${PLACEHOLDER_API_KEY_FOR_THE_BROWSER}"`;',
+            "const selector = { password: 'input[autocomplete=\"current-password\"]' };",
+            'const label = { password: "Enter the password you use to sign in" };',
+        ],
+    )
+    def test_non_token_values_are_not_secrets(self, line):
+        assert detect_hardcoded_secrets(line, "typescript") == []
+
+    def test_token_shaped_value_is_still_a_secret(self):
+        findings = detect_hardcoded_secrets(
+            'const cfg = { api_key: "9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c" };', "typescript"
+        )
+        assert [f.detail for f in findings] == ["GENERIC_SECRET"]
+
+    def test_password_with_punctuation_is_still_a_secret(self):
+        """Human-chosen passwords use symbols; only whitespace, `${` and brackets mark
+        a value as prose, a template, or markup."""
+        findings = detect_hardcoded_secrets('const password = "Correct!Horse#Battery$2024";', "typescript")
+        assert [f.detail for f in findings] == ["GENERIC_SECRET"]
+
+    def test_statement_split_over_lines_is_still_sql(self):
+        """The statement-shape check reads the whole template literal, not one line."""
+        code = "const rows = await db.query(`SELECT ${cols}\n  FROM users\n  WHERE active`);\n"
+        assert [(f.detail, f.line) for f in detect_sql_injection(code, "typescript")] == [("dynamic_query", 1)]
+
+    def test_multiline_english_template_is_not_sql(self):
+        code = "db.query(sql);\nconst msg = `Could not delete ${name}.\n  Pick another one.`;\n"
+        assert detect_sql_injection(code, "typescript") == []
+
+    def test_english_sentence_with_a_keyword_is_not_sql(self):
+        code = "db.query(sql);\nconst msg = `Could not delete ${name}, select another ${thing}`;\n"
+        assert detect_sql_injection(code, "typescript") == []
+
+    def test_the_word_text_is_not_an_executor_call(self):
+        """`text` / `query` appearing as plain words must not arm the detector."""
+        code = "const text = label;\nconst q = `SELECT * FROM users WHERE id = ${id}`;\n"
+        assert detect_sql_injection(code, "typescript") == []
+
+    def test_interpolated_statement_passed_to_an_executor_is_flagged(self):
+        code = "const rows = await db.query(`SELECT * FROM users WHERE id = ${id}`);\n"
+        assert [f.detail for f in detect_sql_injection(code, "typescript")] == ["dynamic_query"]

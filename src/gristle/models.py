@@ -15,6 +15,7 @@ RESOLUTION_RANK: dict[str, int] = {
     "import": 4,  # name/method imported from a resolved file
     "dotted": 4,  # self/this, ClassName.method, imported-module method
     "same_file": 3,  # bare name defined in the same file
+    "method_name": 2,  # obj.method(), receiver unidentified: matched on the method name alone
     "unique_global": 2,  # only one function with that name repo-wide (weakest)
 }
 
@@ -181,6 +182,30 @@ class ParsedRoute:
     line: int
     end_line: int = 0  # End line of handler body (for source loading)
     middleware: list[str] = field(default_factory=list)
+    router: str = ""  # Lower-cased router/app variable the route was registered on
+
+
+@dataclass(slots=True)
+class ParsedRouterMount:
+    """A sub-router mounted on a parent router: ``v1.route('/chat', chat)``.
+
+    Lets the pipeline give the child's routes their full URL prefix and the auth
+    the parent applied before the mount, across files."""
+
+    parent: str  # Lower-cased parent router variable
+    prefix: str  # Mount path, e.g. "/chat"
+    child: str  # Mounted identifier as written (router variable or factory function)
+    child_is_call: bool  # True for ``parent.route('/x', makeRouter())``
+    line: int
+
+
+@dataclass(slots=True)
+class ParsedRouterAuthUse:
+    """Auth middleware registered on a router: ``v1.use('*', keyAuth)``."""
+
+    router: str  # Lower-cased router variable
+    pattern: str  # Path pattern, "*" when none was given
+    line: int
 
 
 @dataclass(slots=True)
@@ -251,6 +276,8 @@ class ParsedFile:
     env_var_refs: list[str] = field(default_factory=list)  # Env var names referenced in source
     security_findings: list[SecurityFinding] = field(default_factory=list)  # File-level findings
     auth_middleware_paths: list[str] = field(default_factory=list)  # Path patterns with auth middleware
+    router_mounts: list[ParsedRouterMount] = field(default_factory=list)  # parent.route(prefix, child)
+    router_auth_uses: list[ParsedRouterAuthUse] = field(default_factory=list)  # router.use(pattern, auth)
     react_directive: str | None = None  # "use client" or "use server" (Next.js)
 
 

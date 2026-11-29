@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         ParsedFunction,
         ParsedImport,
         ParsedRoute,
+        ParsedRouterMount,
         ParsedTestCase,
         ParsedVariable,
     )
@@ -118,6 +119,8 @@ class IngestionPipeline:
         self._source_roots: list[str] = []
         # Cache for import entity resolution (cleared per ingestion)
         self._import_cache: dict[str, dict[str, str]] = {}
+        # file path -> names bound by imports that did NOT resolve to a repo file
+        self._external_names_cache: dict[str, frozenset[str]] = {}
         # Track test file paths for TESTS edge resolution
         self._test_file_paths: set[str] = set()
         # file_path -> {imported_name -> dep_id} for external imports
@@ -137,6 +140,8 @@ class IngestionPipeline:
         self._fixture_map: dict[str, str] = {}
         # Dependency version map: package_name -> version_string
         self._dependency_versions: dict[str, str] = {}
+        # package name -> exact version a lockfile installs (what is actually running)
+        self._dependency_resolved_versions: dict[str, str] = {}
         # Dependency ecosystem map: package_name -> "npm" | "PyPI"
         self._dependency_ecosystems: dict[str, str] = {}
         # In-memory call adjacency: caller_id -> [callee_id] (for TESTS_FUNCTION)
@@ -207,6 +212,7 @@ class IngestionPipeline:
         self._pymodule_to_id.clear()
         self._source_roots.clear()
         self._import_cache.clear()
+        self._external_names_cache.clear()
         self._test_file_paths.clear()
         self._file_external_imports.clear()
         self._init_reexport_entities.clear()
@@ -216,6 +222,7 @@ class IngestionPipeline:
         self._class_field_types.clear()
         self._fixture_map.clear()
         self._dependency_versions.clear()
+        self._dependency_resolved_versions.clear()
         self._dependency_ecosystems.clear()
         self._calls_adjacency.clear()
         self._test_func_ids.clear()
@@ -277,6 +284,8 @@ class IngestionPipeline:
         rels_before = result.relationships_created
         with Timer() as phase2:
             self._resolve_calls(parsed_files, result)
+            # Routes exist as nodes now; give mounted routers their prefix and inherited auth.
+            self._resolve_router_mounts(parsed_files)
 
         logger.info(
             "Phase 2 complete: resolved %d relationships",
@@ -443,15 +452,23 @@ class IngestionPipeline:
     def update_file(self, repo_path: str, relative_path: str) -> IngestionResult:
         """Re-index a single file (for incremental updates).
 
-        Deletes old nodes, re-parses, rebuilds nodes, and re-resolves
-        cross-file edges (CALLS, IMPORTS, TESTS, USES_DEPENDENCY) for the
-        updated file.  Requires that in-memory maps were populated by a
-        prior full ingestion.
+        Deletes old nodes, re-parses, rebuilds nodes, re-resolves the edges
+        going OUT of the updated file (CALLS, INHERITS_FROM, IMPORTS, ACCEPTS,
+        RETURNS, TESTS), and restores the edges other files hold INTO it.
+        Requires that in-memory maps were populated by a prior full ingestion.
+
+        Not rebuilt here, so absent for the file until the next full ingest: its
+        edges to Dependency nodes (DEPENDS_ON, USES_DEPENDENCY) and anything the
+        later phases add (env vars, models, flags, tokens, router mounts).
         """
         result = IngestionResult(repo_id=self.graph.repo_id, repo_path=repo_path)
         abs_path = os.path.join(repo_path, relative_path)
 
-        # 1. Purge old nodes + in-memory map entries for this file
+        # 1. Purge old nodes + in-memory map entries for this file. Deleting the
+        # nodes also deletes every edge that OTHER files hold into them (their
+        # callers, tests, importers), so those are captured first and put back
+        # once the file's nodes exist again.
+        incoming = self._capture_incoming_edges(relative_path)
         self._delete_file_nodes(relative_path)
         self._purge_maps_for_file(relative_path)
 
@@ -473,9 +490,12 @@ class IngestionPipeline:
 
         # 3. Rebuild file nodes (populates maps for this file)
         self._build_file_graph(parsed, result)
+        self._parsed_files_by_path[parsed.path] = parsed
 
         # 4. Re-resolve cross-file edges for this file
         self._import_cache.pop(relative_path, None)  # invalidate cache
+        # A new/changed file can make another file's import resolvable.
+        self._external_names_cache.clear()
 
         # Buffer CALLS/TESTS edges; INHERITS_FROM and IMPORTS below are written
         # directly via the graph client (single-file incremental path, not bulk).
@@ -514,6 +534,9 @@ class IngestionPipeline:
                 self.graph.merge_relationship(file_id, target_id, "IMPORTS")
                 result.relationships_created += 1
 
+        # ACCEPTS / RETURNS: this file's functions to the types they take and return
+        self._resolve_type_edges([parsed], batch)
+
         # TESTS: if this is a test file, create TESTS edges
         if parsed.is_test_file:
             self._resolve_test_edges([parsed], result, batch)
@@ -523,11 +546,8 @@ class IngestionPipeline:
         result.nodes_created += counts["nodes_created"]
         result.relationships_created += counts["relationships_created"]
 
-        # Also re-resolve callers INTO this file from other files
-        # (Other files may call functions defined here — those CALLS edges
-        #  were deleted along with the old nodes and need to be recreated.
-        #  We do this via graph query for efficiency.)
-        self._relink_incoming_calls(parsed, result)
+        # Put back the edges other files hold into this file's entities.
+        self._restore_incoming_edges(parsed, incoming, result)
 
         logger.info(
             "Updated %s: %d nodes, %d rels",
@@ -565,30 +585,83 @@ class IngestionPipeline:
         # Remove test file tracking
         self._test_file_paths.discard(file_path)
 
-    def _relink_incoming_calls(self, parsed: ParsedFile, result: IngestionResult) -> None:
-        """Re-create CALLS edges from OTHER files' functions into this file.
+        # Drop type annotations recorded for this file's functions; the rebuild
+        # re-records the ones that still exist.
+        prefix = f"func::{file_path}::"
+        for recorded in (self._func_return_types, self._func_typed_params):
+            for func_id in [fid for fid in recorded if fid.startswith(prefix)]:
+                del recorded[func_id]
 
-        When a file is re-indexed, its old function nodes (and all edges)
-        are deleted.  Other files' functions may have CALLS edges pointing
-        to the old nodes.  We query the graph for functions in other files
-        that should call entities in this file and recreate those edges.
+    def _capture_incoming_edges(self, file_path: str) -> list[dict[str, Any]]:
+        """Snapshot every edge that points INTO this file's nodes from outside it.
+
+        Taken just before the file's nodes are deleted for an incremental update:
+        ``DETACH DELETE`` removes these edges too, and nothing else can rebuild
+        them without re-resolving every other file in the repo. Covers all edge
+        types at once (CALLS, PASSED_TO, RENDERS, TESTS_FUNCTION, IMPORTS, TESTS,
+        INHERITS_FROM, REFERENCES, GATES, ...), with their properties.
         """
-        # Get all entity names defined in this file
-        file_entities = self._file_entities.get(parsed.path, {})
-        if not file_entities:
-            return
+        edges: list[dict[str, Any]] = []
+        targets = [(label, "file_path") for label in self._FILE_PATH_LABELS] + [("File", "path")]
+        for label, key in targets:
+            found = self.graph.execute(
+                f"MATCH (s)-[r]->(t:{label}) WHERE t.{key} = $fp "
+                "AND coalesce(s.file_path, s.path, '') <> $fp "
+                "RETURN s.id AS from_id, type(r) AS rel_type, properties(r) AS props, t.id AS to_id",
+                {"fp": file_path},
+            )
+            edges.extend(found.records)
+        return edges
 
-        # For each entity, find callers from other files via the graph
-        for _entity_name, _entity_id in file_entities.items():
-            # Check if any function in another file has this entity in their
-            # calls list — but we don't store calls in the graph, only CALLS edges.
-            # Instead, re-check other files' import caches to see if they
-            # import from this file, and if so, invalidate their caches.
-            pass
+    def _restore_incoming_edges(
+        self,
+        parsed: ParsedFile,
+        edges: list[dict[str, Any]],
+        result: IngestionResult,
+    ) -> None:
+        """Re-create the edges captured by :meth:`_capture_incoming_edges`.
 
-        # Invalidate import caches for files that import from this file
-        # (so next time _get_imported_entities is called for them, it
-        # picks up the new node IDs)
+        Node ids are derived from path and qualified name, so an entity that
+        survived the edit has the same id and gets its callers, tests, and
+        importers back; an entity that was removed or renamed has no node to match
+        and its edges are dropped, which is correct. Not re-resolved from source:
+        a caller in another file that only now starts to resolve (a function added
+        here that other files already called) is picked up by the next full ingest.
+
+        Then refreshes the two Function properties derived from incoming edges
+        (``tested_by_count``, ``is_callback``), which the rebuilt nodes reset.
+        """
+        grouped: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
+        for edge in edges:
+            props = edge.get("props") or {}
+            if not edge.get("from_id") or not edge.get("to_id"):
+                continue
+            # One batch per (type, property set): the batch writer takes its
+            # property columns from the first item.
+            key = (edge["rel_type"], tuple(sorted(props)))
+            grouped.setdefault(key, []).append({"from_id": edge["from_id"], "to_id": edge["to_id"], **props})
+        for (rel_type, _props), items in grouped.items():
+            for i in range(0, len(items), self._batch_size):
+                # MERGE: update_file already re-created this file's own outgoing
+                # edges, and an edge between two updated files must not double up.
+                result.relationships_created += self.graph.batch_merge_relationships(
+                    rel_type, items[i : i + self._batch_size]
+                )
+
+        if edges:
+            self.graph.execute(
+                "MATCH (f:Function) WHERE f.file_path = $fp "
+                "OPTIONAL MATCH (t)-[:TESTS_FUNCTION]->(f) "
+                "WITH f, count(DISTINCT t) AS tests SET f.tested_by_count = tests",
+                {"fp": parsed.path},
+            )
+            self.graph.execute(
+                "MATCH ()-[:PASSED_TO]->(f:Function) WHERE f.file_path = $fp SET f.is_callback = true",
+                {"fp": parsed.path},
+            )
+
+        # Other files' cached import maps hold this file's entity ids; drop them so
+        # the next resolution for those files reads the current ones.
         for cached_path in list(self._import_cache.keys()):
             if cached_path != parsed.path:
                 self._import_cache.pop(cached_path, None)
@@ -821,6 +894,8 @@ class IngestionPipeline:
                 "id": route_id,
                 "method": route.method,
                 "path": route.path,
+                # Refined in Phase 2 once sub-router mounts are known.
+                "full_path": route.path,
                 "handler_name": route.handler_name,
                 "file_path": route.file_path,
                 "line": route.line,
@@ -847,6 +922,135 @@ class IngestionPipeline:
                 batch.add_relationship("USES_MIDDLEWARE", route_id, mw_id)
             else:
                 self._unlinked_middleware.append((route_id, mw_name, route.file_path))
+
+    # Deepest chain of nested mounts followed (also bounds a mount cycle).
+    _MAX_MOUNT_DEPTH = 8
+
+    def _resolve_router_mounts(self, parsed_files: list[ParsedFile]) -> int:
+        """Carry each parent router's URL prefix and auth down to mounted routers.
+
+        A route is registered against its own router with a file-local path
+        (``chat.post('/stream')``); the prefix and usually the auth come from where
+        that router is mounted, often in another file::
+
+            v1.use('*', keyAuth)          // index.ts
+            v1.route('/chat', chat)       // index.ts  -> POST /v1/chat/stream, authenticated
+
+        Follows ``parent.route(prefix, child)`` mounts (Hono) from each router up to
+        its roots and updates the Route nodes: ``full_path`` gets the joined
+        prefixes, and ``has_auth`` becomes true when EVERY mount chain passes an
+        auth ``.use()`` registered before the mount (middleware added after a mount
+        does not apply to it). A router mounted both behind auth and in the open
+        stays unauthenticated. Returns the number of routes updated.
+        """
+        routes_by_router: dict[tuple[str, str], list[ParsedRoute]] = {}
+        file_routers: dict[str, set[str]] = {}
+        auth_uses: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        for pf in parsed_files:
+            for route in pf.routes:
+                if route.router:
+                    routes_by_router.setdefault((pf.path, route.router), []).append(route)
+                    file_routers.setdefault(pf.path, set()).add(route.router)
+            for mount in pf.router_mounts:
+                file_routers.setdefault(pf.path, set()).add(mount.parent)
+            for use in pf.router_auth_uses:
+                auth_uses.setdefault((pf.path, use.router), []).append((use.line, use.pattern))
+
+        # child router -> [(parent router, prefix, line of the mount)]
+        mounted_at: dict[tuple[str, str], list[tuple[tuple[str, str], str, int]]] = {}
+        for pf in parsed_files:
+            for mount in pf.router_mounts:
+                child = self._resolve_mounted_router(pf, mount, file_routers)
+                # A test that mounts a production router on a bare app
+                # (`new Hono().route('/', chat)`) is not a way to reach it.
+                if child is not None and pf.is_test_file and child[0] not in self._test_file_paths:
+                    continue
+                if child is not None:
+                    mounted_at.setdefault(child, []).append(((pf.path, mount.parent), mount.prefix, mount.line))
+        if not mounted_at:
+            return 0
+
+        def join(prefix: str, path: str) -> str:
+            joined = f"{prefix.rstrip('/')}/{path.lstrip('/')}"
+            return joined.rstrip("/") or "/"
+
+        def chains(router: tuple[str, str], depth: int) -> list[tuple[str, bool]]:
+            """Every (url prefix, is behind auth) under which *router* is reachable."""
+            mounts = mounted_at.get(router)
+            if not mounts or depth >= self._MAX_MOUNT_DEPTH:
+                return [("", False)]
+            found: list[tuple[str, bool]] = []
+            for parent, prefix, line in mounts:
+                guarded_here = any(
+                    use_line < line and (pattern in ("*", "/*") or self._path_matches_pattern(prefix, pattern))
+                    for use_line, pattern in auth_uses.get(parent, [])
+                )
+                for parent_prefix, parent_guarded in chains(parent, depth + 1):
+                    found.append((join(parent_prefix, prefix), parent_guarded or guarded_here))
+            return found
+
+        updates: list[dict[str, Any]] = []
+        for router, routes in routes_by_router.items():
+            if router not in mounted_at:
+                continue
+            reachable = sorted(chains(router, 0))
+            prefix = reachable[0][0]
+            guarded = all(is_guarded for _, is_guarded in reachable)
+            for route in routes:
+                updates.append(
+                    {
+                        "id": f"route::{route.file_path}::L{route.line}::{route.method}",
+                        "full_path": join(prefix, route.path),
+                        "guarded": guarded,
+                    }
+                )
+        for i in range(0, len(updates), self._batch_size):
+            self.graph.execute(
+                "UNWIND $items AS item MATCH (r:Route) WHERE r.id = item.id "
+                "SET r.full_path = item.full_path, r.has_auth = (r.has_auth OR item.guarded)",
+                {"items": updates[i : i + self._batch_size]},
+            )
+        return len(updates)
+
+    def _resolve_mounted_router(
+        self,
+        pf: ParsedFile,
+        mount: ParsedRouterMount,
+        file_routers: dict[str, set[str]],
+    ) -> tuple[str, str] | None:
+        """Find the ``(file, router variable)`` a mount refers to, or None.
+
+        ``mount.child`` is a router variable or, for ``parent.route('/x', make())``,
+        a factory function. Resolved in the mounting file first, then through that
+        file's imports. A factory (or a default export under another name) maps to
+        its file's router only when that file defines exactly one.
+        """
+        name = mount.child
+        if not mount.child_is_call and name.lower() in file_routers.get(pf.path, set()):
+            return pf.path, name.lower()
+
+        target_path: str | None = None
+        original = name
+        for imp in pf.imports:
+            if name not in imp.imported_names and name not in imp.aliases.values():
+                continue
+            target_id = self._resolve_import_to_file_id(imp, pf)
+            if target_id:
+                target_path = target_id[6:]  # strip "file::"
+                original = next((orig for orig, alias in imp.aliases.items() if alias == name), name)
+            break
+        if target_path is None and mount.child_is_call and name in self._file_entities.get(pf.path, {}):
+            target_path = pf.path  # factory defined in the mounting file
+        if target_path is None:
+            return None
+
+        routers = file_routers.get(target_path, set())
+        if not mount.child_is_call and original.lower() in routers:
+            return target_path, original.lower()
+        candidates = routers - {mount.parent} if target_path == pf.path else routers
+        if len(candidates) == 1:
+            return target_path, next(iter(candidates))
+        return None
 
     def _build_variable(self, file_id: str, var: ParsedVariable, batch: BatchCollector) -> None:
         var_id = f"var::{var.qualified_name}"
@@ -1081,6 +1285,7 @@ class IngestionPipeline:
         # Compute source roots for path alias resolution (needs all files)
         self._source_roots = self._detect_source_roots(parsed_files)
         self._import_cache.clear()
+        self._external_names_cache.clear()
 
         for pf in parsed_files:
             # Module-level functions
@@ -1545,8 +1750,10 @@ class IngestionPipeline:
         return None
 
     def _resolve_type_edges(self, parsed_files: list[ParsedFile], batch: BatchCollector) -> None:
-        """Create RETURNS and ACCEPTS edges from function type annotations to Class nodes."""
-        pf_by_path = self._parsed_files_by_path
+        """Create RETURNS and ACCEPTS edges from function type annotations to Class nodes,
+        for the functions defined in *parsed_files* (all files on a full ingest, the
+        one changed file on an incremental update)."""
+        pf_by_path = {pf.path: pf for pf in parsed_files}
 
         for func_id, return_type in self._func_return_types.items():
             # Extract file path from func_id to find ParsedFile context
@@ -1714,10 +1921,12 @@ class IngestionPipeline:
             typed = self._resolve_typed_receiver_call(call_name, caller, context_file)
             if typed:
                 return typed, "typed_receiver"
-            # Weak dotted fallbacks (bare method name in same file / unique global)
+            # Weak dotted fallbacks (bare method name in same file / unique global).
+            # Labelled apart from the strong matches above: the receiver was never
+            # identified, so this is a guess on the method name alone.
             result = self._resolve_dotted_call(call_name, caller, context_file, allow_method_fallback=True)
             if result:
-                return result, "dotted"
+                return result, "method_name"
 
         # 4. Import-aware: check if this name was imported from a known file
         imported = self._get_imported_entities(context_file)
@@ -1729,12 +1938,101 @@ class IngestionPipeline:
         if call_name in file_entities:
             return file_entities[call_name], "same_file"
 
-        # 6. Single-candidate short name (only if unambiguous)
+        # 6. Single-candidate short name (only if unambiguous). Never for a name the
+        # file imports from outside the repo (`import { join } from 'node:path'` is
+        # not the repo's lone `join`), and never onto a class method — a bare call
+        # cannot invoke a method.
         candidates = self._short_to_candidates.get(call_name)
-        if candidates and len(candidates) == 1:
+        if (
+            candidates
+            and len(candidates) == 1
+            and not self._is_method_node(candidates[0])
+            and not self._is_test_code_for(candidates[0], context_file)
+            and call_name not in self._external_import_names(context_file)
+        ):
             return candidates[0], "unique_global"
 
         return None
+
+    # Receivers that are language/runtime globals: `JSON.parse`, `console.warn`,
+    # `Math.max`. A method called on one is never a repo function.
+    # fmt: off
+    _BUILTIN_RECEIVERS = frozenset({
+        # JS / TS
+        "JSON", "console", "Math", "Object", "Array", "Promise", "Number", "String",
+        "Boolean", "Date", "Reflect", "Symbol", "BigInt", "Intl", "Buffer", "process",
+        "globalThis", "window", "document", "navigator", "localStorage", "sessionStorage",
+        "crypto", "performance", "URL", "Atomics", "WebAssembly",
+        # Python
+        "os", "sys", "re", "json", "math", "time", "datetime", "logging", "itertools",
+        "functools", "collections", "shutil", "subprocess", "random", "string", "typing",
+    })
+
+    # Method names of built-in types (arrays, strings, maps, sets, promises, dicts,
+    # lists, event targets, fetch responses, loggers). On a receiver whose type is
+    # unknown these are overwhelmingly built-in calls, so the weak method-name
+    # fallback must not bind them to a same-named repo method.
+    _BUILTIN_METHOD_NAMES = frozenset({
+        # JS collections / strings
+        "join", "push", "pop", "shift", "unshift", "slice", "splice", "concat", "map",
+        "filter", "reduce", "reduceRight", "forEach", "find", "findIndex", "findLast",
+        "some", "every", "includes", "indexOf", "lastIndexOf", "sort", "reverse", "flat",
+        "flatMap", "fill", "at", "keys", "values", "entries", "get", "set", "has", "add",
+        "delete", "clear", "split", "trim", "trimStart", "trimEnd", "replace",
+        "replaceAll", "match", "matchAll", "test", "exec", "search", "startsWith",
+        "endsWith", "padStart", "padEnd", "repeat", "substring", "substr", "charAt",
+        "charCodeAt", "codePointAt", "normalize", "localeCompare", "toLowerCase",
+        "toUpperCase", "toString", "toFixed", "toJSON", "toISOString",
+        "toLocaleString", "toLocaleDateString", "toLocaleTimeString", "valueOf",
+        "getTime", "from", "of", "isArray", "assign", "freeze", "parse", "stringify",
+        # promises / functions / events / streams / fetch / request context
+        "then", "catch", "finally", "resolve", "reject", "all", "allSettled", "race",
+        "call", "apply", "bind", "on", "off", "once", "emit", "addEventListener",
+        "removeEventListener", "dispatchEvent", "json", "text", "blob", "arrayBuffer",
+        "formData", "append", "write", "read", "end", "close", "abort", "next",
+        "send", "status", "header", "param", "query",
+        # loggers
+        "log", "info", "warn", "error", "debug", "trace",
+        # Python builtins
+        "items", "update", "setdefault", "extend", "insert", "remove", "index",
+        "count", "copy", "format", "strip", "lstrip", "rstrip", "lower", "upper",
+        "title", "encode", "decode", "startswith", "endswith", "splitlines",
+        "isdigit", "isalpha", "union", "intersection", "difference", "discard",
+    })
+    # fmt: on
+
+    @staticmethod
+    def _is_method_node(node_id: str) -> bool:
+        """True when a Function node id names a class member (``func::path::Class.method``)."""
+        return node_id.startswith("func::") and "." in node_id.rsplit("::", 1)[-1]
+
+    def _is_test_code_for(self, node_id: str, context_file: ParsedFile) -> bool:
+        """True when *node_id* lives in a test file and the calling file does not.
+        Production code never calls into a test file, so a name-only guess that
+        lands there is wrong."""
+        parts = node_id.split("::")
+        target_path = parts[1] if len(parts) > 2 else ""
+        return target_path in self._test_file_paths and context_file.path not in self._test_file_paths
+
+    def _external_import_names(self, context_file: ParsedFile) -> frozenset[str]:
+        """Names this file binds via imports that resolve to NO file in the repo
+        (packages, runtime modules). A call through one of them leaves the repo, so
+        the name-only fallbacks must not bind it to a same-named repo function."""
+        cached = self._external_names_cache.get(context_file.path)
+        if cached is not None:
+            return cached
+        names: set[str] = set()
+        for imp in context_file.imports:
+            # A relative or alias path that failed to resolve is still repo code.
+            if imp.is_relative or imp.module_path.startswith((".", "/", "@/", "~/")):
+                continue
+            if self._resolve_import_to_file_id(imp, context_file):
+                continue
+            names.update(n for n in imp.imported_names if n != "*")
+            names.update(imp.aliases.values())
+        result = frozenset(names)
+        self._external_names_cache[context_file.path] = result
+        return result
 
     def _is_component_node(self, node_id: str) -> bool:
         """A render target must be a component: a Function, or a concrete Class (a
@@ -1845,10 +2143,10 @@ class IngestionPipeline:
         for imp in context_file.imports:
             # Check if obj matches an imported name or the module basename
             mod_basename = imp.module_path.rsplit("/", 1)[-1].split(".")[0]
-            alias = imp.aliases.get(obj)
-            is_match = (
-                obj in imp.imported_names or (alias in imp.imported_names if alias else False) or obj == mod_basename
-            )
+            # `aliases` maps original name -> local alias, so the receiver as written
+            # in the calling file (`import { db as database }` -> `database.query()`)
+            # is an alias VALUE.
+            is_match = obj in imp.imported_names or obj in imp.aliases.values() or obj == mod_basename
             if not is_match:
                 continue
             target_file_id = self._resolve_import_to_file_id(imp, context_file)
@@ -1885,14 +2183,32 @@ class IngestionPipeline:
         if not allow_method_fallback:
             return None
 
+        # Everything below guesses from the bare method name: the receiver was not
+        # identified. Refuse the guess when the receiver is plainly not repo code —
+        # a runtime global (`JSON.parse`), a name imported from outside the repo
+        # (`path.join`, `z.object`) — or when the method is a built-in type's
+        # (`items.join`, `cache.set`), which is what an untyped receiver usually is.
+        if (
+            obj in self._BUILTIN_RECEIVERS
+            or method in self._BUILTIN_METHOD_NAMES
+            or obj in self._external_import_names(context_file)
+        ):
+            return None
+
         # Last resort: method name in same file
         file_entities = self._file_entities.get(context_file.path, {})
         if method in file_entities:
             return file_entities[method]
 
-        # Single-candidate for the method name
+        # Single-candidate for the method name. `x.method()` can only reach a class
+        # member, never a lone top-level function that happens to share the name.
         candidates = self._short_to_candidates.get(method)
-        if candidates and len(candidates) == 1:
+        if (
+            candidates
+            and len(candidates) == 1
+            and self._is_method_node(candidates[0])
+            and not self._is_test_code_for(candidates[0], context_file)
+        ):
             return candidates[0]
 
         return None
@@ -2302,7 +2618,8 @@ class IngestionPipeline:
                 pkg_name, self._dependency_ecosystems.get(pkg_name.lower().replace("-", "_"), "")
             )
             if version and ecosystem:
-                deps_to_check.append((pkg_name, version, ecosystem))
+                # Check what is installed when a lockfile says so, else the declared range.
+                deps_to_check.append((pkg_name, self._dependency_resolved_versions.get(pkg_name) or version, ecosystem))
 
         enrichments = check_dependencies(
             deps_to_check,
@@ -2327,6 +2644,7 @@ class IngestionPipeline:
                     "name": pkg_name,
                     "import_count": len(importers),
                     "version": version,
+                    "resolved_version": self._dependency_resolved_versions.get(pkg_name, ""),
                     "latest_version": health.latest_version if health else "",
                     "is_outdated": health.is_outdated if health else False,
                     "vulnerability_count": len(health.vulnerability_ids) if health else 0,
@@ -2360,6 +2678,104 @@ class IngestionPipeline:
                     {"items": chunk},
                 )
 
+    @staticmethod
+    def _load_npm_lock(directory: Path) -> dict[str, str]:
+        """Read the npm/pnpm lockfile in *directory* as ``{install path: version}``.
+
+        Keys follow package-lock's layout whatever the source format:
+        ``node_modules/<name>`` for an install at that directory's top level,
+        ``<workspace>/node_modules/<name>`` for a workspace member's own install,
+        and ``<workspace>`` (any value) marking that member. Empty when the
+        directory has no ``package-lock.json`` (v1-v3) or ``pnpm-lock.yaml``.
+        """
+        installs: dict[str, str] = {}
+
+        lock_json = directory / "package-lock.json"
+        if lock_json.is_file():
+            try:
+                data = json.loads(read_text_file(lock_json))
+            except (json.JSONDecodeError, OSError):
+                data = None
+            if isinstance(data, dict):
+                packages = data.get("packages")  # lockfile v2/v3
+                if isinstance(packages, dict):
+                    for key, entry in packages.items():
+                        version = entry.get("version") if isinstance(entry, dict) else None
+                        if key:
+                            installs[key] = version if isinstance(version, str) else ""
+                legacy = data.get("dependencies")  # lockfile v1
+                if isinstance(legacy, dict):
+                    for name, entry in legacy.items():
+                        version = entry.get("version") if isinstance(entry, dict) else None
+                        if isinstance(version, str):
+                            installs.setdefault(f"node_modules/{name}", version)
+
+        pnpm_lock = directory / "pnpm-lock.yaml"
+        if pnpm_lock.is_file():
+            try:
+                import yaml
+
+                data = yaml.safe_load(read_text_file(pnpm_lock))
+            except (OSError, yaml.YAMLError):
+                data = None
+            if isinstance(data, dict):
+                # v6+: importers.<dir>.<section>.<name>.version; older: top-level sections
+                importers = data.get("importers")
+                scopes = importers if isinstance(importers, dict) else {".": data}
+                for importer, scope in scopes.items():
+                    if not isinstance(scope, dict):
+                        continue
+                    prefix = "" if importer == "." else f"{importer}/"
+                    if prefix:
+                        installs.setdefault(importer, "")
+                    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+                        deps = scope.get(section)
+                        if not isinstance(deps, dict):
+                            continue
+                        for name, entry in deps.items():
+                            version = entry.get("version") if isinstance(entry, dict) else entry
+                            # "4.13.21(typescript@5.4.5)" carries peer info; "link:../x" is a workspace link
+                            if isinstance(version, str) and version[:1].isdigit():
+                                installs.setdefault(f"{prefix}node_modules/{name}", version.split("(", 1)[0])
+        return installs
+
+    def _read_npm_lockfiles(self, root: Path, declared_in: dict[str, str]) -> None:
+        """Record the exact version each npm dependency is installed at.
+
+        A manifest declares a range (``^4.12.34``); the lockfile pins what actually
+        runs (``4.13.21``). Advisories must be checked against the pinned version —
+        checking the bottom of the range reports vulnerabilities that were patched
+        in the version in use. ``yarn.lock`` is not read.
+
+        *declared_in* maps a package to the directory of the manifest declaring it
+        ("." = repo root). The lockfile consulted is the one that governs that
+        manifest: its own directory's, or the root's when the root lockfile lists
+        the directory as a workspace member (then the member's own install wins
+        over the hoisted one, which can be a different major pulled in by an
+        unrelated dependency). A nested package with neither is left unresolved —
+        the root's hoisted copy says nothing about what it installs.
+        """
+        locks: dict[str, dict[str, str]] = {}
+
+        def lock_in(rel_dir: str) -> dict[str, str]:
+            if rel_dir not in locks:
+                locks[rel_dir] = self._load_npm_lock(root / rel_dir)
+            return locks[rel_dir]
+
+        root_lock = lock_in(".")
+        for name, decl_dir in declared_in.items():
+            version: str | None = None
+            if decl_dir == ".":
+                version = root_lock.get(f"node_modules/{name}")
+            else:
+                own_lock = lock_in(decl_dir)
+                if own_lock:
+                    version = own_lock.get(f"node_modules/{name}")
+                elif decl_dir in root_lock:
+                    version = root_lock.get(f"{decl_dir}/node_modules/{name}") or root_lock.get(f"node_modules/{name}")
+            if version:
+                self._dependency_resolved_versions[name] = version
+
     def _extract_dependency_versions(self, repo_path: str) -> None:
         """Extract dependency version strings from manifest files.
 
@@ -2368,20 +2784,34 @@ class IngestionPipeline:
         """
         root = Path(repo_path)
 
-        # package.json (JS/TS)
-        pkg_json = root / "package.json"
-        if pkg_json.is_file():
+        # package.json (JS/TS): the root manifest first, then every workspace
+        # package's own manifest (apps/*, packages/*). The root wins on a clash; a
+        # dependency declared only by a workspace package still gets a version.
+        manifests = [root / "package.json"]
+        declared_in: dict[str, str] = {}  # package -> dir of the manifest that declares it ("." = root)
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in settings.excluded_dirs)
+            if "package.json" in filenames and Path(dirpath) != root:
+                manifests.append(Path(dirpath) / "package.json")
+        for pkg_json in manifests:
+            if not pkg_json.is_file():
+                continue
             try:
                 data = json.loads(read_text_file(pkg_json))
-                for section in ("dependencies", "devDependencies", "peerDependencies"):
-                    deps = data.get(section, {})
-                    if isinstance(deps, dict):
-                        for name, version in deps.items():
-                            if isinstance(version, str):
-                                self._dependency_versions[name] = version
-                                self._dependency_ecosystems[name] = "npm"
             except (json.JSONDecodeError, OSError):
-                pass
+                continue
+            if not isinstance(data, dict):
+                continue
+            for section in ("dependencies", "devDependencies", "peerDependencies"):
+                deps = data.get(section, {})
+                if isinstance(deps, dict):
+                    for name, version in deps.items():
+                        if isinstance(version, str) and name not in self._dependency_versions:
+                            self._dependency_versions[name] = version
+                            self._dependency_ecosystems[name] = "npm"
+                            declared_in[name] = pkg_json.parent.relative_to(root).as_posix()
+
+        self._read_npm_lockfiles(root, declared_in)
 
         # requirements.txt (Python)
         for req_file in ("requirements.txt", "requirements-dev.txt", "requirements_dev.txt"):
@@ -3134,7 +3564,19 @@ class IngestionPipeline:
         return None
 
     # Labels that carry a file_path property (kept in sync with node builders).
-    _FILE_PATH_LABELS = ("Function", "Class", "Route", "TestCase", "Import", "DocumentSection", "Model")
+    # Every label _build_file_graph creates for a file. A label missing here is
+    # never deleted on update, so each edit would add another copy of its nodes.
+    _FILE_PATH_LABELS = (
+        "Function",
+        "Class",
+        "TypeField",
+        "Variable",
+        "Route",
+        "TestCase",
+        "Import",
+        "DocumentSection",
+        "Model",
+    )
 
     def _delete_file_nodes(self, file_path: str) -> None:
         """Remove all nodes associated with a file (incremental update path).

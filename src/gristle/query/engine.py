@@ -1309,6 +1309,8 @@ class QueryEngine:
                 OPTIONAL MATCH (r)-[:HANDLES]->(f:Function)
                 RETURN r.method AS method,
                        r.path AS path,
+                       coalesce(r.full_path, r.path) AS full_path,
+                       r.has_auth AS has_auth,
                        r.handler_name AS handler,
                        r.file_path AS file_path,
                        r.line AS line,
@@ -1325,6 +1327,8 @@ class QueryEngine:
                 OPTIONAL MATCH (r)-[:HANDLES]->(f:Function)
                 RETURN r.method AS method,
                        r.path AS path,
+                       coalesce(r.full_path, r.path) AS full_path,
+                       r.has_auth AS has_auth,
                        r.handler_name AS handler,
                        r.file_path AS file_path,
                        r.line AS line,
@@ -3359,7 +3363,9 @@ class QueryEngine:
         Uses heuristics: checks for common auth-related decorator names
         and middleware presence. Routes without any auth indicator are flagged.
         """
-        # A route counts as authenticated if it has an auth decorator/middleware,
+        # A route counts as authenticated if ingestion marked it so (r.has_auth:
+        # route/app-level auth middleware, including auth inherited from the router
+        # it is mounted on), if it has an auth decorator/middleware,
         # OR its handler body calls an auth/session helper (fn.calls_auth — e.g.
         # Next.js inline `auth()`), OR a function it calls (<=2 hops) does.
         result = self.graph.execute(
@@ -3370,6 +3376,8 @@ class QueryEngine:
             WHERE coalesce(ac.calls_auth, false) = true OR toLower(ac.name) CONTAINS 'auth'
             WITH r, fn, file, count(ac) AS auth_callees
             WHERE size(r.middleware) = 0
+              AND coalesce(r.has_auth, false) = false
+              AND coalesce(file.is_test_file, false) = false
               AND coalesce(fn.calls_auth, false) = false
               AND auth_callees = 0
               AND NOT ANY(d IN fn.decorators WHERE
@@ -3380,6 +3388,7 @@ class QueryEngine:
                 d CONTAINS 'verify')
             RETURN r.method AS method,
                    r.path AS path,
+                   coalesce(r.full_path, r.path) AS full_path,
                    fn.name AS handler,
                    fn.qualified_name AS qualified_name,
                    fn.decorators AS decorators,
@@ -3392,6 +3401,7 @@ class QueryEngine:
             {
                 "method": r["method"],
                 "path": r["path"],
+                "full_path": r.get("full_path") or r["path"],
                 "handler": r["handler"],
                 "qualified_name": r["qualified_name"],
                 "decorators": r["decorators"],

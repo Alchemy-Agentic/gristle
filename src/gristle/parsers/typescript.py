@@ -15,6 +15,8 @@ from gristle.models import (
     ParsedFunction,
     ParsedImport,
     ParsedRoute,
+    ParsedRouterAuthUse,
+    ParsedRouterMount,
     ParsedTestCase,
     ParsedTypeField,
     ParsedVariable,
@@ -53,6 +55,13 @@ _NEXTJS_PAGE_RE = re.compile(r"(?:^|/)(?:app|pages)/.*?(?:page|route|layout|load
 
 # Route method patterns for Express/Hono/Fastify etc.
 _ROUTE_METHODS = frozenset({"get", "post", "put", "delete", "patch", "all", "options", "head"})
+# Conventional names for a router/app object; variables assigned from a framework
+# constructor are detected per file on top of these.
+_ROUTER_OBJECT_NAMES = frozenset({"app", "router", "server", "route", "api", "blueprint"})
+# Middleware that loads a session if the request has one and never rejects a request
+# without it. Its name carries an auth keyword ("session", "passport"), but
+# `app.use(session(...))` or `app.use(passport.initialize())` authenticates nothing.
+SESSION_LOADERS = frozenset({"session", "cookiesession", "expresssession", "passport.initialize", "passport.session"})
 
 # Supabase edge function path pattern: supabase/functions/<name>/index.ts
 _SUPABASE_FUNC_RE = re.compile(r"(?:^|/)supabase/functions/([^/]+)/index\.[tj]sx?$")
@@ -163,7 +172,7 @@ class TypeScriptParser(LanguageParser):
         routes = self._extract_routes(root, src, file_path)
         # Inline arrow/function route handlers become real Function nodes.
         functions.extend(self._synth_route_handlers)
-        auth_mw_paths = self._extract_auth_middleware_paths(root, src)
+        auth_mw_paths, router_auth_uses, router_mounts = self._extract_router_wiring(root, src)
         # Extract test cases (describe/it/test blocks) from test files
         test_cases = self._extract_test_cases(root, src, file_path) if is_test_file else []
 
@@ -191,7 +200,9 @@ class TypeScriptParser(LanguageParser):
             for cls in classes:
                 all_funcs.extend(cls.methods)
             for func in all_funcs:
-                func.security_findings = detect_unsafe_calls(func.calls) + detect_llm_output_risks(func.calls)
+                func.security_findings = detect_unsafe_calls(
+                    func.calls, "typescript", content
+                ) + detect_llm_output_risks(func.calls)
             for finding in file_security:
                 tag = f"{finding.category}:{finding.detail}"
                 for func in all_funcs:
@@ -217,6 +228,8 @@ class TypeScriptParser(LanguageParser):
             env_var_refs=env_var_refs,
             security_findings=file_security,
             auth_middleware_paths=auth_mw_paths,
+            router_mounts=router_mounts,
+            router_auth_uses=router_auth_uses,
             react_directive=self._detect_react_directive(root, src),
         )
 
@@ -1049,13 +1062,17 @@ class TypeScriptParser(LanguageParser):
                     if value:
                         for cls in value.split():
                             self._classify_arbitrary(cls, colors, dims)
-                elif attr == "style" and len(named) >= 2 and named[1].type == "jsx_expression":
-                    # Only an inline OBJECT literal (`style={{...}}`) is drift — a `style={var}`
-                    # passthrough or `style={theme.card}` token ref is not.
-                    if any(ch.type == "object" for ch in named[1].named_children):
-                        inline[0] += 1
-                        found = self._COLOR_LIT_RE.findall(self._text(named[1], src))
-                        colors.extend(c for c in found if "var(" not in c)  # var() is a token ref
+                # Only an inline OBJECT literal (`style={{...}}`) is drift — a `style={var}`
+                # passthrough or `style={theme.card}` token ref is not.
+                elif (
+                    attr == "style"
+                    and len(named) >= 2
+                    and named[1].type == "jsx_expression"
+                    and any(ch.type == "object" for ch in named[1].named_children)
+                ):
+                    inline[0] += 1
+                    found = self._COLOR_LIT_RE.findall(self._text(named[1], src))
+                    colors.extend(c for c in found if "var(" not in c)  # var() is a token ref
         for child in node.children:
             self._walk_style_drift(child, src, colors, dims, inline)
 
@@ -1998,9 +2015,8 @@ class TypeScriptParser(LanguageParser):
                 name = member.child_by_field_name("name")
                 if name is not None and self._text(name, src) == key:
                     return member
-            elif member.type == "shorthand_property_identifier":
-                if self._text(member, src) == key:
-                    return member
+            elif member.type == "shorthand_property_identifier" and self._text(member, src) == key:
+                return member
         return None
 
     def _object_key_text(self, key: Node, src: bytes) -> str | None:
@@ -2250,19 +2266,68 @@ class TypeScriptParser(LanguageParser):
         }
     )
 
-    def _extract_auth_middleware_paths(self, root: Node, src: bytes) -> list[str]:
-        """Extract path patterns guarded by auth middleware via .use() calls.
-
-        Detects patterns like:
-        - ``app.use('/api/admin/*', clerkAuth)``
-        - ``v1.use('*', unkeyVerify, appConfigLoader)``
-        - ``admin.use('*', adminAuth)``
-
-        Returns list of path patterns (e.g. ``['/api/admin/*', '*']``).
-        """
-        router_objects = {"app", "router", "server", "route", "api", "blueprint"}
+    def _router_receiver(self, func_node: Node, src: bytes) -> str | None:
+        """Lower-cased base name of a call's receiver when it is a router/app object
+        (not ``req.query`` / ``c.req``), else None."""
+        obj = func_node.child_by_field_name("object")
+        if not obj:
+            return None
+        obj_text = self._text(obj, src).lower()
+        obj_base = obj_text.split(".")[-1] if "." in obj_text else obj_text
         dynamic: set[str] = getattr(self, "_dynamic_router_names", set())
+        if obj_base in _ROUTER_OBJECT_NAMES or obj_base in dynamic:
+            return obj_base
+        return None
+
+    def _middleware_names(self, node: Node, src: bytes) -> list[str]:
+        """Names a ``.use()`` argument refers to, for the auth-keyword check.
+
+        A bare reference gives its own name. A factory call (``requireAuth()``,
+        ``every(verifyKey, loadApp)``) gives the factory and its identifier
+        arguments. An inline ``(c, next) => ...`` gives every function it calls, so
+        a wrapper that picks between two auth middlewares is still seen as auth.
+        """
+        name = self._resolve_call_name(node, src)
+        if name:
+            return [name]
+        names: list[str] = []
+        if node.type == "call_expression":
+            func = node.child_by_field_name("function")
+            fn_name = self._resolve_call_name(func, src) if func else None
+            if fn_name:
+                names.append(fn_name)
+            args = node.child_by_field_name("arguments")
+            for arg in args.children if args else []:
+                arg_name = self._resolve_call_name(arg, src)
+                if arg_name:
+                    names.append(arg_name)
+        elif node.type in ("arrow_function", "function_expression", "function"):
+            for inner in self._iter_descendants(node):
+                if inner.type == "call_expression":
+                    func = inner.child_by_field_name("function")
+                    fn_name = self._resolve_call_name(func, src) if func else None
+                    if fn_name:
+                        names.append(fn_name)
+        return names
+
+    def _extract_router_wiring(
+        self, root: Node, src: bytes
+    ) -> tuple[list[str], list[ParsedRouterAuthUse], list[ParsedRouterMount]]:
+        """Extract how routers are guarded and nested in this file.
+
+        Detects:
+        - auth middleware: ``app.use('/api/admin/*', clerkAuth)``,
+          ``v1.use('*', unkeyVerify, appConfigLoader)``, ``app.use(requireAuth())``
+        - sub-router mounts: ``v1.route('/chat', chat)``, ``admin.route('/', makeRoutes())``
+
+        Returns ``(auth path patterns, auth uses, mounts)``. The patterns feed the
+        same-file check; the uses and mounts (which carry the router variable and
+        line) let the pipeline carry a parent's auth and URL prefix down to routes
+        registered on a mounted router in another file.
+        """
         paths: list[str] = []
+        uses: list[ParsedRouterAuthUse] = []
+        mounts: list[ParsedRouterMount] = []
 
         for node in self._iter_descendants(root):
             if node.type != "call_expression":
@@ -2270,143 +2335,185 @@ class TypeScriptParser(LanguageParser):
             func_node = node.child_by_field_name("function")
             if not func_node or func_node.type != "member_expression":
                 continue
-
-            # Must be .use() method
             prop = func_node.child_by_field_name("property")
-            if not prop or self._text(prop, src) != "use":
+            prop_name = self._text(prop, src) if prop else ""
+            if prop_name not in ("use", "route"):
                 continue
-
-            # Object must be a router-like variable
-            obj = func_node.child_by_field_name("object")
-            if not obj:
+            router = self._router_receiver(func_node, src)
+            if router is None:
                 continue
-            obj_text = self._text(obj, src).lower()
-            obj_base = obj_text.split(".")[-1] if "." in obj_text else obj_text
-            if obj_base not in router_objects and obj_base not in dynamic:
-                continue
-
             args = node.child_by_field_name("arguments")
             if not args:
                 continue
+            arg_nodes = [c for c in args.children if c.type not in (",", "(", ")", "comment")]
+            line = node.start_point[0] + 1
 
-            # Parse arguments: first string is path, rest are middleware names
-            path_pattern: str | None = None
-            mw_names: list[str] = []
-
-            for child in args.children:
-                if child.type in (",", "(", ")"):
+            if prop_name == "route":
+                # parent.route('/prefix', child) or parent.route('/prefix', makeChild())
+                if len(arg_nodes) != 2 or arg_nodes[0].type not in ("string", "template_string"):
                     continue
-                if path_pattern is None and child.type in ("string", "template_string"):
-                    path_pattern = self._text(child, src).strip("'\"`")
-                else:
-                    name = self._resolve_call_name(child, src)
-                    if name:
-                        mw_names.append(name)
-
-            if not path_pattern or not mw_names:
+                target: Node | None = arg_nodes[1]
+                is_call = False
+                if target is not None and target.type == "call_expression":
+                    target = target.child_by_field_name("function")
+                    is_call = True
+                if target is None or target.type != "identifier":
+                    continue
+                mounts.append(
+                    ParsedRouterMount(
+                        parent=router,
+                        prefix=self._text(arg_nodes[0], src).strip("'\"`"),
+                        child=self._text(target, src),
+                        child_is_call=is_call,
+                        line=line,
+                    )
+                )
                 continue
 
-            # Check if any middleware name contains auth keywords
-            for mw in mw_names:
-                mw_lower = mw.lower()
-                if any(kw in mw_lower for kw in self._AUTH_MW_KEYWORDS):
-                    paths.append(path_pattern)
-                    break
+            # .use([pattern], ...middleware) — no pattern means every path
+            path_pattern = "*"
+            mw_nodes = arg_nodes
+            if arg_nodes and arg_nodes[0].type in ("string", "template_string"):
+                path_pattern = self._text(arg_nodes[0], src).strip("'\"`")
+                mw_nodes = arg_nodes[1:]
+            mw_names = [
+                name
+                for mw in mw_nodes
+                for name in self._middleware_names(mw, src)
+                if name.lower() not in SESSION_LOADERS
+            ]
+            if any(kw in mw.lower() for mw in mw_names for kw in self._AUTH_MW_KEYWORDS):
+                paths.append(path_pattern)
+                uses.append(ParsedRouterAuthUse(router=router, pattern=path_pattern, line=line))
 
-        return paths
+        return paths, uses, mounts
 
     def _detect_router_variables(self, root: Node, src: bytes) -> set[str]:
         """Detect variable names assigned from router/app framework constructors.
 
         Scans for patterns like:
         - ``const health = new Hono<AppEnv>()``
+        - ``export const admin = new Hono()``  (an exported declaration)
+        - ``const routes = new Hono()`` inside a factory function
+        - ``const docs = new OpenAPIHono()``
         - ``const api = express()``
-        - ``const app = new Fastify()``
+
+        Declarations are found at any depth: a router is as often built inside a
+        ``function makeRoutes() { ... }`` factory or behind ``export`` as at the top
+        level. Also records ``const x = createRoute({...})`` definitions in
+        ``self._openapi_route_defs`` for ``router.openapi(x, handler)``.
         """
-        router_constructors = {"hono", "express", "fastify", "koa", "router"}
+        router_constructors = {"hono", "openapihono", "express", "fastify", "koa", "router"}
         names: set[str] = set()
+        self._openapi_route_defs: dict[str, Node] = {}
 
-        for node in root.children:
-            # const/let/var declarations
-            if node.type in ("lexical_declaration", "variable_declaration"):
-                for decl in node.children:
-                    if decl.type != "variable_declarator":
+        for decl in self._iter_descendants(root):
+            if decl.type != "variable_declarator":
+                continue
+            name_node = decl.child_by_field_name("name")
+            value_node = decl.child_by_field_name("value")
+            if not name_node or not value_node or name_node.type != "identifier":
+                continue
+
+            # new Hono(), new Fastify(), etc.
+            if value_node.type == "new_expression":
+                constructor = value_node.child_by_field_name("constructor")
+                if constructor:
+                    ctor_text = self._text(constructor, src).split("<")[0].lower()
+                    if ctor_text in router_constructors:
+                        names.add(self._text(name_node, src).lower())
+
+            # express(), Router(), createRoute({...}), etc.
+            elif value_node.type == "call_expression":
+                func = value_node.child_by_field_name("function")
+                if func:
+                    if self._text(func, src) == "createRoute":
+                        self._openapi_route_defs[self._text(name_node, src)] = value_node
                         continue
-                    name_node = decl.child_by_field_name("name")
-                    value_node = decl.child_by_field_name("value")
-                    if not name_node or not value_node:
-                        continue
-
-                    # Check for new Hono(), new Fastify(), etc.
-                    if value_node.type == "new_expression":
-                        constructor = value_node.child_by_field_name("constructor")
-                        if constructor:
-                            ctor_text = self._text(constructor, src).split("<")[0].lower()
-                            if ctor_text in router_constructors:
-                                names.add(self._text(name_node, src).lower())
-
-                    # Check for express(), Router(), etc.
-                    elif value_node.type == "call_expression":
-                        func = value_node.child_by_field_name("function")
-                        if func:
-                            func_text = self._text(func, src).split(".")[0].lower()
-                            if func_text in router_constructors:
-                                names.add(self._text(name_node, src).lower())
+                    func_text = self._text(func, src).split(".")[0].lower()
+                    if func_text in router_constructors:
+                        names.add(self._text(name_node, src).lower())
 
         return names
 
+    def _openapi_route_spec(self, node: Node, src: bytes) -> tuple[str, str] | None:
+        """``(method, path)`` of a ``createRoute({ method, path, ... })`` definition
+        (@hono/zod-openapi), given the call itself or an identifier bound to one."""
+        if node.type == "identifier":
+            bound = getattr(self, "_openapi_route_defs", {}).get(self._text(node, src))
+            if bound is None:
+                return None
+            node = bound
+        if node.type != "call_expression":
+            return None
+        func = node.child_by_field_name("function")
+        if not func or self._text(func, src) != "createRoute":
+            return None
+        args = node.child_by_field_name("arguments")
+        spec = next((c for c in args.children if c.type == "object"), None) if args else None
+        if spec is None:
+            return None
+        method: str | None = None
+        path: str | None = None
+        for pair in spec.children:
+            if pair.type != "pair":
+                continue
+            key = pair.child_by_field_name("key")
+            value = pair.child_by_field_name("value")
+            if not key or not value or value.type not in ("string", "template_string"):
+                continue
+            key_text = self._text(key, src).strip("'\"")
+            value_text = self._text(value, src).strip("'\"`")
+            if key_text == "method":
+                method = value_text.lower()
+            elif key_text == "path":
+                path = value_text
+        if method in _ROUTE_METHODS and path and path.startswith("/"):
+            return method, path
+        return None
+
     def _try_parse_route_call(self, node: Node, src: bytes, file_path: str) -> ParsedRoute | None:
-        """Try to parse a call like router.get('/users', handler)."""
+        """Try to parse a call like ``router.get('/users', handler)`` or
+        ``router.openapi(createRoute({ method: 'get', path: '/users' }), handler)``."""
         func_node = node.child_by_field_name("function")
         if not func_node or func_node.type != "member_expression":
             return None
 
-        # Check the object looks like a router/app (not req.query, c.req, etc.)
-        obj = func_node.child_by_field_name("object")
-        if not obj:
-            return None
-        obj_text = self._text(obj, src).lower()
         # Only match router-like objects, not request/response objects
-        router_objects = {"app", "router", "server", "route", "api", "blueprint"}
-        # Include dynamically detected router variables (e.g. const chat = new Hono())
-        dynamic: set[str] = getattr(self, "_dynamic_router_names", set())
-        obj_base = obj_text.split(".")[-1] if "." in obj_text else obj_text
-        if obj_base not in router_objects and obj_base not in dynamic:
+        router = self._router_receiver(func_node, src)
+        if router is None:
             return None
 
         prop = func_node.child_by_field_name("property")
         if not prop:
             return None
-
         method_name = self._text(prop, src).lower()
-        if method_name not in _ROUTE_METHODS:
+        if method_name not in _ROUTE_METHODS and method_name != "openapi":
             return None
 
         args = node.child_by_field_name("arguments")
         if not args:
             return None
+        arg_nodes = [c for c in args.children if c.type not in (",", "(", ")")]
+        if not arg_nodes:
+            return None
 
-        # First argument should be the route path (string starting with /)
-        path_arg = None
-        middleware: list[str] = []
-        callback_nodes: list[Node] = []
-        arg_index = 0
-
-        for child in args.children:
-            if child.type in (",", "(", ")"):
-                continue
-            if arg_index == 0:
-                # Route path — must be a string starting with /
-                if child.type in ("string", "template_string"):
-                    val = self._text(child, src).strip("'\"`")
-                    if val.startswith("/"):
-                        path_arg = val
-            else:
-                callback_nodes.append(child)
-            arg_index += 1
-
+        path_arg: str | None = None
+        if method_name == "openapi":
+            spec = self._openapi_route_spec(arg_nodes[0], src)
+            if spec is None:
+                return None
+            method_name, path_arg = spec
+        elif arg_nodes[0].type in ("string", "template_string"):
+            # Route path — must be a string starting with /
+            val = self._text(arg_nodes[0], src).strip("'\"`")
+            if val.startswith("/"):
+                path_arg = val
         if not path_arg:
             return None
+
+        middleware: list[str] = []
+        callback_nodes = arg_nodes[1:]
 
         # The last callback argument is the route handler; earlier callbacks are
         # middleware. An inline arrow/function handler is synthesized into a
@@ -2433,6 +2540,7 @@ class TypeScriptParser(LanguageParser):
             line=node.start_point[0] + 1,
             end_line=node.end_point[0] + 1,
             middleware=middleware,
+            router=router,
         )
 
     def _synthesize_arrow_handler(
@@ -2768,6 +2876,7 @@ class JavaScriptParser(LanguageParser):
         # `functions` (becoming Function nodes) before the security scan below.
         routes = self._ts_parser._extract_routes(root, src, file_path)
         functions.extend(self._ts_parser._synth_route_handlers)
+        auth_mw_paths, router_auth_uses, router_mounts = self._ts_parser._extract_router_wiring(root, src)
 
         file_security = (
             detect_hardcoded_secrets(content, "javascript") + detect_sql_injection(content, "javascript")
@@ -2780,7 +2889,9 @@ class JavaScriptParser(LanguageParser):
             for cls in classes:
                 all_funcs.extend(cls.methods)
             for func in all_funcs:
-                func.security_findings = detect_unsafe_calls(func.calls) + detect_llm_output_risks(func.calls)
+                func.security_findings = detect_unsafe_calls(
+                    func.calls, "typescript", content
+                ) + detect_llm_output_risks(func.calls)
             for finding in file_security:
                 tag = f"{finding.category}:{finding.detail}"
                 for func in all_funcs:
@@ -2805,6 +2916,9 @@ class JavaScriptParser(LanguageParser):
             todos=self._ts_parser._extract_todos(root, src),
             env_var_refs=env_var_refs,
             security_findings=file_security,
+            auth_middleware_paths=auth_mw_paths,
+            router_mounts=router_mounts,
+            router_auth_uses=router_auth_uses,
             react_directive=self._ts_parser._detect_react_directive(root, src),
         )
 

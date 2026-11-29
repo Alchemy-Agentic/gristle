@@ -6,7 +6,15 @@ from unittest.mock import MagicMock
 
 from gristle.ingestion.batch import BatchCollector
 from gristle.ingestion.pipeline import IngestionPipeline, IngestionResult
-from gristle.models import ParsedClass, ParsedFile, ParsedFunction, ParsedImport, ParsedTestCase, ParsedVariable
+from gristle.models import (
+    ParsedClass,
+    ParsedFile,
+    ParsedFunction,
+    ParsedImport,
+    ParsedTestCase,
+    ParsedVariable,
+    resolution_confidence,
+)
 
 
 def _make_graph_mock() -> MagicMock:
@@ -2911,3 +2919,240 @@ class TestRenderResolution:
         assert "class::src/Panel.tsx::Panel" not in pipeline._renderable_class_ids
         page = _make_func("App", "src/App.tsx", renders=["Panel"])
         assert pipeline._find_render_target("Panel", page, _make_file("src/App.tsx", functions=[page])) is None
+
+
+class TestNameOnlyFallbackPrecision:
+    """The two name-only fallbacks (bare unique name, and obj.method() matched on
+    the method name) must not bind calls that plainly leave the repo. Measured on a
+    real Hono app, these guesses produced ~15% of all CALLS edges, nearly all wrong:
+    `JSON.parse` -> a local `parse`, `items.join` -> `RoomService.join`."""
+
+    @staticmethod
+    def _room_service() -> ParsedFile:
+        join = _make_func("join", "src/room.ts", qualified_name="src/room.ts::RoomService.join")
+        save = _make_func("saveReceipt", "src/room.ts", qualified_name="src/room.ts::RoomService.saveReceipt")
+        return _make_file("src/room.ts", classes=[_make_class("RoomService", "src/room.ts", methods=[join, save])])
+
+    def _resolve(self, call: str, files: list[ParsedFile], imports: list[ParsedImport] | None = None):
+        caller = _make_func("handler", "src/api.ts", calls=[call])
+        api = _make_file("src/api.ts", functions=[caller], imports=imports or [])
+        return _setup_pipeline([*files, api])._find_callee(call, caller, api)
+
+    def test_builtin_method_on_unknown_receiver_is_not_bound(self):
+        assert self._resolve("items.join", [self._room_service()]) is None
+
+    def test_runtime_global_receiver_is_not_bound(self):
+        receipts = _make_func("saveReceipt", "src/room.ts", qualified_name="src/room.ts::RoomService.saveReceipt")
+        room = _make_file("src/room.ts", classes=[_make_class("RoomService", "src/room.ts", methods=[receipts])])
+        assert self._resolve("console.saveReceipt", [room]) is None
+
+    def test_receiver_imported_from_a_package_is_not_bound(self):
+        imp = _make_import("some-sdk", imported_names=["sdk"], is_relative=False)
+        assert self._resolve("sdk.saveReceipt", [self._room_service()], [imp]) is None
+
+    def test_method_call_never_binds_a_top_level_function(self):
+        """`c.req.lookup()` cannot be a call to a lone module function `lookup`."""
+        lookup = _make_func("lookup", "src/util.ts")
+        assert self._resolve("c.req.lookup", [_make_file("src/util.ts", functions=[lookup])]) is None
+
+    def test_unknown_receiver_still_binds_a_unique_method_as_low_confidence(self):
+        result = self._resolve("room.saveReceipt", [self._room_service()])
+        assert result == ("func::src/room.ts::RoomService.saveReceipt", "method_name")
+        assert resolution_confidence("method_name") == "low"
+
+    def test_bare_call_never_binds_a_class_method(self):
+        assert self._resolve("saveReceipt", [self._room_service()]) is None
+
+    def test_bare_name_imported_from_a_package_is_not_bound(self):
+        """`import { encode } from 'some-codec'` is not the repo's lone `encode`."""
+        encode = _make_func("encode", "src/ndjson.ts")
+        imp = _make_import("some-codec", imported_names=["encode"], is_relative=False)
+        assert self._resolve("encode", [_make_file("src/ndjson.ts", functions=[encode])], [imp]) is None
+
+    def test_production_code_is_not_bound_to_a_test_file_helper(self):
+        helper = _make_func("parseManifest", "src/__tests__/manifest.test.ts")
+        test_file = _make_file("src/__tests__/manifest.test.ts", functions=[helper], is_test_file=True)
+        assert self._resolve("parseManifest", [test_file]) is None
+
+    def test_aliased_import_receiver_resolves_strongly(self):
+        """`import { db as database } from './db'` -> `database.run()` is a real,
+        import-backed edge (not a name-only guess)."""
+        run = _make_func("run", "src/db.ts", is_exported=True)
+        imp = _make_import("./db", imported_names=["db"], aliases={"db": "database"})
+        result = self._resolve("database.run", [_make_file("src/db.ts", functions=[run])], [imp])
+        assert result == ("func::src/db.ts::run", "dotted")
+
+
+class TestInstalledDependencyVersions:
+    """Advisories are checked against what is installed (the lockfile), and a
+    dependency declared only by a workspace package still gets a version."""
+
+    @staticmethod
+    def _pipeline(tmp_path) -> IngestionPipeline:
+        pipeline = IngestionPipeline(graph=_make_graph_mock())
+        pipeline._extract_dependency_versions(str(tmp_path))
+        return pipeline
+
+    def test_package_lock_pins_the_resolved_version(self, tmp_path):
+        import json
+
+        (tmp_path / "package.json").write_text(
+            json.dumps({"dependencies": {"hono": "^4.12.34", "@scope/pkg": "^2.0.0"}})
+        )
+        (tmp_path / "package-lock.json").write_text(
+            json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"name": "app"},
+                        "node_modules/hono": {"version": "4.13.21"},
+                        "node_modules/@scope/pkg": {"version": "2.0.1"},
+                        "node_modules/a/node_modules/hono": {"version": "3.0.0"},
+                        "node_modules/not-declared-anywhere": {"version": "9.9.9"},
+                    },
+                }
+            )
+        )
+        pipeline = self._pipeline(tmp_path)
+        assert pipeline._dependency_versions["hono"] == "^4.12.34"
+        assert pipeline._dependency_resolved_versions == {"hono": "4.13.21", "@scope/pkg": "2.0.1"}
+
+    def test_workspace_member_prefers_its_own_install_over_the_hoisted_one(self, tmp_path):
+        import json
+
+        (tmp_path / "package.json").write_text(json.dumps({"workspaces": ["apps/*"]}))
+        web = tmp_path / "apps" / "web"
+        web.mkdir(parents=True)
+        (web / "package.json").write_text(json.dumps({"devDependencies": {"vite": "^6.3.0", "left-pad": "^1.0.0"}}))
+        (tmp_path / "package-lock.json").write_text(
+            json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"name": "app", "workspaces": ["apps/*"]},
+                        "apps/web": {"name": "web", "version": "0.0.0"},
+                        # Hoisted by an unrelated dependency; the member installs its own.
+                        "node_modules/vite": {"version": "7.3.8"},
+                        "apps/web/node_modules/vite": {"version": "6.3.5"},
+                        "node_modules/left-pad": {"version": "1.3.0"},
+                    },
+                }
+            )
+        )
+        assert self._pipeline(tmp_path)._dependency_resolved_versions == {"vite": "6.3.5", "left-pad": "1.3.0"}
+
+    def test_nested_package_uses_its_own_lockfile_not_the_roots(self, tmp_path):
+        """A nested package that is NOT a workspace member of the root lock is
+        governed by its own lockfile; without one it stays unresolved rather than
+        borrowing the root's unrelated copy."""
+        import json
+
+        (tmp_path / "package.json").write_text(json.dumps({"devDependencies": {"vitest": "^3.2.4"}}))
+        (tmp_path / "package-lock.json").write_text(
+            json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"name": "api"},
+                        "node_modules/vitest": {"version": "3.2.7"},
+                        "node_modules/vite": {"version": "7.3.8"},
+                        "node_modules/react": {"version": "19.0.0"},
+                    },
+                }
+            )
+        )
+        console = tmp_path / "apps" / "console"
+        console.mkdir(parents=True)
+        (console / "package.json").write_text(json.dumps({"dependencies": {"vite": "^6.3.0"}}))
+        (console / "package-lock.json").write_text(
+            json.dumps({"lockfileVersion": 3, "packages": {"": {}, "node_modules/vite": {"version": "6.4.6"}}})
+        )
+        example = tmp_path / "examples" / "basic"
+        example.mkdir(parents=True)
+        (example / "package.json").write_text(json.dumps({"dependencies": {"react": "^18.3.1"}}))
+
+        assert self._pipeline(tmp_path)._dependency_resolved_versions == {"vitest": "3.2.7", "vite": "6.4.6"}
+
+    def test_pnpm_lock_pins_the_resolved_version(self, tmp_path):
+        import json
+
+        (tmp_path / "package.json").write_text(
+            json.dumps({"dependencies": {"hono": "^4.12.34", "react-dom": "^18.3.1", "@acme/ui": "workspace:*"}})
+        )
+        (tmp_path / "pnpm-lock.yaml").write_text(
+            "lockfileVersion: '9.0'\n"
+            "importers:\n"
+            "  .:\n"
+            "    dependencies:\n"
+            "      hono:\n"
+            "        specifier: ^4.12.34\n"
+            "        version: 4.13.21\n"
+            "      react-dom:\n"
+            "        specifier: ^18.3.1\n"
+            "        version: 18.3.1(react@18.3.1)\n"
+            "      '@acme/ui':\n"
+            "        specifier: workspace:*\n"
+            "        version: link:packages/ui\n"
+        )
+        assert self._pipeline(tmp_path)._dependency_resolved_versions == {"hono": "4.13.21", "react-dom": "18.3.1"}
+
+    def test_workspace_package_manifests_are_read_and_root_wins(self, tmp_path):
+        import json
+
+        (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"zod": "^4.0.0"}}))
+        console = tmp_path / "apps" / "console"
+        console.mkdir(parents=True)
+        (console / "package.json").write_text(json.dumps({"dependencies": {"react": "^18.3.1", "zod": "^3.0.0"}}))
+        ignored = tmp_path / "node_modules" / "left-pad"
+        ignored.mkdir(parents=True)
+        (ignored / "package.json").write_text(json.dumps({"dependencies": {"should-not-appear": "1.0.0"}}))
+
+        versions = self._pipeline(tmp_path)._dependency_versions
+        assert versions == {"zod": "^4.0.0", "react": "^18.3.1"}
+
+
+class TestIncomingEdgeRestore:
+    """update_file puts back the edges other files hold into the updated file.
+    (The Cypher itself is exercised against a real database in test_live_incremental.)"""
+
+    def test_edges_are_merged_back_grouped_by_type_and_property_set(self):
+        from gristle.graph.client import QueryResult
+
+        pipeline = _setup_pipeline([])
+        pipeline.graph.execute.return_value = QueryResult(records=[], summary={})
+        pipeline.graph.batch_merge_relationships.return_value = 1
+        parsed = _make_file("src/util.ts")
+        edges = [
+            {"from_id": "func::src/a.ts::f", "to_id": "func::src/util.ts::helper", "rel_type": "CALLS",
+             "props": {"resolution": "import"}},
+            {"from_id": "func::src/b.ts::g", "to_id": "func::src/util.ts::helper", "rel_type": "CALLS",
+             "props": {"resolution": "import"}},
+            {"from_id": "func::src/c.ts::h", "to_id": "func::src/util.ts::helper", "rel_type": "CALLS", "props": {}},
+            {"from_id": "file::src/a.ts", "to_id": "file::src/util.ts", "rel_type": "IMPORTS",
+             "props": {"names": ["helper"]}},
+        ]  # fmt: skip
+        result = IngestionResult(repo_id="test", repo_path="/repo")
+
+        pipeline._restore_incoming_edges(parsed, edges, result)
+
+        calls = {
+            (c.args[0], tuple(sorted(k for k in c.args[1][0] if k not in ("from_id", "to_id")))): len(c.args[1])
+            for c in pipeline.graph.batch_merge_relationships.call_args_list
+        }
+        assert calls == {("CALLS", ("resolution",)): 2, ("CALLS", ()): 1, ("IMPORTS", ("names",)): 1}
+        assert result.relationships_created == 3
+
+    def test_update_captures_before_deleting(self, tmp_path):
+        """The snapshot must be taken while the old nodes (and their edges) exist."""
+        from gristle.graph.client import QueryResult
+
+        (tmp_path / "util.ts").write_text("export function helper() { return 1; }\n")
+        pipeline = _setup_pipeline([])
+        pipeline.graph.execute.return_value = QueryResult(records=[], summary={})
+
+        pipeline.update_file(str(tmp_path), "util.ts")
+
+        statements = [c.args[0] for c in pipeline.graph.execute.call_args_list]
+        first_capture = next(i for i, q in enumerate(statements) if "properties(r) AS props" in q)
+        first_delete = next(i for i, q in enumerate(statements) if "DETACH DELETE" in q)
+        assert first_capture < first_delete

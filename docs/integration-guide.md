@@ -54,11 +54,11 @@ This clones the repo and runs full ingestion in one step.
 | `Function` | `id`, `name`, `qualified_name`, `file_path`, `start_line`, `signature`, `docstring`, `is_async`, `is_test`, `is_exported`, `is_component`, `is_entry_point`, `entry_point_reason`, `is_fixture`, `complexity`, `decorators`, `visibility`, `return_type`, `tested_by_count`, `is_callback`, `raises`, `catches`, `has_error_handling`, `hardcoded_colors`, `off_scale_values`, `inline_style_count` | Function or method (`raises`/`catches` are exception type-name lists; see `RAISES`/`CATCHES` edges for locally-defined ones. `has_error_handling` is a boolean — true if the body has a `try`/`except` or `try`/`catch`, including bare `except:`/`finally` and all JS/TS catches that name no type. `hardcoded_colors`/`off_scale_values`/`inline_style_count` are design-system **drift** — styling that bypasses the tokens, scoped to className arbitrary values + inline `style`; aggregate with `gristle_drift`) |
 | `Class` | `id`, `name`, `qualified_name`, `file_path`, `start_line`, `signature`, `docstring`, `bases`, `is_abstract`, `is_exported`, `kind`, `permission_classes` | Class, interface, type, or enum. `permission_classes` holds a DRF class-based view's `permission_classes` names (e.g. `["IsAuthenticated"]`); join `(:Route)-[:HANDLES]->(:Class)` to read a CBV route's auth posture. Empty for non-DRF classes. |
 | `Import` | `id`, `file_path`, `line`, `module_path`, `imported_names`, `is_relative`, `resolved` | Import statement |
-| `Route` | `id`, `method`, `path`, `handler_name`, `file_path`, `line`, `middleware`, `has_auth` | HTTP endpoint |
+| `Route` | `id`, `method`, `path`, `full_path`, `handler_name`, `file_path`, `line`, `middleware`, `has_auth` | HTTP endpoint. `path` is as written at the registration (`/stream`); `full_path` adds the prefixes of the routers it is mounted on (`/v1/chat/stream`) and equals `path` when no mount was resolved. `has_auth` includes auth inherited from a parent router |
 | `TestCase` | `id`, `name`, `block_type`, `file_path`, `start_line`, `parent_describe`, `parametrize_count` | Test block |
 | `Document` | `id`, `path`, `title`, `doc_type`, `line_count`, `reference_count` | Markdown file |
 | `DocumentSection` | `id`, `file_path`, `heading`, `level`, `start_line`, `end_line` | Doc section |
-| `Dependency` | `id`, `name`, `version`, `latest_version`, `is_outdated`, `vulnerability_count`, `vulnerabilities`, `checked_at` | External package |
+| `Dependency` | `id`, `name`, `version`, `resolved_version`, `latest_version`, `is_outdated`, `vulnerability_count`, `vulnerabilities`, `checked_at` | External package. `version` is the declared range (`^4.12.34`); `resolved_version` is what the lockfile installs (`4.13.21`, empty without `package-lock.json` / `pnpm-lock.yaml`). Staleness and advisories are checked against `resolved_version` when present |
 | `EnvVar` | `id`, `name`, `default_value`, `required` | Environment variable |
 | `Model` | `id`, `name`, `qualified_name`, `file_path`, `line_start`, `line_end`, `orm`, `table_name`, `is_junction`, `is_enum`, `primary_key`, `field_count`, `docstring` | Database model/table definition (Prisma, Drizzle, ORM class, Supabase generated types — `orm: "supabase"`, views carry `docstring: "Supabase view"`) |
 | `ModelField` | `id`, `name`, `field_type`, `db_type`, `is_primary_key`, `is_nullable`, `is_unique`, `is_indexed`, `has_default`, `default_value`, `is_foreign_key`, `references_model`, `references_field`, `line` | Column/field in a database model |
@@ -295,7 +295,7 @@ that into a `confidence` you can act on:
 |--------------|------------------------|-----------------|
 | `high` | `exact`, `file_scoped`, `typed_receiver` | Trust it |
 | `medium` | `import`, `dotted` | Normally right; spot-check on risky edits |
-| `low` | `same_file`, `unique_global` | Verify the call site by hand before relying on it |
+| `low` | `same_file`, `method_name`, `unique_global` | Verify the call site by hand before relying on it |
 | `unknown` | (edge has no label) | Graph ingested before `resolution` existed — re-ingest |
 
 For a transitive path, confidence is the **weakest edge on the best route** — a path is

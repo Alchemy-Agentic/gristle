@@ -6,6 +6,7 @@ import asyncio
 import functools
 import json
 import logging
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -256,6 +257,55 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
     }
 
 
+_FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}([0-9a-fA-F]{24})?")
+
+
+def _repo_storage_dir(repo_id: str) -> Path | None:
+    """The stored-clone directory for *repo_id*, or None if the id would escape
+    the storage root.
+
+    ``repo_id`` is caller-supplied and names a directory that is later deleted
+    recursively, so it must stay a direct child of the storage root: ``../x``,
+    an absolute path, or an empty id are refused.
+    """
+    root = settings.repo_storage_path.resolve()
+    candidate = (root / repo_id).resolve()
+    return candidate if candidate.parent == root else None
+
+
+def _clone_repo(clone_url: str, stored_url: str, clone_dir: str, ref: str | None) -> None:
+    """Shallow-clone *clone_url* into *clone_dir* at *ref* (branch, tag, or full commit SHA).
+
+    ``git clone --branch`` accepts only branch and tag names, so a commit SHA is
+    fetched explicitly instead. Afterwards the remote is reset to *stored_url* (the
+    URL without credentials) so an access token never stays in ``.git/config`` of
+    the clone kept on disk.
+    """
+    from git import Repo
+
+    if ref and _FULL_SHA_RE.fullmatch(ref):
+        # The remote is recorded with the credential-free URL from the start, and
+        # the token-bearing URL is passed to this one fetch only, so a failed fetch
+        # cannot leave the token in .git/config.
+        repo = Repo.init(clone_dir)
+        try:
+            repo.create_remote("origin", stored_url)
+            repo.git.fetch("--depth", "1", clone_url, ref)
+            repo.git.checkout("--detach", "FETCH_HEAD")
+        finally:
+            repo.close()
+        return
+    if ref:
+        repo = Repo.clone_from(clone_url, clone_dir, depth=1, branch=ref)
+    else:
+        repo = Repo.clone_from(clone_url, clone_dir, depth=1)
+    try:
+        if clone_url != stored_url:
+            repo.remote("origin").set_url(stored_url)
+    finally:
+        repo.close()
+
+
 @mcp.tool()
 async def gristle_ingest_github(
     repo_url: str,
@@ -274,34 +324,35 @@ async def gristle_ingest_github(
         repo_url: GitHub repository — either "owner/repo" or a full URL
                   like "https://github.com/owner/repo".
         token: Optional GitHub personal access token for private repos.
-        ref: Optional branch, tag, or commit SHA to check out.
+        ref: Optional branch, tag, or full (40-character) commit SHA to check out.
         repo_id: Optional short identifier for this repo. Defaults to a
                  hash derived from the repo URL.
     """
     import shutil
 
-    from git import Repo
-
     from gristle.graph.schema import GRAPH_SCHEMA_VERSION
 
     # Normalize repo_url to a clone-able HTTPS URL
     if repo_url.startswith(("http://", "https://")):
-        clone_url = repo_url
+        public_url = repo_url
     else:
         # "owner/repo" shorthand
-        clone_url = f"https://github.com/{repo_url}.git"
+        public_url = f"https://github.com/{repo_url}.git"
 
-    # Inject token into URL for private repos
-    if token and clone_url.startswith("https://"):
-        clone_url = clone_url.replace("https://", f"https://x-access-token:{token}@", 1)
+    # The token goes into the URL used for the clone only; public_url is what stays on disk.
+    clone_url = public_url
+    if token and public_url.startswith("https://"):
+        clone_url = public_url.replace("https://", f"https://x-access-token:{token}@", 1)
 
-    # Derive a stable repo_id from the URL (strip token first)
-    clean_url = repo_url if not repo_url.startswith("http") else repo_url
-    rid = repo_id or GraphClient.repo_id_from_path(clean_url)
+    # Derive a stable repo_id from the URL
+    rid = repo_id or GraphClient.repo_id_from_path(repo_url)
 
     # Clone into persistent storage (not a temp dir) so source loading and
     # engine rehydration keep working after ingestion / a server restart.
-    clone_path = (settings.repo_storage_path / rid).resolve()
+    storage_dir = _repo_storage_dir(rid)
+    if storage_dir is None:
+        return {"error": f"Invalid repo_id {rid!r}: it must be a single path segment."}
+    clone_path = storage_dir
     clone_dir = str(clone_path)
     try:
         if clone_path.exists():
@@ -309,14 +360,10 @@ async def gristle_ingest_github(
         clone_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Clone (shallow for speed) — run in thread to avoid blocking event loop
-        clone_kwargs: dict = {"depth": 1}
-        if ref:
-            clone_kwargs["branch"] = ref
-
         def _clone() -> float:
             with Timer() as t:
                 logger.info("Cloning %s to %s", repo_url, clone_dir)
-                Repo.clone_from(clone_url, clone_dir, **clone_kwargs)
+                _clone_repo(clone_url, public_url, clone_dir, ref)
             return t.ms
 
         clone_ms = await asyncio.to_thread(_clone)
@@ -382,11 +429,14 @@ async def gristle_ingest_github(
             "errors": result.errors[:10] if result.errors else [],
         }
     except Exception as e:
-        logger.error("Failed to ingest %s: %s", repo_url, e, exc_info=True)
+        # A git error can quote the clone URL; never let the token reach a log line
+        # or the caller. The traceback is logged only when there is no token to leak.
+        message = str(e).replace(token, "***") if token else str(e)
+        logger.error("Failed to ingest %s: %s", repo_url, message, exc_info=not token)
         # Clean up a partial/failed clone; a successful clone is kept on disk
         # so source loading keeps working (removed by gristle_drop).
         shutil.rmtree(clone_path, ignore_errors=True)
-        return {"error": str(e)}
+        return {"error": message}
 
 
 @mcp.tool()
@@ -1075,9 +1125,13 @@ async def gristle_drop(
         _engines.pop(rid, None)
         _pipelines.pop(rid, None)
         _semantic_indexes.pop(rid, None)
-        shutil.rmtree(settings.repo_storage_path / rid, ignore_errors=True)
-    # Also remove a clone stored under the passed id (e.g. after a restart).
-    shutil.rmtree(settings.repo_storage_path / repo_id, ignore_errors=True)
+    # Remove stored clones: those of evicted engines, and one stored under the
+    # passed id (e.g. after a restart). An id that would escape the storage root
+    # is skipped; the graph is still dropped below.
+    for rid in {*evicted, repo_id}:
+        storage_dir = _repo_storage_dir(rid)
+        if storage_dir is not None:
+            shutil.rmtree(storage_dir, ignore_errors=True)
 
     graph.drop()
     return {"status": "dropped", "repo_id": repo_id, "was_loaded": bool(evicted)}

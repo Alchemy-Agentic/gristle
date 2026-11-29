@@ -42,7 +42,13 @@ logger = logging.getLogger(__name__)
 # 9 = design drift: Function nodes carry hardcoded_colors / off_scale_values /
 # inline_style_count (styling that BYPASSES the tokens — hardcoded hex/rgb/hsl, arbitrary
 # off-scale utilities, inline styles), for the gristle_drift design-system audit.
-GRAPH_SCHEMA_VERSION = 9
+# 10 = precision pass: (a) CALLS edges guessed from a bare method name on an unidentified
+# receiver are no longer bound to built-ins/externals and carry resolution "method_name"
+# (low) instead of "dotted" (medium) — existing graphs hold many false edges; (b) Route
+# nodes gain `full_path` and inherit `has_auth` from the router they are mounted on, and
+# routes on exported / factory-built / OpenAPIHono routers are now detected; (c) Dependency
+# nodes gain `resolved_version` (lockfile) and are advisory-checked against it.
+GRAPH_SCHEMA_VERSION = 10
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).

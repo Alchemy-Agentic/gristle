@@ -342,7 +342,7 @@ All parsers extend `LanguageParser` (abstract base in `parsers/base.py`) and are
 - **Functions:** Regular, arrow, async, generators
 - **Interfaces, Types, Enums:** TypeScript-specific constructs
 - **Components:** React components (PascalCase functions returning JSX)
-- **Routes:** Express/Hono/Fastify route patterns (`router.get()`, `app.post()`), Supabase/Deno edge functions (directory convention, below)
+- **Routes:** Express/Hono/Fastify route patterns (`router.get()`, `app.post()`) on conventionally named objects (`app`, `router`, ...) or any variable assigned from a framework constructor — at any depth, so `export const admin = new Hono()` and a router built inside a factory function are both found — plus `@hono/zod-openapi` routes (`router.openapi(createRoute({ method, path }), handler)`); Supabase/Deno edge functions (directory convention, below)
 - **Re-exports:** Barrel file patterns (`export { X } from`, `export * from`, `export { default as Y } from`)
 - **Tests:** Jest/Mocha/Vitest patterns (`describe`, `it`, `test`, `beforeAll`, etc.)
 - **Next.js:** App router detection (page, route, layout, loading, error files)
@@ -487,6 +487,13 @@ When resolving a call like `validate_email` or `self.dump()`:
 5. **Same-file entity** — Check if the name exists in the same file's entity map.
 6. **Single-candidate global** — If exactly one function globally has this name, use it as fallback.
 
+Steps 3 and 6 each end in a guess made on the name alone, and those guesses are fenced:
+
+- `obj.method()` whose receiver could not be identified is matched on the method name only as a last resort, labelled `method_name` (low confidence), and only onto a class member. It is refused when the receiver is a runtime global (`JSON`, `console`, `Math`), a name imported from outside the repo (`path.join`, `z.object`), or the method is a built-in type's (`join`, `set`, `map`, `then`) — an untyped receiver calling those is almost always an array, map, string, or promise.
+- A bare `name()` is never bound to a class method, to a name the file imports from a package, or (from production code) to a function in a test file.
+
+Without these fences roughly 15% of the CALLS edges on a real Hono app were `JSON.parse` / `Array.join` / `console.warn` bound to an unrelated repo function.
+
 ### Inheritance-Aware Resolution
 
 When a method like `self.dump()` is called in `MySchema(Schema)` but `MySchema` doesn't define `dump`:
@@ -537,7 +544,10 @@ Route nodes include a `has_auth` boolean property computed from three sources:
 
 1. **Per-route middleware:** Middleware names on the `ParsedRoute` are checked for auth keywords (`auth`, `jwt`, `protect`, `guard`, `verify`, `session`, etc.).
 2. **Handler decorators:** If the route's handler function has decorators containing auth keywords (e.g., `@login_required`, `@jwt_required`).
-3. **App-level auth middleware:** The TS parser extracts `app.use('/path', authMiddleware)` patterns. During route building, route paths are matched against these patterns. Same-file `*` wildcards apply to all routes in that file; cross-file `*` wildcards are ignored (sub-router scoping). Explicit path patterns like `/api/admin/*` apply across files.
+3. **App-level auth middleware:** The TS parser extracts `app.use('/path', authMiddleware)` patterns. During route building, route paths are matched against these patterns. Same-file `*` wildcards apply to all routes in that file; cross-file `*` wildcards are ignored (sub-router scoping). Explicit path patterns like `/api/admin/*` apply across files. A `.use()` with no path counts as `*`; a factory (`requireAuth()`, `every(verifyKey, loadApp)`) and an inline `(c, next) => ...` wrapper are judged by the names they reference or call.
+4. **Auth inherited from the mounting router (Phase 2, `_resolve_router_mounts`):** The parser records sub-router mounts (`v1.route('/chat', chat)`, `admin.route('/', makeRoutes())`) and, per router variable, each auth `.use()` with its line. Once all files are parsed, each mounted router is followed up to its roots: its routes get `full_path` (joined mount prefixes) and `has_auth = true` when **every** mount chain passes an auth `.use()` registered *before* the mount — Hono applies middleware in registration order, so a router mounted above `use('*', auth)` does not inherit it. A router also mounted somewhere unguarded stays unauthenticated; mounts made from test files are ignored. Only `.route()` mounts are followed (Hono); Express `app.use('/x', router)` and FastAPI `include_router` are not, and the incremental `update_file` path does not re-run this step.
+
+`gristle_unauthenticated_routes` treats `has_auth` as authoritative and skips routes defined in test files.
 
 ### Unlinked Route Handler Resolution
 
@@ -555,7 +565,9 @@ After Phase 1 and before Phase 2, the pipeline reads version information from ma
 - `requirements.txt`: packages with version specifiers (e.g., `flask==2.3.0`)
 - `pyproject.toml`: `[project] dependencies` array
 
-The extracted versions are stored in `_dependency_versions` and attached to `Dependency` nodes as the `version` property during Phase 2.
+Nested `package.json` files (workspace packages under `apps/*`, `packages/*`) are read too; the root manifest wins on a clash. The extracted versions are stored in `_dependency_versions` and attached to `Dependency` nodes as the `version` property during Phase 2.
+
+The exact installed version is read into `resolved_version` from the `package-lock.json` (v1-v3) or `pnpm-lock.yaml` that governs the declaring manifest (its own directory's, or the root's when the root lockfile lists that directory as a workspace member, preferring the member's own install over a hoisted one), and the staleness/advisory check uses it in preference to the declared range: `^4.12.34` with `4.13.21` installed must not report advisories fixed in between. `yarn.lock` and Python lockfiles are not read.
 
 ---
 
@@ -693,6 +705,7 @@ parameters. See [docs/graph-visualization-spec.md](docs/graph-visualization-spec
 - Debounces changes (configurable, default 2s)
 - Deduplicates changes per file
 - Calls `pipeline.update_file()` for each changed file
+- `update_file()` deletes and rebuilds the file's nodes, re-resolves its outgoing `CALLS` / `INHERITS_FROM` / `IMPORTS` / `ACCEPTS` / `RETURNS` / `TESTS` edges, and restores the edges other files hold into it (captured before the delete, merged back by node id, so an entity that was removed or renamed simply gets none). The file's edges to `Dependency` nodes and anything the later phases add (env vars, models, flags, tokens, router mounts) are not rebuilt until the next full ingest.
 - State tracked in `_active_watchers` dict, manageable via `gristle_watch` tool
 
 ---
