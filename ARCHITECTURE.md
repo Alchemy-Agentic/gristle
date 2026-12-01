@@ -342,7 +342,7 @@ All parsers extend `LanguageParser` (abstract base in `parsers/base.py`) and are
 - **Functions:** Regular, arrow, async, generators
 - **Interfaces, Types, Enums:** TypeScript-specific constructs
 - **Components:** React components (PascalCase functions returning JSX)
-- **Routes:** Express/Hono/Fastify route patterns (`router.get()`, `app.post()`) on conventionally named objects (`app`, `router`, ...) or any variable assigned from a framework constructor — at any depth, so `export const admin = new Hono()` and a router built inside a factory function are both found — plus `@hono/zod-openapi` routes (`router.openapi(createRoute({ method, path }), handler)`); Supabase/Deno edge functions (directory convention, below)
+- **Routes:** Express/Hono/Fastify route patterns (`router.get()`, `app.post()`) on conventionally named objects (`app`, `router`, ...) or any variable assigned from a framework constructor — at any depth, so `export const admin = new Hono()` and a router built inside a factory function are both found — plus `@hono/zod-openapi` routes (`router.openapi(createRoute({ method, path }), handler)`); Supabase/Deno edge functions (directory convention, below). A registration must pass a handler as its last argument (a function, call, member, spread, Express handler array, or a name not bound in the file to data) and is never awaited, so an API client called `api` (`api.get('/v1/people')`, `await api.post('/v1/people', body)`) does not create routes
 - **Re-exports:** Barrel file patterns (`export { X } from`, `export * from`, `export { default as Y } from`)
 - **Tests:** Jest/Mocha/Vitest patterns (`describe`, `it`, `test`, `beforeAll`, etc.)
 - **Next.js:** App router detection (page, route, layout, loading, error files)

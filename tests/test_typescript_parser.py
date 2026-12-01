@@ -1277,6 +1277,85 @@ class TestServeEntryPointDetection:
         assert "respond" in entry_names
 
 
+class TestClientCallsAreNotRoutes:
+    """An API client called `api` looks like a router: its calls must not become routes."""
+
+    @staticmethod
+    def _routes(code: str, path: str = "screens/People.tsx") -> list[tuple[str, str]]:
+        return [(r.method, r.path) for r in TypeScriptParser().parse_file(path, code).routes]
+
+    def test_call_with_no_handler(self):
+        code = "const q = api.get<Person[]>(`/v1/people/${id}`);\napi.post('/v1/people/1/restore');\n"
+        assert self._routes(code) == []
+
+    def test_call_with_literal_data(self):
+        code = "api.post<Person>('/v1/people', { name });\napi.patch(`/v1/x/${id}`, [1, 2]);\n"
+        assert self._routes(code) == []
+
+    def test_awaited_call(self):
+        code = "async function f(plan) {\n  await api.patch(`/v1/projects/${plan.id}`, plan.fields);\n}\n"
+        assert self._routes(code) == []
+
+    def test_data_bound_names(self):
+        code = (
+            "const body = { name: 'x' };\n"
+            "const [form, setForm] = useState({ name: '' });\n"
+            "save(() => api.post('/v1/people', body));\n"
+            "save(() => api.patch('/v1/people/1', form));\n"
+            "useMutation((api, payload: Partial<Person>) => api.post('/v1/people', payload));\n"
+            "for (const row of rows) { send(api.post('/v1/people', row)); }\n"
+        )
+        assert self._routes(code) == []
+
+    def test_array_body_is_data(self):
+        code = "api.post('/v1/tags', ['a', 'b']);\nconst tags = ['a'];\nsave(() => api.post('/v1/tags', tags));\n"
+        assert self._routes(code) == []
+
+    def test_express_handler_arrays(self):
+        """Express takes handlers in arrays; each element is a middleware or the handler."""
+        code = (
+            "import { requireAuth, listUsers, validate } from './h';\n"
+            "const guards = [requireAuth, validate];\n"
+            "router.get('/admin/users', [requireAuth, listUsers]);\n"
+            "router.post('/admin/users', [requireAuth, (req, res) => res.sendStatus(201)]);\n"
+            "router.put('/admin/users/:id', guards, listUsers);\n"
+            "router.delete('/admin/users/:id', guards);\n"
+        )
+        routes = TypeScriptParser().parse_file("routes.ts", code).routes
+        got = [(r.method, r.path, r.middleware, r.handler_name) for r in routes]
+        assert got == [
+            ("GET", "/admin/users", ["requireAuth"], "listUsers"),
+            ("POST", "/admin/users", ["requireAuth"], "POST /admin/users"),
+            ("PUT", "/admin/users/:id", ["guards"], "listUsers"),
+            ("DELETE", "/admin/users/:id", [], "guards"),
+        ]
+
+    def test_real_registrations_still_found(self):
+        code = (
+            "import { createUser } from './handlers';\n"
+            "const listUsers = async (req, res) => res.json([]);\n"
+            "function removeUser(req, res) {}\n"
+            "const update = asyncHandler(async (req, res) => {});\n"
+            "app.get('/users', listUsers);\n"
+            "app.post('/users', createUser);\n"
+            "app.delete('/users/:id', removeUser);\n"
+            "app.patch('/users/:id', update);\n"
+            "app.put('/users/:id', controller.replace);\n"
+            "app.get('/health', (c) => c.json({ ok: true }));\n"
+            "app.post('/items', validator('json', schema), ...handlers);\n"
+            "fastify.get('/f', { schema }, handler);\n"
+        )
+        assert self._routes(code, "routes.ts") == [
+            ("GET", "/users"),
+            ("POST", "/users"),
+            ("DELETE", "/users/:id"),
+            ("PATCH", "/users/:id"),
+            ("PUT", "/users/:id"),
+            ("GET", "/health"),
+            ("POST", "/items"),
+        ]
+
+
 class TestSupabaseRouteExtraction:
     """Supabase edge functions should produce POST routes from directory name."""
 

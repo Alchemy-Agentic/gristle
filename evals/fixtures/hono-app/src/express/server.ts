@@ -18,4 +18,18 @@ server.get('/account', passport.authenticate('jwt', { session: false }), (req, r
   res.json(req.user);
 });
 
+// Handlers in arrays, as Express allows: a middleware and a handler, and a middleware
+// with an inline handler. Both are guarded.
+function requireLogin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!req.headers.authorization) return res.status(401).end();
+  next();
+}
+
+function listNotes(req: express.Request, res: express.Response) {
+  res.json([]);
+}
+
+server.get('/notes', [requireLogin, listNotes]);
+server.post('/notes', [requireLogin, (req: express.Request, res: express.Response) => res.status(201).end()]);
+
 export default server;

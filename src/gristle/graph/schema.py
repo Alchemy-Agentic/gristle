@@ -55,7 +55,10 @@ logger = logging.getLogger(__name__)
 # 12 = IMPORTS edges carry `type_only` (every import between the two files is
 # `import type`), which import-cycle detection skips; Snapshot nodes carry `commit_sha`
 # (the git HEAD ingested), which gristle_repos compares to report a stale graph.
-GRAPH_SCHEMA_VERSION = 12
+# 13 = an API client's calls are no longer Route nodes: a `.get('/path', ...)` on a
+# router-like name needs a handler as its last argument and is not awaited, so
+# `api.post('/v1/people', body)` in a browser app stops creating a false route.
+GRAPH_SCHEMA_VERSION = 13
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
