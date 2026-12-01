@@ -2471,6 +2471,7 @@ class TypeScriptParser(LanguageParser):
         # Detect router-like variable names by scanning for framework constructors
         # e.g. const health = new Hono<AppEnv>()  →  "health" is a router object
         self._dynamic_router_names = self._detect_router_variables(root, src)
+        self._data_bindings = self._collect_data_bindings(root, src)
         # Inline arrow/function handlers synthesized during this call; drained by
         # parse_file into ParsedFile.functions so they become Function nodes.
         self._synth_route_handlers: list[ParsedFunction] = []
@@ -3375,6 +3376,8 @@ class TypeScriptParser(LanguageParser):
 
         middleware: list[str] = []
         callback_nodes = arg_nodes[1:]
+        if method_name != "openapi" and not self._is_route_registration(node, callback_nodes, src):
+            return None
 
         # The last callback argument is the route handler; earlier callbacks are
         # middleware. An inline arrow/function handler is synthesized into a
@@ -3411,6 +3414,104 @@ class TypeScriptParser(LanguageParser):
             middleware=middleware,
             router=router,
         )
+
+    # Values a route handler never is: an argument of one of these kinds is request
+    # data, as in a client call `api.post('/v1/people', { name })`.
+    _DATA_VALUE_TYPES = frozenset(
+        {
+            "object",
+            "array",
+            "string",
+            "template_string",
+            "number",
+            "true",
+            "false",
+            "null",
+            "undefined",
+            "binary_expression",
+            "unary_expression",
+            "await_expression",
+        }
+    )
+
+    def _is_route_registration(self, call: Node, callback_nodes: list[Node], src: bytes) -> bool:
+        """Whether ``x.get('/path', ...)`` registers a route rather than calling an API.
+
+        A client wrapper looks the same (``api.get('/v1/people')``,
+        ``api.post('/v1/people', body)``), so a registration must pass a handler as
+        its last argument, and its result is never awaited. The last argument is a
+        handler when it is a function, a call (a factory or wrapper), a member
+        (``controller.create``), a spread, or a name not bound in this file to data:
+        a parameter, a ``for...of`` variable, an array destructuring
+        (``const [form] = useState()``), or a ``const`` holding a literal.
+        """
+        if not callback_nodes:
+            return False
+        parent = call.parent
+        while parent is not None and parent.type == "parenthesized_expression":
+            parent = parent.parent
+        if parent is not None and parent.type == "await_expression":
+            return False
+        last = self._strip_type_wrapper(callback_nodes[-1])
+        if last.type in self._DATA_VALUE_TYPES:
+            return False
+        if last.type == "identifier":
+            return not self._bound_to_data(last, src)
+        return True
+
+    def _bound_to_data(self, ident: Node, src: bytes) -> bool:
+        """Whether a name passed as a route's last argument is bound to data, not a
+        handler: an enclosing function's parameter or ``for...of`` variable, or (when
+        no function, import or other value in the file shares the name) an array
+        destructuring or a ``const`` holding a literal."""
+        name = self._text(ident, src)
+        scope = ident.parent
+        while scope is not None:
+            if scope.type == "for_in_statement":
+                left = scope.child_by_field_name("left")
+                if left is not None and self._text(left, src) == name:
+                    return True
+            if scope.type in ("function_expression", "function", "arrow_function", "method_definition"):
+                params = scope.child_by_field_name("parameters")
+                if params is None and scope.type == "arrow_function":
+                    single = scope.child_by_field_name("parameter")
+                    if single is not None and self._text(single, src) == name:
+                        return True
+                for param in params.named_children if params else []:
+                    bound = self._text(param, src).split(":")[0].split("=")[0].strip().lstrip(".")
+                    if bound == name:
+                        return True
+            scope = scope.parent
+        data, callable_ = getattr(self, "_data_bindings", (set(), set()))
+        return name in data and name not in callable_
+
+    def _collect_data_bindings(self, root: Node, src: bytes) -> tuple[set[str], set[str]]:
+        """``(names bound to data, names bound to anything else)`` across the file, for
+        :meth:`_bound_to_data`. Imports and function declarations count as the second."""
+        data: set[str] = set()
+        other: set[str] = set()
+        for node in self._iter_descendants(root):
+            if node.type == "variable_declarator":
+                name_node = node.child_by_field_name("name")
+                value = node.child_by_field_name("value")
+                if name_node is None:
+                    continue
+                if name_node.type == "array_pattern":
+                    data.update(self._text(c, src) for c in name_node.named_children if c.type == "identifier")
+                elif name_node.type == "identifier":
+                    if value is not None and self._strip_type_wrapper(value).type in self._DATA_VALUE_TYPES:
+                        data.add(self._text(name_node, src))
+                    else:
+                        other.add(self._text(name_node, src))
+            elif node.type in ("function_declaration", "generator_function_declaration"):
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    other.add(self._text(name_node, src))
+            elif node.type in ("import_specifier", "namespace_import", "import_clause"):
+                for c in node.named_children:
+                    if c.type == "identifier":
+                        other.add(self._text(c, src))
+        return data, other
 
     def _synthesize_arrow_handler(
         self, node: Node, src: bytes, method: str, path: str, file_path: str

@@ -133,8 +133,37 @@ expected = [
     { route = "GET /account", auth = true },
 ]
 
+# A Worker: sub-app mounted with app.route() through a `.js` import specifier, under
+# `app.use('/v1/*', requireAuth())`. /status is registered before the middleware and
+# outside /v1.
+[[routes]]
+file = "src/worker/index.ts"
+expected = [
+    { route = "GET /status", auth = false },
+    { route = "GET /v1/me", auth = true },
+]
+
+[[routes]]
+file = "src/worker/people.ts"
+expected = [
+    { registered = "GET /", route = "GET /v1/people", auth = true },
+    { registered = "GET /:id", route = "GET /v1/people/:id", auth = true },
+    { registered = "POST /", route = "POST /v1/people", auth = true },
+]
+
+# The browser's calls to that API: `api.get(path)`, `api.post(path, body)`, awaited
+# calls, data held in a const, a useForm() pair, a parameter, or a loop variable.
+[[routes]]
+file = "src/web/People.ts"
+expected = []
+
+[[routes]]
+file = "src/web/client.ts"
+expected = []
+
 [unauthenticated]
 expected = [
+    "GET /status",
     "GET /pages/about",
     "GET /health",
     "GET /docs/items",

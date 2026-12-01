@@ -6,13 +6,23 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 12. Existing graphs should be re-ingested** — they hold false call
-edges and unauthenticated-route flags that this release stops producing. A consumer that keys
+**Graph schema version 9 -> 13. Existing graphs should be re-ingested** — they hold false call
+edges, routes and unauthenticated-route flags that this release stops producing. A consumer that keys
 re-ingestion on `schema_version` will refresh on its next access. (10 brought the
 call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the
-type-only import flag and the ingested commit below.)
+type-only import flag and the ingested commit below; 13 drops API-client calls from routes.)
 
 ### Fixed
+- **A browser's API client no longer creates routes.** A web app's calls to its own API,
+  `api.get('/v1/people')` or `await api.post('/v1/people', body)`, look like route
+  registrations because `api` is a conventional router name, so each became a `Route` with no
+  auth and showed up in `gristle_unauthenticated_routes`. A registration now has to pass a
+  handler as its last argument (a function, a call, a member such as `controller.create`, a
+  spread, or a name the file does not bind to data) and is never awaited. A name bound to data
+  is a parameter, a `for...of` variable, an array destructuring (`const [form] = useState()`)
+  or a `const` holding a literal. No schema properties change; only false `Route` nodes go. On a
+  production Cloudflare Worker monorepo (a Hono API plus a React client), routes drop from 164
+  to 106 and routes without auth from 65 to 7; every one of the 58 removed was a client call.
 - **A shell command is found through the file's own `child_process` bindings.** In
   TypeScript and JavaScript, `exec`, `execSync`, `execFile`, `execFileSync`, `spawn` and
   `spawnSync` are tagged only when the call reaches `child_process`: a named or aliased import
