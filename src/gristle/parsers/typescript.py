@@ -3378,6 +3378,9 @@ class TypeScriptParser(LanguageParser):
         callback_nodes = arg_nodes[1:]
         if method_name != "openapi" and not self._is_route_registration(node, callback_nodes, src):
             return None
+        # Express also takes handlers in arrays (`[requireAuth, listUsers]`): each
+        # element is a callback in its own right.
+        callback_nodes = self._flatten_handler_arrays(callback_nodes, src)
 
         # The last callback argument is the route handler; earlier callbacks are
         # middleware. An inline arrow/function handler is synthesized into a
@@ -3441,9 +3444,11 @@ class TypeScriptParser(LanguageParser):
         ``api.post('/v1/people', body)``), so a registration must pass a handler as
         its last argument, and its result is never awaited. The last argument is a
         handler when it is a function, a call (a factory or wrapper), a member
-        (``controller.create``), a spread, or a name not bound in this file to data:
-        a parameter, a ``for...of`` variable, an array destructuring
-        (``const [form] = useState()``), or a ``const`` holding a literal.
+        (``controller.create``), a spread, an array of handlers, or a name not bound
+        in this file to data: a parameter, a ``for...of`` variable, an array
+        destructuring (``const [form] = useState()``), or a ``const`` holding a literal.
+        Known limit: an awaited registration (``await app.get(...)`` in an async
+        setup) is not read as a route.
         """
         if not callback_nodes:
             return False
@@ -3452,12 +3457,32 @@ class TypeScriptParser(LanguageParser):
             parent = parent.parent
         if parent is not None and parent.type == "await_expression":
             return False
-        last = self._strip_type_wrapper(callback_nodes[-1])
-        if last.type in self._DATA_VALUE_TYPES:
+        return self._is_handler_value(callback_nodes[-1], src)
+
+    def _is_handler_value(self, node: Node, src: bytes) -> bool:
+        """Whether an argument can be a route handler (see :meth:`_is_route_registration`).
+        An array is a handler list (Express ``[requireAuth, listUsers]``) when every
+        element is one; an array of literals is request data."""
+        node = self._strip_type_wrapper(node)
+        if node.type == "array":
+            items = [c for c in node.named_children if c.type != "comment"]
+            return bool(items) and all(self._is_handler_value(c, src) for c in items)
+        if node.type in self._DATA_VALUE_TYPES:
             return False
-        if last.type == "identifier":
-            return not self._bound_to_data(last, src)
+        if node.type == "identifier":
+            return not self._bound_to_data(node, src)
         return True
+
+    def _flatten_handler_arrays(self, nodes: list[Node], src: bytes) -> list[Node]:
+        """Replace each handler-list array among a route's callbacks with its elements."""
+        flat: list[Node] = []
+        for node in nodes:
+            inner = self._strip_type_wrapper(node)
+            if inner.type == "array" and self._is_handler_value(inner, src):
+                flat.extend(self._flatten_handler_arrays([c for c in inner.named_children if c.type != "comment"], src))
+            else:
+                flat.append(node)
+        return flat
 
     def _bound_to_data(self, ident: Node, src: bytes) -> bool:
         """Whether a name passed as a route's last argument is bound to data, not a
@@ -3485,6 +3510,15 @@ class TypeScriptParser(LanguageParser):
         data, callable_ = getattr(self, "_data_bindings", (set(), set()))
         return name in data and name not in callable_
 
+    def _is_data_literal(self, node: Node) -> bool:
+        """A ``const`` value that holds data: a literal, or an array that is empty or holds
+        a literal. An array of names or functions (``const guards = [auth, check]``) may be a
+        handler list, so it does not count."""
+        if node.type == "array":
+            items = [c for c in node.named_children if c.type != "comment"]
+            return not items or any(self._is_data_literal(self._strip_type_wrapper(c)) for c in items)
+        return node.type in self._DATA_VALUE_TYPES
+
     def _collect_data_bindings(self, root: Node, src: bytes) -> tuple[set[str], set[str]]:
         """``(names bound to data, names bound to anything else)`` across the file, for
         :meth:`_bound_to_data`. Imports and function declarations count as the second."""
@@ -3499,7 +3533,7 @@ class TypeScriptParser(LanguageParser):
                 if name_node.type == "array_pattern":
                     data.update(self._text(c, src) for c in name_node.named_children if c.type == "identifier")
                 elif name_node.type == "identifier":
-                    if value is not None and self._strip_type_wrapper(value).type in self._DATA_VALUE_TYPES:
+                    if value is not None and self._is_data_literal(self._strip_type_wrapper(value)):
                         data.add(self._text(name_node, src))
                     else:
                         other.add(self._text(name_node, src))

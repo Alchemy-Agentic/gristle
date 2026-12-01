@@ -21,6 +21,10 @@ export async function importPeople(rows: Person[]) {
   return api.post('/v1/people/imports', summary);
 }
 
+export function tag(id: string) {
+  return api.post(`/v1/people/${id}/tags`, ['vip', 'met']);
+}
+
 export function restore(id: string) {
   return api.post(`/v1/people/${id}/restore`, { reason: 'undo' });
 }

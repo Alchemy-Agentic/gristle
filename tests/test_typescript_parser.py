@@ -1307,6 +1307,29 @@ class TestClientCallsAreNotRoutes:
         )
         assert self._routes(code) == []
 
+    def test_array_body_is_data(self):
+        code = "api.post('/v1/tags', ['a', 'b']);\nconst tags = ['a'];\nsave(() => api.post('/v1/tags', tags));\n"
+        assert self._routes(code) == []
+
+    def test_express_handler_arrays(self):
+        """Express takes handlers in arrays; each element is a middleware or the handler."""
+        code = (
+            "import { requireAuth, listUsers, validate } from './h';\n"
+            "const guards = [requireAuth, validate];\n"
+            "router.get('/admin/users', [requireAuth, listUsers]);\n"
+            "router.post('/admin/users', [requireAuth, (req, res) => res.sendStatus(201)]);\n"
+            "router.put('/admin/users/:id', guards, listUsers);\n"
+            "router.delete('/admin/users/:id', guards);\n"
+        )
+        routes = TypeScriptParser().parse_file("routes.ts", code).routes
+        got = [(r.method, r.path, r.middleware, r.handler_name) for r in routes]
+        assert got == [
+            ("GET", "/admin/users", ["requireAuth"], "listUsers"),
+            ("POST", "/admin/users", ["requireAuth"], "POST /admin/users"),
+            ("PUT", "/admin/users/:id", ["guards"], "listUsers"),
+            ("DELETE", "/admin/users/:id", [], "guards"),
+        ]
+
     def test_real_registrations_still_found(self):
         code = (
             "import { createUser } from './handlers';\n"

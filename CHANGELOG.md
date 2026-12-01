@@ -18,11 +18,15 @@ type-only import flag and the ingested commit below; 13 drops API-client calls f
   registrations because `api` is a conventional router name, so each became a `Route` with no
   auth and showed up in `gristle_unauthenticated_routes`. A registration now has to pass a
   handler as its last argument (a function, a call, a member such as `controller.create`, a
-  spread, or a name the file does not bind to data) and is never awaited. A name bound to data
+  spread, an Express handler array such as `[requireAuth, listUsers]`, or a name the file does
+  not bind to data) and is never awaited. The elements of a handler array now count as the
+  route's middleware and handler, so the `requireAuth` in it authenticates the route. A name bound to data
   is a parameter, a `for...of` variable, an array destructuring (`const [form] = useState()`)
   or a `const` holding a literal. No schema properties change; only false `Route` nodes go. On a
   production Cloudflare Worker monorepo (a Hono API plus a React client), routes drop from 164
   to 106 and routes without auth from 65 to 7; every one of the 58 removed was a client call.
+  Known limit: a registration that is awaited (`await app.get(...)` in an async setup) is not
+  read as a route.
 - **A shell command is found through the file's own `child_process` bindings.** In
   TypeScript and JavaScript, `exec`, `execSync`, `execFile`, `execFileSync`, `spawn` and
   `spawnSync` are tagged only when the call reaches `child_process`: a named or aliased import

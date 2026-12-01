@@ -131,6 +131,8 @@ file = "src/express/server.ts"
 expected = [
     { route = "GET /pages/about", auth = false },
     { route = "GET /account", auth = true },
+    { route = "GET /notes", auth = true },   # server.get('/notes', [requireLogin, listNotes])
+    { route = "POST /notes", auth = true },  # [requireLogin, inline handler]
 ]
 
 # A Worker: sub-app mounted with app.route() through a `.js` import specifier, under
@@ -152,7 +154,8 @@ expected = [
 ]
 
 # The browser's calls to that API: `api.get(path)`, `api.post(path, body)`, awaited
-# calls, data held in a const, a useForm() pair, a parameter, or a loop variable.
+# calls, data held in a const, a useForm() pair, a parameter, a loop variable, or an
+# array of strings.
 [[routes]]
 file = "src/web/People.ts"
 expected = []
