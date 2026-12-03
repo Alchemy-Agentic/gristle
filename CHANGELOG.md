@@ -6,13 +6,27 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 13. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 14. Existing graphs should be re-ingested** — they hold false call
 edges, routes and unauthenticated-route flags that this release stops producing. A consumer that keys
 re-ingestion on `schema_version` will refresh on its next access. (10 brought the
 call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the
-type-only import flag and the ingested commit below; 13 drops API-client calls from routes.)
+type-only import flag and the ingested commit below; 13 drops API-client calls from routes;
+14 drops routes from test files and remaining API-client call patterns.)
 
 ### Fixed
+- **Test files no longer create routes, and remaining browser API-client calls are dropped.**
+  Route extraction, synthetic inline route-handler functions, and router wiring are now skipped
+  for test files in TypeScript, JavaScript, and Python (and the pipeline ignores test-file
+  routes as defense in depth). Singular `test/` and `spec/` directories (and Python `*_test.py`
+  files) are now classified as test files alongside `tests/`, `specs/`, `__tests__/`,
+  `*.test.*`, and `*.spec.*`. Client-call filtering also now catches `function_declaration`
+  parameters, destructured parameters and `for...of` bindings, member/subscript access on
+  data-bound roots (`plan.fields`, `state.body`, `rows[0]`), Promise-chained calls
+  (`.then()`/`.catch()`/`.finally()`), `new` expressions (`new FormData()`), pure data
+  built-ins (`JSON.stringify()`), data ternaries, non-null assertions (`body!`), and local
+  plain-object or HTTP-client bindings (`const api = { ... }`, `axios.create(...)`). No new
+  node labels, edge types, or property names are added; only false `Route` nodes and synthetic
+  test-file handlers are removed.
 - **A browser's API client no longer creates routes.** A web app's calls to its own API,
   `api.get('/v1/people')` or `await api.post('/v1/people', body)`, look like route
   registrations because `api` is a conventional router name, so each became a `Route` with no

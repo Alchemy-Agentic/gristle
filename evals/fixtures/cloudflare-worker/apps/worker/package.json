@@ -1,0 +1,12 @@
+{
+  "name": "@fixture/worker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "hono": "^4.12.34"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250101.0",
+    "vitest": "^3.0.0"
+  }
+}

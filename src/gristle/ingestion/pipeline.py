@@ -759,7 +759,8 @@ class IngestionPipeline:
         result.files_processed += 1
         if parsed.is_test_file:
             result.test_files_found += 1
-        result.routes_found += len(parsed.routes)
+        else:
+            result.routes_found += len(parsed.routes)
         result.test_cases_found += len(parsed.test_cases)
         result.todos_found += len(parsed.todos)
         for func in parsed.functions:
@@ -859,13 +860,14 @@ class IngestionPipeline:
         for var in parsed.variables:
             self._build_variable(file_id, var, batch)
 
-        # Collect app-level auth middleware paths (e.g. app.use('/api/admin/*', auth))
-        for path_pattern in parsed.auth_middleware_paths:
-            self._auth_middleware_paths.append((path_pattern, parsed.path))
+        # Collect app-level auth middleware paths and routes (never from test files)
+        if not parsed.is_test_file:
+            for path_pattern in parsed.auth_middleware_paths:
+                self._auth_middleware_paths.append((path_pattern, parsed.path))
 
-        # Routes
-        for route in parsed.routes:
-            self._build_route(file_id, route, batch)
+            # Routes
+            for route in parsed.routes:
+                self._build_route(file_id, route, batch)
 
         # Test cases (describe/it/test blocks)
         for tc in parsed.test_cases:
@@ -1024,6 +1026,8 @@ class IngestionPipeline:
         file_routers: dict[str, set[str]] = {}
         router_exports: dict[str, dict[str, str]] = {}
         for pf in parsed_files:
+            if pf.is_test_file:
+                continue
             routers = file_routers.setdefault(pf.path, set())
             for route in pf.routes:
                 if route.router:
@@ -1046,13 +1050,11 @@ class IngestionPipeline:
         # (file, parent, position, name): arguments that turned out to be routers, not middleware
         mounted_args: set[tuple[str, str, Position, str]] = set()
         for pf in parsed_files:
+            if pf.is_test_file:
+                continue
             for mount in pf.router_mounts:
                 child = self._resolve_mounted_router(pf, mount, file_routers, router_exports)
                 if child is None or child == (pf.path, mount.parent):
-                    continue
-                # A test that mounts a production router on a bare app
-                # (`new Hono().route('/', chat)`) is not a way to reach it.
-                if pf.is_test_file and child[0] not in self._test_file_paths:
                     continue
                 position = (mount.line, mount.column)
                 mounted_args.add((pf.path, mount.parent, position, mount.child))
@@ -1062,6 +1064,8 @@ class IngestionPipeline:
         # router -> [(position, pattern, guard)] of .use() calls that authenticate
         auth_uses: dict[tuple[str, str], list[tuple[Position, str, Guard]]] = {}
         for pf in parsed_files:
+            if pf.is_test_file:
+                continue
             for use in pf.router_uses:
                 position = (use.line, use.column)
                 names = [n for n in use.middleware if (pf.path, use.router, position, n) not in mounted_args]

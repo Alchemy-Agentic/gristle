@@ -1163,6 +1163,13 @@ class TestTestFileDetection:
         result = parser.parse_file("tests/integration/api.ts", "export function foo() {}\n")
         assert result.is_test_file is True
 
+    def test_singular_test_and_spec_directories_are_test(self):
+        parser = TypeScriptParser()
+        assert parser.parse_file("test/helpers.ts", "export function foo() {}\n").is_test_file is True
+        assert parser.parse_file("apps/worker/test/app.ts", "export function foo() {}\n").is_test_file is True
+        assert parser.parse_file("spec/routes.ts", "export function foo() {}\n").is_test_file is True
+        assert parser.parse_file("apps\\worker\\test\\app.ts", "export function foo() {}\n").is_test_file is True
+
     def test_dunder_tests_is_test(self):
         parser = TypeScriptParser()
         result = parser.parse_file("__tests__/helper.ts", "export function foo() {}\n")
@@ -1332,7 +1339,7 @@ class TestClientCallsAreNotRoutes:
 
     def test_real_registrations_still_found(self):
         code = (
-            "import { createUser } from './handlers';\n"
+            "import { createUser, prodHandler, devHandler } from './handlers';\n"
             "const listUsers = async (req, res) => res.json([]);\n"
             "function removeUser(req, res) {}\n"
             "const update = asyncHandler(async (req, res) => {});\n"
@@ -1343,9 +1350,11 @@ class TestClientCallsAreNotRoutes:
             "app.put('/users/:id', controller.replace);\n"
             "app.get('/health', (c) => c.json({ ok: true }));\n"
             "app.post('/items', validator('json', schema), ...handlers);\n"
+            "app.get('/mode', isProd ? prodHandler : devHandler);\n"
+            "app.get('/chain-a', listUsers).post('/chain-b', createUser);\n"
             "fastify.get('/f', { schema }, handler);\n"
         )
-        assert self._routes(code, "routes.ts") == [
+        assert set(self._routes(code, "routes.ts")) == {
             ("GET", "/users"),
             ("POST", "/users"),
             ("DELETE", "/users/:id"),
@@ -1353,7 +1362,142 @@ class TestClientCallsAreNotRoutes:
             ("PUT", "/users/:id"),
             ("GET", "/health"),
             ("POST", "/items"),
-        ]
+            ("GET", "/mode"),
+            ("GET", "/chain-a"),
+            ("POST", "/chain-b"),
+        }
+
+    def test_function_declaration_and_destructured_params_are_data(self):
+        code = (
+            "export function createProject(body: ProjectInput) {\n"
+            "  return api.post('/v1/projects', body);\n"
+            "}\n"
+            "export function ProjectForm({ payload, data: renamed, id }: Props) {\n"
+            "  const save = () => api.post(`/v1/projects/${id}`, payload);\n"
+            "  const saveRenamed = () => api.patch(`/v1/projects/${id}`, renamed);\n"
+            "  return { save, saveRenamed };\n"
+            "}\n"
+            "export function batchUpdate(rows: Row[]) {\n"
+            "  for (const { id, body } of rows) {\n"
+            "    send(api.patch(`/v1/projects/${id}`, body));\n"
+            "  }\n"
+            "}\n"
+        )
+        assert self._routes(code) == []
+
+    def test_member_and_subscript_on_data_bound_root_are_data(self):
+        code = (
+            "export function updatePlan(plan: Plan, rows: Row[]) {\n"
+            "  const [state] = useState({ body: { name: '' } });\n"
+            "  api.patch(`/v1/projects/${plan.id}`, plan.fields);\n"
+            "  api.post('/v1/projects', state.body);\n"
+            "  api.post('/v1/projects', rows[0]);\n"
+            "  api.post('/v1/projects', plan?.nested!.fields);\n"
+            "}\n"
+        )
+        assert self._routes(code) == []
+
+    def test_promise_chained_client_calls_are_not_routes(self):
+        code = (
+            "api.post('/v1/projects', makePayload()).then((res) => setProject(res));\n"
+            "(api.patch('/v1/projects/1', makePayload())).catch(handleError);\n"
+            "api.delete('/v1/projects/1', makeOpts()).finally(cleanup);\n"
+        )
+        assert self._routes(code) == []
+
+    def test_new_builtin_data_calls_and_ternaries_are_data(self):
+        code = (
+            "export function submit(isDraft: boolean, body?: Input) {\n"
+            "  api.post('/v1/files', new FormData());\n"
+            "  api.post('/v1/projects', JSON.stringify(body));\n"
+            "  const serialized = Object.assign({}, body);\n"
+            "  api.post('/v1/projects', serialized);\n"
+            "  api.post('/v1/projects', isDraft ? { draft: true } : { draft: false });\n"
+            "  api.post('/v1/projects', body ? body : undefined);\n"
+            "  api.post('/v1/projects', body!);\n"
+            "}\n"
+        )
+        assert self._routes(code) == []
+
+    def test_local_plain_object_or_http_client_is_not_router(self):
+        code = (
+            "export const api = {\n"
+            "  post: (path: string, body?: unknown) => fetch(path, { method: 'POST', body: JSON.stringify(body) }),\n"
+            "};\n"
+            "export function refresh() {\n"
+            "  return api.post('/v1/session/refresh', buildRefreshPayload());\n"
+            "}\n"
+        )
+        assert self._routes(code, "src/lib/api.ts") == []
+
+        axios_code = (
+            "import axios from 'axios';\n"
+            "const api = axios.create({ baseURL: '/v1' });\n"
+            "export function save() {\n"
+            "  return api.post('/v1/projects', buildPayload());\n"
+            "}\n"
+        )
+        assert self._routes(axios_code, "src/lib/http.ts") == []
+
+    def test_tsx_server_route_still_found(self):
+        code = "import { Hono } from 'hono';\nconst app = new Hono();\napp.get('/', (c) => c.html(<main>Hi</main>));\n"
+        assert self._routes(code, "src/server/pages.tsx") == [("GET", "/")]
+
+
+class TestTestFilesAreNotRoutes:
+    """Test files never register production routes, synthetic handlers, or router wiring."""
+
+    def test_ts_test_file_variants_produce_no_routes_or_wiring(self):
+        code = (
+            "import { Hono } from 'hono';\n"
+            "import tasks from '../routes/tasks';\n"
+            "const app = new Hono();\n"
+            "app.use('/v1/*', requireAuth());\n"
+            "app.get('/probe', (c) => c.json({ ok: true }));\n"
+            "app.route('/v1/tasks', tasks);\n"
+            "export default app;\n"
+        )
+        parser = TypeScriptParser()
+        for path in (
+            "src/__tests__/routes.test.ts",
+            "src/routes.spec.ts",
+            "tests/integration/routes.ts",
+            "test/helpers.ts",
+            "apps/worker/test/app.ts",
+            "spec/api.ts",
+        ):
+            parsed = parser.parse_file(path, code)
+            assert parsed.is_test_file is True, path
+            assert parsed.routes == [], path
+            assert parsed.router_mounts == [], path
+            assert parsed.router_uses == [], path
+            assert parsed.router_exports == {}, path
+            assert not any(f.name == "GET /probe" for f in parsed.functions), path
+
+    def test_test_named_file_with_test_blocks_produces_no_routes(self):
+        code = (
+            "import { Hono } from 'hono';\n"
+            "const app = new Hono();\n"
+            "app.get('/probe', (c) => c.text('ok'));\n"
+            "describe('probe', () => {\n"
+            "  it('responds', () => {});\n"
+            "});\n"
+        )
+        parsed = TypeScriptParser().parse_file("scripts/test-routes.ts", code)
+        assert parsed.is_test_file is True
+        assert parsed.routes == []
+
+    def test_js_test_file_produces_no_routes(self):
+        code = "const app = express();\napp.get('/probe', (req, res) => res.json({ ok: true }));\n"
+        parsed = JavaScriptParser().parse_file("test/server.test.js", code)
+        assert parsed.is_test_file is True
+        assert parsed.routes == []
+        assert not any(f.name == "GET /probe" for f in parsed.functions)
+
+    def test_nestjs_controller_in_test_file_produces_no_routes(self):
+        parsed = TypeScriptParser().parse_file("src/__tests__/users.controller.test.ts", _NEST_CONTROLLER)
+        assert parsed.is_test_file is True
+        assert parsed.routes == []
 
 
 class TestSupabaseRouteExtraction:

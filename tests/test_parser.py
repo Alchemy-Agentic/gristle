@@ -598,6 +598,18 @@ class TestRouteExtraction:
         result = parser.parse_file("conftest.py", code)
         assert result.functions[0].is_fixture is True
 
+    def test_routes_in_python_test_files_are_ignored(self):
+        parser = PythonParser()
+        decorator_code = '@app.get("/probe")\ndef probe():\n    return {"ok": True}\n'
+        django_code = 'from django.urls import path\nurlpatterns = [path("probe/", probe_view)]\n'
+        for test_path in ("tests/test_api.py", "test/helpers.py", "src/api_test.py", "conftest.py"):
+            res = parser.parse_file(test_path, decorator_code)
+            assert res.is_test_file is True, test_path
+            assert res.routes == [], test_path
+            assert res.functions[0].entry_point_reason != "route_handler", test_path
+            django_res = parser.parse_file(test_path, django_code)
+            assert django_res.routes == [], test_path
+
 
 class TestEntryPointDetection:
     """Test framework-aware entry point detection with entry_point_reason."""

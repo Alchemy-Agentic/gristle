@@ -58,7 +58,13 @@ logger = logging.getLogger(__name__)
 # 13 = an API client's calls are no longer Route nodes: a `.get('/path', ...)` on a
 # router-like name needs a handler as its last argument and is not awaited, so
 # `api.post('/v1/people', body)` in a browser app stops creating a false route.
-GRAPH_SCHEMA_VERSION = 13
+# 14 = test files never produce Route nodes (or synthetic route-handler functions or
+# router wiring), singular `test/` and `spec/` directories count as test files, and
+# remaining browser API-client calls (function_declaration and destructured parameters,
+# member/subscript access on data-bound roots, Promise chains `.then`/`.catch`/`.finally`,
+# `new` expressions, pure data built-ins, data ternaries, and local object/HTTP-client
+# bindings) stop creating false routes.
+GRAPH_SCHEMA_VERSION = 14
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
