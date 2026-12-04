@@ -279,6 +279,22 @@ def check_dependencies(graph: GraphClient, entry: dict[str, Any]) -> list[CheckR
     return [compare("dependencies", "versions", expected, got, entry.get("known_gap"))]
 
 
+def check_platforms(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(Repository)-[:RUNS_ON]->(Platform)`` facts for the repository."""
+    rows = _rows(
+        graph,
+        "MATCH (:Repository)-[:RUNS_ON]->(p:Platform) "
+        "RETURN p.kind AS kind, p.scope AS scope, coalesce(p.config, '') AS config",
+    )
+
+    def label(kind: str, scope: str, config: str) -> str:
+        return f"{kind} @ {scope} (config={config or '-'})"
+
+    expected = [label(i["kind"], i["scope"], i.get("config", "")) for i in entry["expected"]]
+    got = [label(r["kind"], r["scope"], r["config"]) for r in rows]
+    return [compare("platforms", "repository", expected, got, entry.get("known_gap"))]
+
+
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
     "callers": check_callers,
     "routes": check_routes,
@@ -291,6 +307,7 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "models": check_models,
     "security": check_security,
     "dependencies": check_dependencies,
+    "platforms": check_platforms,
 }
 
 

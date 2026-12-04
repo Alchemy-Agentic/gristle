@@ -3893,6 +3893,49 @@ class QueryEngine:
             "worst_files": worst,
         }
 
+    def get_platforms(self, kind: str | None = None, scope: str | None = None) -> dict[str, Any]:
+        """Return detected platform facts: what the repository runs on, per folder.
+
+        Reads ``(Repository)-[:RUNS_ON]->(Platform)`` nodes, optionally filtered by
+        platform *kind* (e.g. ``"cloudflare_workers"``, ``"d1"``) and/or folder *scope*
+        (e.g. ``"."``, ``"apps/worker"``).
+        """
+        clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if kind is not None:
+            clauses.append("p.kind = $kind")
+            params["kind"] = kind
+        if scope is not None:
+            clauses.append("p.scope = $scope")
+            params["scope"] = scope
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        records = self.graph.execute(
+            f"""
+            MATCH (:Repository)-[:RUNS_ON]->(p:Platform)
+            {where_sql}
+            RETURN p.kind AS kind,
+                   p.scope AS scope,
+                   coalesce(p.config, '') AS config,
+                   coalesce(p.evidence, '') AS evidence,
+                   coalesce(p.source, '') AS source,
+                   coalesce(p.confidence, 0.0) AS confidence
+            ORDER BY p.scope, p.kind
+            """,
+            params or None,
+        ).records
+
+        by_scope: dict[str, list[str]] = {}
+        for rec in records:
+            by_scope.setdefault(rec["scope"], []).append(rec["kind"])
+
+        return {
+            "total": len(records),
+            "kinds": sorted({rec["kind"] for rec in records}),
+            "by_scope": by_scope,
+            "platforms": records,
+        }
+
     # ------------------------------------------------------------------
     # Source code loader
     # ------------------------------------------------------------------

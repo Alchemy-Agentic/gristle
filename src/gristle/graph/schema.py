@@ -64,7 +64,11 @@ logger = logging.getLogger(__name__)
 # member/subscript access on data-bound roots, Promise chains `.then`/`.catch`/`.finally`,
 # `new` expressions, pure data built-ins, data ternaries, and local object/HTTP-client
 # bindings) stop creating false routes.
-GRAPH_SCHEMA_VERSION = 14
+# 15 = platform facts: Repository node, Platform nodes ({kind, scope, config, evidence,
+# source, confidence}), and (Repository)-[:RUNS_ON]->(Platform) edges decided per folder
+# from config files first (wrangler, supabase, prisma, drizzle, framework/hosting configs),
+# then structure, packages, and non-test imports.
+GRAPH_SCHEMA_VERSION = 15
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
@@ -114,6 +118,10 @@ _INDEXES: list[tuple[str, str]] = [
     ("Token", "id"),
     ("Token", "name"),
     ("Token", "category"),
+    ("Repository", "id"),
+    ("Platform", "id"),
+    ("Platform", "kind"),
+    ("Platform", "scope"),
 ]
 
 # Full-text indexes for docstring search.

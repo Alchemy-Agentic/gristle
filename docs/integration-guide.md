@@ -66,6 +66,8 @@ This clones the repo and runs full ingestion in one step.
 | `Variable` | `id`, `name`, `qualified_name`, `file_path`, `start_line`, `end_line`, `kind`, `value_kind`, `is_exported` | Module-level const/let/var (TS/JS) or module assignment (Python) that isn't a function or class — config objects, validation schemas, registries, constants. `kind`: `const`/`let`/`var`/`assignment`; `value_kind`: `object`/`array`/`call`/`new`/`literal`/`reference` |
 | `Flag` | `id`, `key`, `in_registry`, `in_db`, `retired`, `orphan`, `registry_default`, `db_seeded_enabled`, `gates_count`, `description`, `line` | Feature flag, merged per key across a client registry object (`const featureFlags = { KEY: bool }`) and DB migration rows on a configured flag table (`feature_flags`). `in_registry`/`in_db` say which surfaces declare it; `orphan` = checked in code but defined nowhere; `retired` = removed by a cleanup migration (reversal/rollback scripts excluded); `registry_default` is the static default. Detection is convention-configured (`GRISTLE_FLAG_*` settings), defaulting to the Supabase/`useFeatureFlag` shape. Query with `gristle_flag_analysis` |
 | `Token` | `id`, `name`, `raw_name`, `value`, `category`, `source_kind`, `references`, `file_path`, `line` | Design token — a CSS custom property (`--primary: 215 75% 25%`) from a `:root` selector or a Tailwind v4 `@theme` block. `category` is inferred (`color`/`spacing`/`typography`/`radius`/`shadow`/`z_index`/`animation`/`other`); `source_kind` is `css_theme` (the v4 utility layer) or `css_root` (semantic values); `references` are the token names this value points at via `var(--x)` (a v4 `--color-primary: hsl(var(--primary))` references `--primary`). Deduped per name (first/`:root` definition wins). Query with `gristle_tokens` |
+| `Repository` | `id`, `repo_id`, `name` | Root node for the ingested repository, linked to detected `Platform` facts via `RUNS_ON` |
+| `Platform` | `id`, `kind`, `scope`, `config`, `evidence`, `source`, `confidence` | Detected runtime, framework, database, or hosting platform fact per folder (`scope`: `"."` or relative directory). Decided from config files first (`wrangler.toml/json/jsonc`, `supabase/config.toml`, `schema.prisma`, `drizzle.config.*`, framework/hosting configs), then project structure, package manifests, and non-test imports. `config` holds the authoritative config path (or `""` when package/structure-only); `evidence` names the proving files/keys/packages and never stores secret or `[vars]` values. Query with `gristle_platforms` |
 
 ### Edge Types
 
@@ -102,10 +104,11 @@ This clones the repo and runs full ingestion in one step.
 | `CALLS_RPC` | Function | DBFunction | Code invokes a Postgres stored function via `supabase.rpc('name', {...})`. Created only when `'name'` matches a declared `DBFunction`, so a stray `.rpc()` on another client never links. Extends the route→DB path to stored procedures — and with the `DBFunction-[:USES_MODEL]->Model` edges above, all the way to the tables the procedure mutates (they appear in a `request_trace` subgraph) |
 | `USES_TOKEN` | Function | Token | A component/function uses a design token — resolved from a literal `className` utility class (a Tailwind prefix→namespace map: `bg-primary`→`--color-primary`, `p-4`→`--spacing-4`, `text-lg` vs `text-primary` disambiguated by which token exists) or a `var(--x)` reference in its body. **Name-gated**: only a class/var that resolves to a real `Token` yields an edge (stock utilities like `flex`, default-scale classes, and arbitrary `bg-[#fff]` values produce nothing). Feeds each token's `used_by` count and the dead-token / retire-candidate signal |
 | `GATES` | Flag | Function | A feature flag gates a function that checks it, via a configured check call (`useFeatureFlag('K')`, `isFeatureFlagEnabled(sb, 'K', id)`), a direct flag-table read (`.from('feature_flags').eq('id','K')`), or a registry/cache member read (`featureFlags.K` / `runtimeFlagCache.K`). A key passed as a `const` resolves to the const's value. The count mirrors `Flag.gates_count`; a registry flag with zero gates is a retire candidate. Key extraction is position-configured, so a non-key string argument (a log tag) is never taken as the key |
+| `RUNS_ON` | Repository | Platform | The repository runs on a detected platform fact (`Platform.kind`) in folder `Platform.scope`, backed by `Platform.config` and `Platform.evidence` |
 
 ### Indexes
 
-36 property indexes on node `id`, `name`, `qualified_name`, `file_path`, `path`, `module_path`, `method`, `doc_type`, `orm`. Two full-text indexes on `Function.docstring` and `Class.docstring`.
+40 property indexes on node `id`, `name`, `qualified_name`, `file_path`, `path`, `module_path`, `method`, `doc_type`, `orm`, `kind`, `scope`. Two full-text indexes on `Function.docstring` and `Class.docstring`.
 
 ---
 
@@ -576,6 +579,12 @@ Design-system **drift** — styling that bypasses the design tokens (*"what in t
 - **`worst_files`** — ranked by total drift (where to start cleaning up).
 
 Pair with `gristle_tokens` (what tokens exist / are unused) for the full design-system picture. Deciding what *should* become a token is a judgment call for the caller. See the `Function` node's `hardcoded_colors`/`off_scale_values`/`inline_style_count` in **Graph Schema**.
+
+---
+
+### `gristle_platforms(kind?, scope?, repo_id?)`
+
+List detected platform facts — what the repository runs on, per folder (`(Repository)-[:RUNS_ON]->(Platform)`). Returns `total`, distinct sorted `kinds`, a `by_scope` map (`{scope: [kind, ...]}`), and the `platforms` list (`kind`, `scope`, `config`, `evidence`, `source`, `confidence`). Pass `kind` (e.g. `"cloudflare_workers"`, `"d1"`, `"hono"`) and/or `scope` (e.g. `"."`, `"apps/worker"`) to filter.
 
 ---
 

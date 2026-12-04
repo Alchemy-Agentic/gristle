@@ -570,3 +570,30 @@ class TokenExtractionResult:
     uses_created: int = 0  # Function-[:USES_TOKEN]->Token edges
     nodes_created: int = 0
     relationships_created: int = 0
+
+
+@dataclass(slots=True)
+class ParsedPlatform:
+    """A runtime, framework, database, or hosting platform fact for a folder scope.
+
+    Extracted from configuration files first (wrangler, supabase, prisma, drizzle,
+    framework configs), then project structure, then package manifests, then code
+    imports. Written as ``(Repository)-[:RUNS_ON]->(Platform {kind, scope, config,
+    evidence, source, confidence})``.
+    """
+
+    kind: str  # Canonical stack kind (e.g. "cloudflare_workers", "d1", "hono")
+    scope: str  # Folder scope: "." for repo root, or relative dir (e.g. "apps/worker")
+    config: str = ""  # Authoritative config file path if detected from config, else ""
+    evidence: str = ""  # Semicolon-joined evidence (file paths, package/binding names; never secret values)
+    source: str = "package"  # Highest-trust tier: "config" | "structure" | "package" | "import"
+    confidence: float = 0.85
+
+
+@dataclass(slots=True)
+class PlatformExtractionResult:
+    """Result of the platform-facts extraction phase."""
+
+    platforms_found: int = 0  # Distinct (kind, scope) Platform nodes
+    nodes_created: int = 0
+    relationships_created: int = 0
