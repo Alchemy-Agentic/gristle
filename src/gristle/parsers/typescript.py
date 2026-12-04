@@ -41,8 +41,8 @@ _TEST_FILE_RE = re.compile(
     r"|__mocks__"  # __mocks__/ directory
     r"|\.test\."  # file.test.ts
     r"|\.spec\."  # file.spec.ts
-    r"|(?:^|/)tests/"  # tests/ directory at segment boundary
-    r"|(?:^|/)specs/"  # specs/ directory at segment boundary
+    r"|(?:^|/)tests?/"  # test/ or tests/ directory at segment boundary
+    r"|(?:^|/)specs?/"  # spec/ or specs/ directory at segment boundary
     r")",
     re.IGNORECASE,
 )
@@ -147,6 +147,9 @@ class TypeScriptParser(LanguageParser):
         # check as a const (`const QC='K'; isFeatureFlagEnabled(sb, QC, id)`) resolves
         # to 'K'. Set per file in parse_file; only consulted at flag-key positions.
         self._flag_const_bindings: dict[str, str] = {}
+        self._synth_route_handlers: list[ParsedFunction] = []
+        self._dynamic_router_names: set[str] = set()
+        self._non_router_names: set[str] = set()
 
     @property
     def language_name(self) -> str:
@@ -200,12 +203,20 @@ class TypeScriptParser(LanguageParser):
 
         # Extract TODOs from comments
         file_todos = self._extract_todos(root, src)
-        # Extract routes and auth middleware paths
-        routes = self._extract_routes(root, src, file_path)
-        # Inline arrow/function route handlers become real Function nodes.
-        functions.extend(self._synth_route_handlers)
-        auth_mw_paths, router_uses, router_mounts = self._extract_router_wiring(root, src)
-        router_exports = self._extract_router_exports(root, src)
+        # Extract routes and auth middleware paths (never from test files)
+        if not is_test_file:
+            routes = self._extract_routes(root, src, file_path)
+            # Inline arrow/function route handlers become real Function nodes.
+            functions.extend(self._synth_route_handlers)
+            auth_mw_paths, router_uses, router_mounts = self._extract_router_wiring(root, src)
+            router_exports = self._extract_router_exports(root, src)
+        else:
+            self._synth_route_handlers = []
+            self._dynamic_router_names = set()
+            self._non_router_names = set()
+            routes = []
+            auth_mw_paths, router_uses, router_mounts = [], [], []
+            router_exports = {}
         # Extract test cases (describe/it/test blocks) from test files
         test_cases = self._extract_test_cases(root, src, file_path) if is_test_file else []
 
@@ -2193,10 +2204,11 @@ class TypeScriptParser(LanguageParser):
     @staticmethod
     def _strip_type_wrapper(node: Node) -> Node:
         """Unwrap TS type wrappers around a value — ``x satisfies T``, ``x as T``,
-        ``(x)`` — to the value itself (``{ fetch } satisfies ExportedHandler`` is a
+        ``x!``, ``(x)`` — to the value itself (``{ fetch } satisfies ExportedHandler`` is a
         common way to type a Cloudflare Worker handler)."""
         while (
-            node.type in ("satisfies_expression", "as_expression", "parenthesized_expression") and node.named_children
+            node.type in ("satisfies_expression", "as_expression", "non_null_expression", "parenthesized_expression")
+            and node.named_children
         ):
             node = node.named_children[0]
         return node
@@ -2474,7 +2486,7 @@ class TypeScriptParser(LanguageParser):
         self._data_bindings = self._collect_data_bindings(root, src)
         # Inline arrow/function handlers synthesized during this call; drained by
         # parse_file into ParsedFile.functions so they become Function nodes.
-        self._synth_route_handlers: list[ParsedFunction] = []
+        self._synth_route_handlers = []
 
         # Next.js app router convention: file path IS the route
         if _NEXTJS_PAGE_RE.search(file_path):
@@ -2634,6 +2646,8 @@ class TypeScriptParser(LanguageParser):
         text = self._text(base, src).lower()
         name = text.split(".")[-1]
         dynamic: set[str] = getattr(self, "_dynamic_router_names", set())
+        if base.type == "identifier" and name in getattr(self, "_non_router_names", set()) and name not in dynamic:
+            return None
         return name if name in _ROUTER_OBJECT_NAMES or name in dynamic else None
 
     def _router_receiver(self, func_node: Node, src: bytes) -> str | None:
@@ -2848,6 +2862,18 @@ class TypeScriptParser(LanguageParser):
 
         return paths, uses, mounts
 
+    # HTTP client factories whose return value is never a server router, even if
+    # bound to a conventional router name like `api`.
+    _CLIENT_FACTORY_CALLEES = frozenset(
+        {
+            "axios.create",
+            "ky.create",
+            "ky.extend",
+            "ofetch.create",
+            "wretch",
+        }
+    )
+
     def _detect_router_variables(self, root: Node, src: bytes) -> set[str]:
         """Detect variable names assigned from router/app framework constructors.
 
@@ -2862,10 +2888,13 @@ class TypeScriptParser(LanguageParser):
         Declarations are found at any depth: a router is as often built inside a
         ``function makeRoutes() { ... }`` factory or behind ``export`` as at the top
         level. Also records ``const x = createRoute({...})`` definitions in
-        ``self._openapi_route_defs`` for ``router.openapi(x, handler)``, and which
-        constructor call each named chain starts from in ``self._chain_root_names``.
+        ``self._openapi_route_defs`` for ``router.openapi(x, handler)``, which
+        constructor call each named chain starts from in ``self._chain_root_names``,
+        and local variables explicitly bound to plain objects or HTTP clients in
+        ``self._non_router_names``.
         """
         names: set[str] = set()
+        non_routers: set[str] = set()
         self._openapi_route_defs: dict[str, Node] = {}
         self._chain_root_names: dict[int, str] = {}
 
@@ -2876,11 +2905,20 @@ class TypeScriptParser(LanguageParser):
             value_node = decl.child_by_field_name("value")
             if not name_node or not value_node or name_node.type != "identifier":
                 continue
-            if value_node.type == "call_expression":
-                func = value_node.child_by_field_name("function")
-                if func is not None and self._text(func, src) == "createRoute":
-                    self._openapi_route_defs[self._text(name_node, src)] = value_node
-                    continue
+            unwrapped = self._strip_type_wrapper(value_node)
+            if unwrapped.type == "object":
+                non_routers.add(self._text(name_node, src).lower())
+                continue
+            if unwrapped.type == "call_expression":
+                func = unwrapped.child_by_field_name("function")
+                if func is not None:
+                    callee = self._text(func, src)
+                    if callee == "createRoute":
+                        self._openapi_route_defs[self._text(name_node, src)] = unwrapped
+                        continue
+                    if callee.lower() in self._CLIENT_FACTORY_CALLEES:
+                        non_routers.add(self._text(name_node, src).lower())
+                        continue
             base = self._router_chain_base(value_node, src)
             if (
                 base is not None
@@ -2891,6 +2929,7 @@ class TypeScriptParser(LanguageParser):
                 names.add(name)
                 self._chain_root_names[base.start_byte] = name
 
+        self._non_router_names = non_routers
         return names
 
     def _extract_router_exports(self, root: Node, src: bytes) -> dict[str, str]:
@@ -3282,11 +3321,12 @@ class TypeScriptParser(LanguageParser):
         return found
 
     def _is_test_file(self, file_path: str, root: Node, src: bytes) -> bool:
-        """Test location or suffix (``__tests__/``, ``.test.ts``), or a ``test-*.ts`` /
-        ``spec-*.ts`` file that actually contains top-level test blocks."""
-        if _TEST_FILE_RE.search(file_path):
+        """Test location or suffix (``__tests__/``, ``test/``, ``.test.ts``), or a
+        ``test-*.ts`` / ``spec-*.ts`` file that actually contains top-level test blocks."""
+        normalized = file_path.replace("\\", "/")
+        if _TEST_FILE_RE.search(normalized):
             return True
-        if not _TEST_NAMED_FILE_RE.search(file_path):
+        if not _TEST_NAMED_FILE_RE.search(normalized):
             return False
         for stmt in root.children:
             if stmt.type != "expression_statement" or not stmt.named_children:
@@ -3419,7 +3459,7 @@ class TypeScriptParser(LanguageParser):
         )
 
     # Values a route handler never is: an argument of one of these kinds is request
-    # data, as in a client call `api.post('/v1/people', { name })`.
+    # data, as in a client call `api.post('/v1/people', { name })` or `new FormData()`.
     _DATA_VALUE_TYPES = frozenset(
         {
             "object",
@@ -3434,30 +3474,81 @@ class TypeScriptParser(LanguageParser):
             "binary_expression",
             "unary_expression",
             "await_expression",
+            "new_expression",
         }
     )
+
+    # Pure data-producing built-in calls that never return an HTTP route handler.
+    _DATA_CALL_NAMES = frozenset(
+        {
+            "JSON.stringify",
+            "JSON.parse",
+            "Object.assign",
+            "Object.fromEntries",
+            "Object.keys",
+            "Object.values",
+            "Object.entries",
+            "Array.from",
+            "structuredClone",
+            "encodeURIComponent",
+            "encodeURI",
+            "String",
+            "Number",
+            "Boolean",
+            "BigInt",
+            "Date.now",
+        }
+    )
+
+    _PROMISE_CHAIN_METHODS = frozenset({"then", "catch", "finally"})
 
     def _is_route_registration(self, call: Node, callback_nodes: list[Node], src: bytes) -> bool:
         """Whether ``x.get('/path', ...)`` registers a route rather than calling an API.
 
         A client wrapper looks the same (``api.get('/v1/people')``,
         ``api.post('/v1/people', body)``), so a registration must pass a handler as
-        its last argument, and its result is never awaited. The last argument is a
-        handler when it is a function, a call (a factory or wrapper), a member
+        its last argument, and its result is never awaited or Promise-chained
+        (``.then()`` / ``.catch()`` / ``.finally()``). The last argument is a
+        handler when it is a function, a call (a factory or wrapper, not a pure data
+        built-in like ``JSON.stringify``), a member on a non-data receiver
         (``controller.create``), a spread, an array of handlers, or a name not bound
-        in this file to data: a parameter, a ``for...of`` variable, an array
-        destructuring (``const [form] = useState()``), or a ``const`` holding a literal.
+        in this file to data: an enclosing function parameter (plain or destructured),
+        a ``for...of`` variable, an array destructuring (``const [form] = useState()``),
+        or a ``const`` holding a data expression.
         Known limit: an awaited registration (``await app.get(...)`` in an async
         setup) is not read as a route.
         """
         if not callback_nodes:
             return False
+        expr = call
         parent = call.parent
         while parent is not None and parent.type == "parenthesized_expression":
+            expr = parent
             parent = parent.parent
         if parent is not None and parent.type == "await_expression":
             return False
+        if parent is not None and parent.type == "member_expression" and parent.child_by_field_name("object") == expr:
+            prop = parent.child_by_field_name("property")
+            if prop is not None and self._text(prop, src) in self._PROMISE_CHAIN_METHODS:
+                return False
         return self._is_handler_value(callback_nodes[-1], src)
+
+    def _is_data_call(self, node: Node, src: bytes) -> bool:
+        """Whether a ``call_expression`` is a built-in that always returns data."""
+        if node.type != "call_expression":
+            return False
+        func = node.child_by_field_name("function")
+        return func is not None and self._text(func, src) in self._DATA_CALL_NAMES
+
+    def _member_root(self, node: Node) -> Node:
+        """Walk ``a.b[0]?.c`` down to its base expression ``a``."""
+        cur = self._strip_type_wrapper(node)
+        while cur.type in ("member_expression", "subscript_expression"):
+            obj = cur.child_by_field_name("object")
+            if obj is None:
+                break
+            cur = self._strip_type_wrapper(obj)
+        return cur
 
     def _is_handler_value(self, node: Node, src: bytes) -> bool:
         """Whether an argument can be a route handler (see :meth:`_is_route_registration`).
@@ -3469,6 +3560,22 @@ class TypeScriptParser(LanguageParser):
             return bool(items) and all(self._is_handler_value(c, src) for c in items)
         if node.type in self._DATA_VALUE_TYPES:
             return False
+        if node.type == "call_expression":
+            return not self._is_data_call(node, src)
+        if node.type == "ternary_expression":
+            consequence = node.child_by_field_name("consequence")
+            alternative = node.child_by_field_name("alternative")
+            return (
+                consequence is not None
+                and alternative is not None
+                and self._is_handler_value(consequence, src)
+                and self._is_handler_value(alternative, src)
+            )
+        if node.type in ("member_expression", "subscript_expression"):
+            root_obj = self._member_root(node)
+            if root_obj.type == "identifier":
+                return not self._bound_to_data(root_obj, src)
+            return not self._is_data_literal(root_obj, src)
         if node.type == "identifier":
             return not self._bound_to_data(node, src)
         return True
@@ -3484,39 +3591,77 @@ class TypeScriptParser(LanguageParser):
                 flat.append(node)
         return flat
 
+    def _binding_names(self, node: Node | None, src: bytes) -> set[str]:
+        """Identifiers bound by a parameter or destructuring pattern."""
+        if node is None:
+            return set()
+        if node.type in ("identifier", "shorthand_property_identifier_pattern"):
+            return {self._text(node, src)}
+        if node.type in ("required_parameter", "optional_parameter"):
+            return self._binding_names(node.child_by_field_name("pattern"), src)
+        if node.type in ("assignment_pattern", "object_assignment_pattern"):
+            return self._binding_names(node.child_by_field_name("left"), src)
+        if node.type == "pair_pattern":
+            return self._binding_names(node.child_by_field_name("value"), src)
+        if node.type in ("object_pattern", "array_pattern", "rest_pattern"):
+            names: set[str] = set()
+            for child in node.named_children:
+                names.update(self._binding_names(child, src))
+            return names
+        return set()
+
     def _bound_to_data(self, ident: Node, src: bytes) -> bool:
         """Whether a name passed as a route's last argument is bound to data, not a
-        handler: an enclosing function's parameter or ``for...of`` variable, or (when
-        no function, import or other value in the file shares the name) an array
-        destructuring or a ``const`` holding a literal."""
+        handler: an enclosing function's parameter or ``for...of`` variable (plain or
+        destructured), or (when no function, import or other value in the file shares
+        the name) an array destructuring or a ``const`` holding a data expression."""
         name = self._text(ident, src)
         scope = ident.parent
         while scope is not None:
-            if scope.type == "for_in_statement":
-                left = scope.child_by_field_name("left")
-                if left is not None and self._text(left, src) == name:
-                    return True
-            if scope.type in ("function_expression", "function", "arrow_function", "method_definition"):
+            if scope.type == "for_in_statement" and name in self._binding_names(scope.child_by_field_name("left"), src):
+                return True
+            if scope.type in (
+                "function_declaration",
+                "generator_function_declaration",
+                "function_expression",
+                "function",
+                "generator_function",
+                "arrow_function",
+                "method_definition",
+            ):
                 params = scope.child_by_field_name("parameters")
-                if params is None and scope.type == "arrow_function":
-                    single = scope.child_by_field_name("parameter")
-                    if single is not None and self._text(single, src) == name:
-                        return True
+                if (
+                    params is None
+                    and scope.type == "arrow_function"
+                    and name in self._binding_names(scope.child_by_field_name("parameter"), src)
+                ):
+                    return True
                 for param in params.named_children if params else []:
-                    bound = self._text(param, src).split(":")[0].split("=")[0].strip().lstrip(".")
-                    if bound == name:
+                    if name in self._binding_names(param, src):
                         return True
             scope = scope.parent
         data, callable_ = getattr(self, "_data_bindings", (set(), set()))
         return name in data and name not in callable_
 
-    def _is_data_literal(self, node: Node) -> bool:
-        """A ``const`` value that holds data: a literal, or an array that is empty or holds
-        a literal. An array of names or functions (``const guards = [auth, check]``) may be a
-        handler list, so it does not count."""
+    def _is_data_literal(self, node: Node, src: bytes) -> bool:
+        """A ``const`` value that holds data: a literal, a ``new`` expression, a pure
+        data call (``JSON.stringify``), a ternary whose branches both hold data, or an
+        array that is empty or holds a data literal. An array of names or functions
+        (``const guards = [auth, check]``) may be a handler list, so it does not count."""
         if node.type == "array":
             items = [c for c in node.named_children if c.type != "comment"]
-            return not items or any(self._is_data_literal(self._strip_type_wrapper(c)) for c in items)
+            return not items or any(self._is_data_literal(self._strip_type_wrapper(c), src) for c in items)
+        if node.type == "call_expression":
+            return self._is_data_call(node, src)
+        if node.type == "ternary_expression":
+            consequence = node.child_by_field_name("consequence")
+            alternative = node.child_by_field_name("alternative")
+            return (
+                consequence is not None
+                and alternative is not None
+                and self._is_data_literal(self._strip_type_wrapper(consequence), src)
+                and self._is_data_literal(self._strip_type_wrapper(alternative), src)
+            )
         return node.type in self._DATA_VALUE_TYPES
 
     def _collect_data_bindings(self, root: Node, src: bytes) -> tuple[set[str], set[str]]:
@@ -3531,9 +3676,9 @@ class TypeScriptParser(LanguageParser):
                 if name_node is None:
                     continue
                 if name_node.type == "array_pattern":
-                    data.update(self._text(c, src) for c in name_node.named_children if c.type == "identifier")
+                    data.update(self._binding_names(name_node, src))
                 elif name_node.type == "identifier":
-                    if value is not None and self._is_data_literal(self._strip_type_wrapper(value)):
+                    if value is not None and self._is_data_literal(self._strip_type_wrapper(value), src):
                         data.add(self._text(name_node, src))
                     else:
                         other.add(self._text(name_node, src))
@@ -3876,12 +4021,20 @@ class JavaScriptParser(LanguageParser):
         self._ts_parser._collect_string_bindings(root, src)
         classes = self._ts_parser._extract_classes(root, src, file_path)
         functions = self._ts_parser._extract_module_functions(root, src, file_path)
-        # Extract routes now so inline arrow/function handlers can be drained into
-        # `functions` (becoming Function nodes) before the security scan below.
-        routes = self._ts_parser._extract_routes(root, src, file_path)
-        functions.extend(self._ts_parser._synth_route_handlers)
-        auth_mw_paths, router_uses, router_mounts = self._ts_parser._extract_router_wiring(root, src)
-        router_exports = self._ts_parser._extract_router_exports(root, src)
+        # Extract routes now (never from test files) so inline arrow/function handlers
+        # can be drained into `functions` (becoming Function nodes) before the security scan below.
+        if not is_test_file:
+            routes = self._ts_parser._extract_routes(root, src, file_path)
+            functions.extend(self._ts_parser._synth_route_handlers)
+            auth_mw_paths, router_uses, router_mounts = self._ts_parser._extract_router_wiring(root, src)
+            router_exports = self._ts_parser._extract_router_exports(root, src)
+        else:
+            self._ts_parser._synth_route_handlers = []
+            self._ts_parser._dynamic_router_names = set()
+            self._ts_parser._non_router_names = set()
+            routes = []
+            auth_mw_paths, router_uses, router_mounts = [], [], []
+            router_exports = {}
 
         file_security = (
             detect_hardcoded_secrets(content, "javascript") + detect_sql_injection(content, "javascript")

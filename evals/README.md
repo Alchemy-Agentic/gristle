@@ -29,6 +29,7 @@ dropped afterward.
 | File | Repository | What it is for |
 |---|---|---|
 | `truth/hono-fixture.toml` | `fixtures/hono-app` (in this repo) | Offline and deterministic. A small Hono service where each file exercises one pattern a real application was measured to get wrong |
+| `truth/cloudflare-worker.toml` | `fixtures/cloudflare-worker` (in this repo) | Offline and deterministic. A small Cloudflare Worker + React client monorepo covering Worker routes, mounted Hono sub-apps, path-scoped auth, client calls, and test-file exclusion |
 | `truth/realworld-express.toml` | A public Express and Prisma app, cloned at a pinned commit | A real codebase nobody wrote for Gristle. Cached under `~/.cache/gristle-evals` |
 
 A truth set for a private repository belongs outside this repository: its entries name

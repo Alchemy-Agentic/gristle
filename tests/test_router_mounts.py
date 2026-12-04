@@ -320,6 +320,14 @@ class TestRouterMountResolution:
                     "import { Hono } from 'hono';\n"
                     "import { chat } from '../routes/chat.js';\n"
                     "const app = new Hono();\n"
+                    "app.get('/probe', (c) => c.text('ok'));\n"
+                    "app.route('/', chat);\n"
+                ),
+                "test/helpers.ts": (
+                    "import { Hono } from 'hono';\n"
+                    "import { chat } from '../src/routes/chat.js';\n"
+                    "const app = new Hono();\n"
+                    "app.get('/helper-probe', (c) => c.text('ok'));\n"
                     "app.route('/', chat);\n"
                 ),
                 "src/routes/chat.ts": _CHAT,

@@ -1,0 +1,70 @@
+# Truth set for evals/fixtures/cloudflare-worker.
+#
+# Every expectation below was hand-verified by reading the fixture source, never copied
+# from Gristle's output.
+
+[repo]
+path = "../fixtures/cloudflare-worker"
+
+# ---------------------------------------------------------------- routes
+# route = "METHOD full path as served"; auth = behind an authentication check.
+
+# Entry Worker: GET / and GET /health are registered before app.use('/v1/*', requireAuth());
+# GET /v1/me is behind it.
+[[routes]]
+file = "apps/worker/src/index.ts"
+expected = [
+    { route = "GET /", auth = false },
+    { route = "GET /health", auth = false },
+    { route = "GET /v1/me", auth = true },
+]
+
+# Mounted sub-app: app.route('/v1/tasks', tasks) under app.use('/v1/*', requireAuth()).
+# Test files also mount `tasks` on bare test apps; those must not strip auth.
+[[routes]]
+file = "apps/worker/src/routes/tasks.ts"
+expected = [
+    { registered = "GET /", route = "GET /v1/tasks", auth = true },
+    { registered = "GET /:id", route = "GET /v1/tasks/:id", auth = true },
+    { registered = "POST /", route = "POST /v1/tasks", auth = true },
+    { registered = "PATCH /:id", route = "PATCH /v1/tasks/:id", auth = true },
+    { registered = "DELETE /:id", route = "DELETE /v1/tasks/:id", auth = true },
+]
+
+# Browser API client and React screen calls must never become routes.
+[[routes]]
+file = "apps/web/src/lib/api.ts"
+expected = []
+
+[[routes]]
+file = "apps/web/src/screens/Tasks.tsx"
+expected = []
+
+# Test files (singular `test/` helper and `src/__tests__/*.test.ts`) must never become routes.
+[[routes]]
+file = "apps/worker/test/helpers.ts"
+expected = []
+
+[[routes]]
+file = "apps/worker/src/__tests__/tasks.test.ts"
+expected = []
+
+# Only the two intentionally public Worker routes should be reported unauthenticated.
+[unauthenticated]
+expected = [
+    "GET /",
+    "GET /health",
+]
+
+# ---------------------------------------------------------------- test file classification
+
+[test_files]
+test = [
+    "apps/worker/test/helpers.ts",
+    "apps/worker/src/__tests__/tasks.test.ts",
+]
+not_test = [
+    "apps/worker/src/index.ts",
+    "apps/worker/src/routes/tasks.ts",
+    "apps/web/src/screens/Tasks.tsx",
+]

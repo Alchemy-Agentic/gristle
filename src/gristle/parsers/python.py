@@ -23,7 +23,7 @@ from gristle.parsers.base import LanguageParser
 _TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX|BUG|WARN(?:ING)?)\b[:\s]*(.*)", re.IGNORECASE)
 
 # Test file detection
-_TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_|tests/|_test\.py|conftest\.py)", re.IGNORECASE)
+_TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_|tests?/|conftest\.py)|_test\.py$", re.IGNORECASE)
 
 # Test function/method detection
 _TEST_FUNC_RE = re.compile(r"^test_")
@@ -70,7 +70,7 @@ class PythonParser(LanguageParser):
         root = tree.root_node
         src = content.encode()
 
-        is_test_file = bool(_TEST_FILE_RE.search(file_path))
+        is_test_file = bool(_TEST_FILE_RE.search(file_path.replace("\\", "/")))
         functions = self._extract_module_functions(root, src, file_path)
         classes = self._extract_classes(root, src, file_path)
         variables = self._extract_module_variables(root, src, file_path)
@@ -111,12 +111,13 @@ class PythonParser(LanguageParser):
             if reason:
                 func.is_entry_point = True
                 func.entry_point_reason = reason
-            # Extract routes from decorators
-            route = self._route_from_decorators(func, file_path)
-            if route:
-                routes.append(route)
-                func.is_entry_point = True
-                func.entry_point_reason = "route_handler"
+            # Extract routes from decorators (never from test files)
+            if not is_test_file:
+                route = self._route_from_decorators(func, file_path)
+                if route:
+                    routes.append(route)
+                    func.is_entry_point = True
+                    func.entry_point_reason = "route_handler"
 
         # Also process methods
         for cls in classes:
@@ -129,7 +130,7 @@ class PythonParser(LanguageParser):
                     method.entry_point_reason = reason
 
         # Django URLconf routes (urls.py: path()/re_path()/url()/router.register)
-        if "urlpatterns" in content:
+        if not is_test_file and "urlpatterns" in content:
             routes.extend(self._extract_django_routes(root, src, file_path))
 
         # Extract nested classes (classes defined inside functions, common in pytest)
