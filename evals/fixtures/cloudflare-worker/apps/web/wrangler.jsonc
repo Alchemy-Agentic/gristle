@@ -1,0 +1,6 @@
+{
+  // Static frontend deployed on Cloudflare Pages (JSONC comments + trailing comma)
+  "name": "task-board-web",
+  "compatibility_date": "2026-01-15",
+  "pages_build_output_dir": "dist",
+}

@@ -466,6 +466,10 @@ It then emits **`Function-[:USES_TOKEN]->Token`** edges: the TS parser captures 
 
 Finally, the TS parser records per-function **drift** — styling that BYPASSES the tokens — as `Function` properties: `hardcoded_colors` (hex/rgb/hsl literals in a className arbitrary value or inline `style`), `off_scale_values` (arbitrary dimensions like `text-[10px]`), and `inline_style_count`. Scoped to styling context (never bare hex in chart/SVG code); colors referencing a token (`hsl(var(--x))`), state-variant arbitraries, and `style={var}` passthroughs are excluded. `get_drift()` / `gristle_drift` aggregates these into a summary, recurring hardcoded colors (candidate new tokens), and the worst-offending files — the *"what doesn't match the design system?"* audit.
 
+#### Platform Phase
+
+Runs after the Token Phase as an isolated enrichment phase. `PlatformExtractor` walks only platform-relevant config/manifest/structure files (explicitly excluding `.env*` and `.dev.vars*`) and passes them plus parsed non-test imports to `parsers.platforms.detect_platforms_from_files`. It decides platform facts per folder (`scope`: `"."` or relative directory) in strict trust order — configuration files first (`wrangler.toml/json/jsonc`, `supabase/config.toml`, `schema.prisma`, `drizzle.config.*`, framework/hosting configs), then project structure, then package manifests (`package.json`, `pyproject.toml`, `requirements.txt`, `go.mod`, `Cargo.toml`, `Gemfile`, `composer.json`), then non-test imports — never storing `[vars]` or secret values. It writes one `Repository` node and `(Repository)-[:RUNS_ON]->(Platform {id, kind, scope, config, evidence, source, confidence})` via `BatchCollector`. Queried by `get_platforms()` / `gristle_platforms`.
+
 ### Phase 3: Process Documentation
 
 1. Walk the repo again for `.md` / `.mdx` files.

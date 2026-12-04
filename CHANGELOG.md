@@ -6,12 +6,26 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 14. Existing graphs should be re-ingested** — they hold false call
-edges, routes and unauthenticated-route flags that this release stops producing. A consumer that keys
-re-ingestion on `schema_version` will refresh on its next access. (10 brought the
-call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the
-type-only import flag and the ingested commit below; 13 drops API-client calls from routes;
-14 drops routes from test files and remaining API-client call patterns.)
+**Graph schema version 9 -> 15. Existing graphs should be re-ingested** — they hold false call
+edges, routes and unauthenticated-route flags that this release stops producing, and lack the new
+`Repository`/`Platform` nodes. A consumer that keys re-ingestion on `schema_version` will refresh
+on its next access. (10 brought the call-edge, route, and dependency fixes; 11 the auth, dispatch,
+and test-file ones; 12 the type-only import flag and the ingested commit below; 13 drops API-client
+calls from routes; 14 drops routes from test files and remaining API-client call patterns; 15 adds
+per-folder platform facts via `(Repository)-[:RUNS_ON]->(Platform)`.)
+
+### Added
+- **Platform facts per folder (`(Repository)-[:RUNS_ON]->(Platform)`).** Gristle now records what
+  each repository runs on per folder (`scope`), decided from configuration files first
+  (`wrangler.toml`/`wrangler.json`/`wrangler.jsonc` including Cloudflare Workers, Pages, D1, KV,
+  R2, Durable Objects, Queues, and Workers AI; `supabase/config.toml`; `schema.prisma`;
+  `drizzle.config.*`; framework and hosting configs), then project structure, package manifests
+  (`package.json`, `pyproject.toml`, `requirements.txt`, `go.mod`, `Cargo.toml`, `Gemfile`,
+  `composer.json`), and non-test imports. Never reads `.env*`/`.dev.vars*` or stores `[vars]` or
+  secret values. Exposed via `QueryEngine.get_platforms()`, the `gristle_platforms` MCP tool, and
+  the `[platforms]` precision harness check. Additive schema change: adds `Repository` (`id`,
+  `repo_id`, `name`), `Platform` (`id`, `kind`, `scope`, `config`, `evidence`, `source`,
+  `confidence`), and `RUNS_ON`.
 
 ### Fixed
 - **Test files no longer create routes, and remaining browser API-client calls are dropped.**

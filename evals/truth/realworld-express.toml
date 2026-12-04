@@ -123,3 +123,11 @@ expected = [
     { name = "slugify", declared = "^1.6.0", resolved = "1.6.6" },
     { name = "@prisma/client", declared = "^4.16.1", resolved = "4.16.2" },
 ]
+
+[platforms]
+expected = [
+    { kind = "postgres", scope = ".", config = "src/prisma/schema.prisma" },
+    { kind = "prisma", scope = ".", config = "src/prisma/schema.prisma" },
+    { kind = "express", scope = ".", config = "" },
+    { kind = "node", scope = ".", config = "" },
+]
