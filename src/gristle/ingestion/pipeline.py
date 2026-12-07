@@ -66,6 +66,7 @@ class IngestionResult:
     models_found: int = 0
     model_fields_found: int = 0
     model_relations_found: int = 0
+    platforms_found: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -423,6 +424,30 @@ class IngestionPipeline:
         except Exception as e:
             logger.warning("Token phase failed: %s", e, exc_info=True)
             result.errors.append(f"Token phase failed: {e}")
+
+        # Platform phase: Detect what the repository runs on per folder (config files first,
+        # then structure, manifests, and imports) and write (Repository)-[:RUNS_ON]->(Platform).
+        try:
+            with Timer() as platform_phase:
+                from gristle.ingestion.platform_extractor import PlatformExtractor
+
+                platform_result = PlatformExtractor(self.graph, repo_path).extract(parsed_files)
+                result.platforms_found = platform_result.platforms_found
+                result.nodes_created += platform_result.nodes_created
+                result.relationships_created += platform_result.relationships_created
+
+            logger.info(
+                "Platform phase complete: %d platform fact(s)",
+                platform_result.platforms_found,
+                extra={
+                    "event": "platform_phase_done",
+                    "duration_ms": platform_phase.ms,
+                    "repo_id": self.graph.repo_id,
+                },
+            )
+        except Exception as e:
+            logger.warning("Platform phase failed: %s", e, exc_info=True)
+            result.errors.append(f"Platform phase failed: {e}")
 
         # Phase 3: Walk and process documentation files
         try:

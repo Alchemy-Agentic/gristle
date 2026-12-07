@@ -1633,6 +1633,33 @@ async def gristle_drift(repo_id: str | None = None) -> dict:
 
 
 @mcp.tool()
+async def gristle_platforms(
+    kind: str | None = None,
+    scope: str | None = None,
+    repo_id: str | None = None,
+) -> dict:
+    """List detected platform facts: what the repository runs on, per folder.
+
+    Returns ``(Repository)-[:RUNS_ON]->(Platform)`` facts decided from configuration files
+    first (wrangler.toml/json/jsonc, supabase/config.toml, schema.prisma, drizzle.config.*,
+    framework/hosting configs), then project structure, package manifests, and non-test
+    imports. Each platform entry carries ``kind``, ``scope`` (``"."`` or relative folder),
+    ``config`` (authoritative config path or empty string), ``evidence``, ``source``, and
+    ``confidence``.
+
+    Args:
+        kind: Optional platform kind filter (e.g. "cloudflare_workers", "d1", "hono").
+        scope: Optional folder scope filter (e.g. ".", "apps/worker").
+        repo_id: Repository identifier (optional, uses most recent if omitted).
+    """
+    engine = _resolve_engine(repo_id)
+    if engine is None:
+        return {"error": "No repository ingested. Call gristle_ingest first."}
+
+    return engine.get_platforms(kind=kind, scope=scope)
+
+
+@mcp.tool()
 async def gristle_subgraph(
     view: Literal["call_hierarchy", "blast_radius", "request_trace", "component_tree"],
     center: str | None = None,

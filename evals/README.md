@@ -121,6 +121,9 @@ expected = ["src/services/unsafe.ts: unsafe_call:child_process.exec"]
 
 [dependencies]                         # declared range and lockfile version
 expected = [{ name = "hono", declared = "^4.12.34", resolved = "4.13.21" }]
+
+[platforms]                            # exact (Repository)-[:RUNS_ON]->(Platform) facts
+expected = [{ kind = "cloudflare_workers", scope = "apps/worker", config = "apps/worker/wrangler.toml" }]
 ```
 
 A section name the harness does not know is an error, so a misspelling cannot pass by

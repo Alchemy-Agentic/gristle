@@ -68,3 +68,20 @@ not_test = [
     "apps/worker/src/routes/tasks.ts",
     "apps/web/src/screens/Tasks.tsx",
 ]
+
+# ---------------------------------------------------------------- platforms
+# Detected per folder from config files first (wrangler.toml, wrangler.jsonc,
+# vite.config.ts), then package manifests (package.json).
+
+[platforms]
+expected = [
+    { kind = "cloudflare_pages", scope = "apps/web", config = "apps/web/wrangler.jsonc" },
+    { kind = "react", scope = "apps/web", config = "" },
+    { kind = "vite", scope = "apps/web", config = "apps/web/vite.config.ts" },
+    { kind = "cloudflare_workers", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
+    { kind = "d1", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
+    { kind = "kv", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
+    { kind = "r2", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
+    { kind = "workers_ai", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
+    { kind = "hono", scope = "apps/worker", config = "" },
+]
