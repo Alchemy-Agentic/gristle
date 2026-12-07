@@ -1,0 +1,4 @@
+# Local development secret template (values must never be stored by Gristle).
+AUTH_SIGNING_SECRET=
+UNUSED_TEMPLATE_SECRET=never_store_template_rhs_value_999
+APP_ENV=development

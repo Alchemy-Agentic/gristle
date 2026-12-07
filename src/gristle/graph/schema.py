@@ -89,7 +89,14 @@ logger = logging.getLogger(__name__)
 # WorkerEntrypoint class methods), linked via (WorkerConfig)-[:ENTRY_FILE]->(File),
 # (WorkerConfig)-[:HAS_ENTRY_POINT]->(WorkerEntryPoint)-[:HANDLES]->(Function), with
 # inline and referenced handlers synthesized/promoted as real Function entry points.
-GRAPH_SCHEMA_VERSION = 18
+# 19 = Cloudflare Worker secrets (names only, never values): WorkerSecret nodes
+# ({id, name, scope, config_file_path, in_env_interface, env_file_path,
+# in_dev_vars_template, dev_vars_template_path, in_secrets_store, in_wrangler_vars,
+# referenced_by_count}) reconciled across TypeScript Env interfaces, .dev.vars.example
+# templates, [[secrets_store_secrets]], plaintext [vars] (looks_secret=True), and
+# production code reads via (WorkerConfig)-[:HAS_SECRET]->(WorkerSecret) and
+# (Function|File)-[:USES_SECRET]->(WorkerSecret); WorkerConfig gains dev_vars_template_files.
+GRAPH_SCHEMA_VERSION = 19
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
@@ -155,6 +162,9 @@ _INDEXES: list[tuple[str, str]] = [
     ("WorkerEntryPoint", "kind"),
     ("WorkerEntryPoint", "scope"),
     ("WorkerEntryPoint", "file_path"),
+    ("WorkerSecret", "id"),
+    ("WorkerSecret", "name"),
+    ("WorkerSecret", "scope"),
 ]
 
 # Full-text indexes for docstring search.

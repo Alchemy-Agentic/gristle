@@ -108,6 +108,7 @@ def _methods(ctx: dict[str, Any]) -> dict[str, Callable[[], Any]]:
         "get_bindings": lambda: e.get_bindings(),
         "get_binding_usage": lambda: e.get_binding_usage(),
         "get_worker_entry_points": lambda: e.get_worker_entry_points(),
+        "get_worker_secrets": lambda: e.get_worker_secrets(),
         "get_function_context": lambda: e.get_function_context(fn),
         "name_matches": lambda: e.name_matches(fn),
         "get_class_structure": lambda: e.get_class_structure(cls),

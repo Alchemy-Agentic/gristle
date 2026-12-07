@@ -139,6 +139,9 @@ expected = [{ scope = "apps/worker", name = "DB", kind = "d1", in_wrangler = tru
 
 [worker_entry_points]                  # exact (WorkerConfig)-[:HAS_ENTRY_POINT]->(WorkerEntryPoint) facts
 expected = [{ scope = "apps/worker", kind = "scheduled", handler_name = "scheduled", handler_style = "inline", function = "apps/worker/src/index.ts::scheduled", crons = ["0 * * * *"], queues = [], has_error_handling = true, swallows_errors = true, uses_wait_until = false }]
+
+[worker_secrets]                       # exact (WorkerConfig)-[:HAS_SECRET]->(WorkerSecret) facts (names only)
+expected = [{ scope = "apps/worker", name = "AUTH_SIGNING_SECRET", in_env_interface = true, in_dev_vars_template = true, in_secrets_store = false, in_wrangler_vars = false, referenced_by_count = 1 }]
 ```
 
 A section name the harness does not know is an error, so a misspelling cannot pass by

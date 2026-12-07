@@ -40,6 +40,7 @@ _ID_PREFIX_TO_LABEL: dict[str, str] = {
     "worker_config": "WorkerConfig",
     "binding": "Binding",
     "worker_entry": "WorkerEntryPoint",
+    "worker_secret": "WorkerSecret",
 }
 
 

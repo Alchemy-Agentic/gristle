@@ -394,6 +394,8 @@ export async function handle(env: Env) {
             "DECLARES_BINDING",
             "REFERENCES_BINDING",
             "USES_BINDING",
+            "HAS_SECRET",
+            "USES_SECRET",
         }
         assert {(r["from_id"], r["to_id"]) for r in rel_calls["REFERENCES_BINDING"]} == {
             ("worker_config::wrangler.toml", "binding::wrangler.toml::undeclared::API_SECRET"),

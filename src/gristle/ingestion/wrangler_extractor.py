@@ -27,6 +27,7 @@ from gristle.models import ParsedWorkerConfig, WranglerExtractionResult
 from gristle.parsers.binding_uses import reconcile_worker_bindings
 from gristle.parsers.platforms import normalize_scope
 from gristle.parsers.worker_entry_points import reconcile_worker_entry_points
+from gristle.parsers.worker_secrets import collect_dev_vars_templates, reconcile_worker_secrets
 from gristle.parsers.wrangler import (
     is_dev_vars_path,
     is_wrangler_config_path,
@@ -129,6 +130,8 @@ class WranglerExtractor:
             repo_path=self._repo_path,
         )
         entry_by_wc = {ep.worker_config_id: ep for ep in reconcile_worker_entry_points(resolved_configs, files_list)}
+        dev_vars_templates = collect_dev_vars_templates(self._repo_path)
+        secrets_by_wc = {sec.worker_config_id: sec for sec in reconcile_worker_secrets(reconciled, dev_vars_templates)}
 
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         repo_node_id = f"repo::{self.graph.repo_id}"
@@ -136,12 +139,15 @@ class WranglerExtractor:
         undeclared_total = 0
         uses_total = 0
         entry_points_total = 0
+        secrets_total = 0
+        secret_uses_total = 0
         promoted_funcs: list[dict[str, str]] = []
         seen_promoted: set[str] = set()
 
         for item in reconciled:
             cfg = item.config
             wc_id = item.worker_config_id
+            sec_bundle = secrets_by_wc.get(wc_id)
             batch.add_node(
                 "WorkerConfig",
                 {
@@ -166,6 +172,7 @@ class WranglerExtractor:
                     "parse_error": cfg.parse_error,
                     "has_env_interface": item.has_env_interface,
                     "env_interface_files": item.env_interface_files,
+                    "dev_vars_template_files": sec_bundle.dev_vars_template_files if sec_bundle else [],
                 },
             )
             batch.add_relationship("HAS_WORKER_CONFIG", repo_node_id, wc_id)
@@ -233,6 +240,30 @@ class WranglerExtractor:
                         seen_promoted.add(func_id)
                         promoted_funcs.append({"id": func_id, "reason": reason})
 
+            if sec_bundle is not None:
+                for sec in sec_bundle.secrets:
+                    batch.add_node(
+                        "WorkerSecret",
+                        {
+                            "id": sec.id,
+                            "name": sec.name,
+                            "scope": sec.scope,
+                            "config_file_path": sec.config_file_path,
+                            "in_env_interface": sec.in_env_interface,
+                            "env_file_path": sec.env_file_path,
+                            "in_dev_vars_template": sec.in_dev_vars_template,
+                            "dev_vars_template_path": sec.dev_vars_template_path,
+                            "in_secrets_store": sec.in_secrets_store,
+                            "in_wrangler_vars": sec.in_wrangler_vars,
+                            "referenced_by_count": sec.referenced_by_count,
+                        },
+                    )
+                    batch.add_relationship("HAS_SECRET", wc_id, sec.id)
+                    secrets_total += 1
+                for source_id, secret_id in sec_bundle.use_edges:
+                    batch.add_relationship("USES_SECRET", source_id, secret_id)
+                    secret_uses_total += 1
+
         counts = batch.flush()
 
         # Promote cross-file Worker handler functions to entry points in one batched update.
@@ -254,6 +285,8 @@ class WranglerExtractor:
             undeclared_bindings_found=undeclared_total,
             binding_uses_created=uses_total,
             entry_points_found=entry_points_total,
+            secrets_found=secrets_total,
+            secret_uses_created=secret_uses_total,
             nodes_created=counts["nodes_created"],
             relationships_created=counts["relationships_created"],
         )
