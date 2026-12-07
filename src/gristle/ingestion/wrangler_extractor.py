@@ -1,12 +1,15 @@
-"""Wrangler config and Binding extraction phase.
+"""Wrangler config, Binding, and binding-use extraction phase.
 
 Runs as an isolated, best-effort enrichment phase in ``IngestionPipeline`` after
-``PlatformExtractor`` (which ensures the ``Repository`` node exists). Walks only
-``wrangler.toml``, ``wrangler.json``, and ``wrangler.jsonc`` files (plus checks
-non-gitignored ``.dev.vars`` filename existence without ever opening or reading
-``.dev.vars``), parses each Worker config via ``parsers.wrangler.parse_wrangler_config``,
-and writes ``(Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)-[:DECLARES_BINDING]->(Binding)``
-through ``BatchCollector``.
+``PlatformExtractor`` (which ensures the ``Repository`` node exists) and Phase 1
+(which creates ``File`` and ``Function`` nodes). Walks only ``wrangler.toml``,
+``wrangler.json``, and ``wrangler.jsonc`` files (plus checks non-gitignored
+``.dev.vars`` filename existence without ever opening or reading ``.dev.vars``),
+parses each Worker config via ``parsers.wrangler.parse_wrangler_config``, reconciles
+declared bindings against TypeScript ``Env`` / ``Bindings`` interfaces and non-test
+``env.X`` / ``c.env.X`` uses via ``parsers.binding_uses.reconcile_worker_bindings``,
+and writes ``WorkerConfig``, ``Binding``, ``HAS_WORKER_CONFIG``, ``DECLARES_BINDING``,
+``REFERENCES_BINDING``, and ``USES_BINDING`` through ``BatchCollector``.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from gristle.ingestion.batch import BatchCollector
 from gristle.ingestion.textio import read_text_file
 from gristle.ingestion.walker import _is_gitignored, _load_gitignore
 from gristle.models import ParsedWorkerConfig, WranglerExtractionResult
+from gristle.parsers.binding_uses import reconcile_worker_bindings
 from gristle.parsers.platforms import normalize_scope
 from gristle.parsers.wrangler import (
     is_dev_vars_path,
@@ -30,6 +34,7 @@ from gristle.parsers.wrangler import (
 
 if TYPE_CHECKING:
     from gristle.graph.client import GraphClient
+    from gristle.models import ParsedFile
 
 logger = logging.getLogger(__name__)
 
@@ -99,23 +104,33 @@ def collect_wrangler_configs(repo_path: str | Path) -> list[ParsedWorkerConfig]:
 
 
 class WranglerExtractor:
-    """Writes WorkerConfig and Binding nodes plus HAS_WORKER_CONFIG and DECLARES_BINDING edges."""
+    """Writes WorkerConfig and Binding nodes plus HAS_WORKER_CONFIG, DECLARES_BINDING,
+    REFERENCES_BINDING, and USES_BINDING edges."""
 
     def __init__(self, graph: GraphClient, repo_path: str | Path) -> None:
         self.graph = graph
         self._repo_path = Path(repo_path).resolve()
 
-    def extract(self) -> WranglerExtractionResult:
+    def extract(self, parsed_files: list[ParsedFile] | None = None) -> WranglerExtractionResult:
         configs = collect_wrangler_configs(self._repo_path)
         if not configs:
             return WranglerExtractionResult()
 
+        reconciled = reconcile_worker_bindings(
+            configs,
+            parsed_files or [],
+            repo_path=self._repo_path,
+        )
+
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         repo_node_id = f"repo::{self.graph.repo_id}"
         bindings_total = 0
+        undeclared_total = 0
+        uses_total = 0
 
-        for cfg in configs:
-            wc_id = f"worker_config::{cfg.file_path}"
+        for item in reconciled:
+            cfg = item.config
+            wc_id = item.worker_config_id
             batch.add_node(
                 "WorkerConfig",
                 {
@@ -138,20 +153,17 @@ class WranglerExtractor:
                     "environments": cfg.environments,
                     "has_committed_dev_vars": cfg.has_committed_dev_vars,
                     "parse_error": cfg.parse_error,
+                    "has_env_interface": item.has_env_interface,
+                    "env_interface_files": item.env_interface_files,
                 },
             )
             batch.add_relationship("HAS_WORKER_CONFIG", repo_node_id, wc_id)
 
-            for b in cfg.bindings:
-                binding_id = (
-                    f"binding::{cfg.file_path}::{b.env}::{b.kind}::{b.name}"
-                    if b.env
-                    else f"binding::{cfg.file_path}::{b.kind}::{b.name}"
-                )
+            for b in item.bindings:
                 batch.add_node(
                     "Binding",
                     {
-                        "id": binding_id,
+                        "id": b.id,
                         "name": b.name,
                         "kind": b.kind,
                         "resource": b.resource,
@@ -160,15 +172,30 @@ class WranglerExtractor:
                         "env": b.env,
                         "has_value": b.has_value,
                         "looks_secret": b.looks_secret,
+                        "in_wrangler": b.in_wrangler,
+                        "in_env_interface": b.in_env_interface,
+                        "env_type": b.env_type,
+                        "env_file_path": b.env_file_path,
+                        "used_by_count": b.used_by_count,
                     },
                 )
-                batch.add_relationship("DECLARES_BINDING", wc_id, binding_id)
-                bindings_total += 1
+                if b.in_wrangler:
+                    batch.add_relationship("DECLARES_BINDING", wc_id, b.id)
+                    bindings_total += 1
+                else:
+                    batch.add_relationship("REFERENCES_BINDING", wc_id, b.id)
+                    undeclared_total += 1
+
+            for source_id, binding_id in item.use_edges:
+                batch.add_relationship("USES_BINDING", source_id, binding_id)
+                uses_total += 1
 
         counts = batch.flush()
         return WranglerExtractionResult(
-            worker_configs_found=len(configs),
+            worker_configs_found=len(reconciled),
             bindings_found=bindings_total,
+            undeclared_bindings_found=undeclared_total,
+            binding_uses_created=uses_total,
             nodes_created=counts["nodes_created"],
             relationships_created=counts["relationships_created"],
         )

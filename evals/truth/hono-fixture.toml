@@ -238,3 +238,7 @@ expected = [
 expected = [
     { kind = "hono", scope = ".", config = "" },
 ]
+
+# No wrangler config in this fixture: Worker binding uses must stay empty.
+[binding_uses]
+expected = []

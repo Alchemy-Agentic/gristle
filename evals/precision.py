@@ -344,6 +344,55 @@ def check_bindings(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResul
     return [compare("bindings", "repository", expected, got, entry.get("known_gap"))]
 
 
+def check_binding_uses(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(Function|File)-[:USES_BINDING]->(Binding)`` edges."""
+    rows = _rows(
+        graph,
+        "MATCH (u)-[:USES_BINDING]->(b:Binding) "
+        "RETURN coalesce(u.qualified_name, u.path) AS caller, b.scope AS scope, "
+        "b.name AS binding, coalesce(b.in_wrangler, true) AS in_wrangler, "
+        "coalesce(b.in_env_interface, false) AS in_env_interface",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        return (
+            f"{item['caller']} -> {item['scope']}:{item['binding']} "
+            f"(wrangler={bool(item.get('in_wrangler', True))}, "
+            f"env={bool(item.get('in_env_interface', False))})"
+        )
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("binding uses", "repository", expected, got, entry.get("known_gap"))]
+
+
+def check_binding_audit(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact reconciliation state of every Worker ``Binding`` node across wrangler, Env, and code."""
+    rows = _rows(
+        graph,
+        "MATCH (w:WorkerConfig)-[r]->(b:Binding) "
+        "WHERE type(r) IN ['DECLARES_BINDING', 'REFERENCES_BINDING'] "
+        "RETURN b.scope AS scope, b.name AS name, b.kind AS kind, "
+        "coalesce(b.in_wrangler, true) AS in_wrangler, "
+        "coalesce(b.in_env_interface, false) AS in_env_interface, "
+        "coalesce(b.env_type, '') AS env_type, "
+        "coalesce(b.used_by_count, 0) AS used_by_count",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        return (
+            f"{item['scope']}:{item['name']} kind={item['kind']} "
+            f"wrangler={bool(item.get('in_wrangler', True))} "
+            f"env={bool(item.get('in_env_interface', False))} "
+            f"type={item.get('env_type') or '-'} "
+            f"uses={int(item.get('used_by_count', 0))}"
+        )
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("binding audit", "repository", expected, got, entry.get("known_gap"))]
+
+
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
     "callers": check_callers,
     "routes": check_routes,
@@ -359,6 +408,8 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "platforms": check_platforms,
     "worker_configs": check_worker_configs,
     "bindings": check_bindings,
+    "binding_uses": check_binding_uses,
+    "binding_audit": check_binding_audit,
 }
 
 

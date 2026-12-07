@@ -113,3 +113,47 @@ expected = [
     { file_path = "apps/worker/wrangler.toml", kind = "var", name = "PUBLIC_API_ORIGIN", resource = "", has_value = true, looks_secret = false },
     { file_path = "apps/worker/wrangler.toml", kind = "var", name = "WEBHOOK_SECRET", resource = "", has_value = true, looks_secret = true },
 ]
+
+# ---------------------------------------------------------------- binding uses & audit
+# Hand-verified from apps/worker/src/{env,index,middleware/auth,routes/tasks}.ts and
+# apps/web/functions/api/proxy.ts. Test-file accesses in tasks.test.ts and browser
+# import.meta.env reads in apps/web/src/lib/api.ts must never appear.
+
+[binding_uses]
+expected = [
+    { caller = "apps/web/functions/api/proxy.ts::onRequest", scope = "apps/web", binding = "API_BASE_URL", in_wrangler = true, in_env_interface = false },
+    { caller = "apps/web/functions/api/proxy.ts::onRequest", scope = "apps/web", binding = "API_WORKER", in_wrangler = true, in_env_interface = false },
+    { caller = "apps/worker/src/index.ts::GET /health", scope = "apps/worker", binding = "APP_ENV", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/index.ts::GET /v1/me", scope = "apps/worker", binding = "PUBLIC_API_ORIGIN", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/middleware/auth.ts::requireAuth", scope = "apps/worker", binding = "API_LIMITER", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/middleware/auth.ts::requireAuth", scope = "apps/worker", binding = "AUTH_SIGNING_SECRET", in_wrangler = false, in_env_interface = true },
+    { caller = "apps/worker/src/routes/tasks.ts::GET /", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/routes/tasks.ts::GET /:id", scope = "apps/worker", binding = "CACHE", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/routes/tasks.ts::GET /:id", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/routes/tasks.ts::POST /", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/routes/tasks.ts::POST /", scope = "apps/worker", binding = "JOBS", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/routes/tasks.ts::PATCH /:id", scope = "apps/worker", binding = "FILES", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/routes/tasks.ts::PATCH /:id", scope = "apps/worker", binding = "MISSING_KV", in_wrangler = false, in_env_interface = false },
+    { caller = "apps/worker/src/routes/tasks.ts::DELETE /:id", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+]
+
+[binding_audit]
+expected = [
+    { scope = "apps/web", name = "API_WORKER", kind = "service", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 1 },
+    { scope = "apps/web", name = "API_BASE_URL", kind = "var", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 1 },
+    { scope = "apps/worker", name = "ASSETS", kind = "assets", in_wrangler = true, in_env_interface = true, env_type = "Fetcher", used_by_count = 0 },
+    { scope = "apps/worker", name = "DB", kind = "d1", in_wrangler = true, in_env_interface = true, env_type = "D1Database", used_by_count = 4 },
+    { scope = "apps/worker", name = "ROOMS", kind = "durable_objects", in_wrangler = true, in_env_interface = true, env_type = "DurableObjectNamespace", used_by_count = 0 },
+    { scope = "apps/worker", name = "CACHE", kind = "kv", in_wrangler = true, in_env_interface = true, env_type = "KVNamespace", used_by_count = 1 },
+    { scope = "apps/worker", name = "JOBS", kind = "queue", in_wrangler = true, in_env_interface = true, env_type = "Queue", used_by_count = 1 },
+    { scope = "apps/worker", name = "FILES", kind = "r2", in_wrangler = true, in_env_interface = true, env_type = "R2Bucket", used_by_count = 1 },
+    { scope = "apps/worker", name = "API_LIMITER", kind = "rate_limit", in_wrangler = true, in_env_interface = true, env_type = "RateLimit", used_by_count = 1 },
+    { scope = "apps/worker", name = "AI", kind = "workers_ai", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 0 },
+    { scope = "apps/worker", name = "APP_ENV", kind = "var", in_wrangler = true, in_env_interface = true, env_type = "string", used_by_count = 1 },
+    { scope = "apps/worker", name = "EMPTY_OPTION", kind = "var", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 0 },
+    { scope = "apps/worker", name = "PUBLIC_API_ORIGIN", kind = "var", in_wrangler = true, in_env_interface = true, env_type = "string", used_by_count = 1 },
+    { scope = "apps/worker", name = "WEBHOOK_SECRET", kind = "var", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 0 },
+    { scope = "apps/worker", name = "ARCHIVE_BUCKET", kind = "undeclared", in_wrangler = false, in_env_interface = true, env_type = "R2Bucket", used_by_count = 0 },
+    { scope = "apps/worker", name = "AUTH_SIGNING_SECRET", kind = "undeclared", in_wrangler = false, in_env_interface = true, env_type = "string", used_by_count = 1 },
+    { scope = "apps/worker", name = "MISSING_KV", kind = "undeclared", in_wrangler = false, in_env_interface = false, env_type = "", used_by_count = 1 },
+]

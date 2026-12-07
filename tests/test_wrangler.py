@@ -454,7 +454,9 @@ class TestWranglerExtractorAndQueries:
 
             res_b = await mcp_server.gristle_bindings(kind="d1", scope="apps/worker", name="DB")
             assert res_b["total"] == 2
-            engine.get_bindings.assert_called_once_with(kind="d1", scope="apps/worker", name="DB")
+            engine.get_bindings.assert_called_once_with(
+                kind="d1", scope="apps/worker", name="DB", include_undeclared=False
+            )
         finally:
             mcp_server._engines.clear()
             mcp_server._engines.update(orig)

@@ -17,4 +17,10 @@ describe('tasks routes', () => {
     const res = await app.request('/probe');
     expect(res.status).toBe(200);
   });
+
+  it('binding accesses inside test files must never leak into production usage', async () => {
+    const fakeCtx = { env: { TEST_ONLY_BINDING: '1', ROOMS: null } };
+    expect(fakeCtx.env.TEST_ONLY_BINDING).toBe('1');
+    expect(fakeCtx.env.ROOMS).toBeNull();
+  });
 });

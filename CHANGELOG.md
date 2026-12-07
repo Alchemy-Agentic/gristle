@@ -6,16 +6,33 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 16. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 17. Existing graphs should be re-ingested** — they hold false call
 edges, routes and unauthenticated-route flags that this release stops producing, and lack the new
-`Repository`, `Platform`, `WorkerConfig`, and `Binding` nodes. A consumer that keys re-ingestion on
-`schema_version` will refresh on its next access. (10 brought the call-edge, route, and dependency
-fixes; 11 the auth, dispatch, and test-file ones; 12 the type-only import flag and the ingested
-commit below; 13 drops API-client calls from routes; 14 drops routes from test files and remaining
-API-client call patterns; 15 adds per-folder platform facts; 16 adds Cloudflare `WorkerConfig` and
-`Binding` nodes.)
+`Repository`, `Platform`, `WorkerConfig`, `Binding`, and `USES_BINDING` graph facts. A consumer
+that keys re-ingestion on `schema_version` will refresh on its next access. (10 brought the
+call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the
+type-only import flag and the ingested commit below; 13 drops API-client calls from routes; 14
+drops routes from test files and remaining API-client call patterns; 15 adds per-folder platform
+facts; 16 adds Cloudflare `WorkerConfig` and `Binding` nodes; 17 adds `USES_BINDING` edges,
+`REFERENCES_BINDING`, and `Env` interface reconciliation.)
 
 ### Added
+- **Cloudflare Worker binding uses and `Env` interface reconciliation (`(Function|File)-[:USES_BINDING]->(Binding)`).**
+  Gristle's TypeScript and JavaScript tree-sitter parsers now extract Worker binding accesses
+  (`env.X`, `c.env.X`, `context.env.X`, `this.env.X`, optional chaining, static subscript keys,
+  local `env` aliases, and destructuring from `env` or typed `Env` parameters) across module
+  functions, class methods, inline route handlers, and non-function inline middleware / default
+  export handlers — excluding `process.env`, `import.meta.env`, `Deno.env`, `Bun.env`, shadowed
+  primitive `env` variables, direct calls on `env`, and test files. Each Worker folder scope's
+  wrangler bindings and code uses are reconciled against TypeScript `Env` / `Bindings` interfaces
+  (supporting `interface Env`, `extends`, intersection types, Hono `{ Bindings: ... }`, ambient
+  `declare namespace Cloudflare { interface Env }` / `declare global { interface CloudflareBindings }`,
+  and oversized `worker-configuration.d.ts` fallback). `WorkerConfig` gains `has_env_interface` and
+  `env_interface_files`; `Binding` gains `in_wrangler`, `in_env_interface`, `env_type`,
+  `env_file_path`, and `used_by_count`; undeclared `Env`-only or code-only references link via
+  `(WorkerConfig)-[:REFERENCES_BINDING]->(Binding)` (`kind: "undeclared"`, `in_wrangler: false`).
+  Exposed via `QueryEngine.get_binding_usage()`, `QueryEngine.get_bindings(include_undeclared=...)`,
+  MCP tool `gristle_binding_usage`, and `[binding_uses]` / `[binding_audit]` precision checks.
 - **Wrangler configuration and `Binding` nodes (`(Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)-[:DECLARES_BINDING]->(Binding)`).**
   Gristle now parses `wrangler.toml`, `wrangler.json`, and `wrangler.jsonc` per folder, recording
   `name`, `main`, `main_path`, `compatibility_date`, `compatibility_flags`, `routes`,

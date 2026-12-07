@@ -130,6 +130,12 @@ expected = [{ file_path = "apps/worker/wrangler.toml", scope = "apps/worker", na
 
 [bindings]                             # exact (WorkerConfig)-[:DECLARES_BINDING]->(Binding) facts
 expected = [{ file_path = "apps/worker/wrangler.toml", kind = "d1", name = "DB", resource = "my-db" }]
+
+[binding_uses]                         # exact (Function|File)-[:USES_BINDING]->(Binding) edges
+expected = [{ caller = "apps/worker/src/index.ts::GET /", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true }]
+
+[binding_audit]                        # exact reconciliation state of every Worker Binding node
+expected = [{ scope = "apps/worker", name = "DB", kind = "d1", in_wrangler = true, in_env_interface = true, env_type = "D1Database", used_by_count = 1 }]
 ```
 
 A section name the harness does not know is an error, so a misspelling cannot pass by

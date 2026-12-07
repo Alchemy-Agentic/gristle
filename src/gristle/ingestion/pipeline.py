@@ -69,6 +69,7 @@ class IngestionResult:
     platforms_found: int = 0
     worker_configs_found: int = 0
     bindings_found: int = 0
+    binding_uses_found: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -451,23 +452,27 @@ class IngestionPipeline:
             logger.warning("Platform phase failed: %s", e, exc_info=True)
             result.errors.append(f"Platform phase failed: {e}")
 
-        # Wrangler phase: Parse wrangler.toml/json/jsonc files per folder and write
-        # (Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)-[:DECLARES_BINDING]->(Binding).
+        # Wrangler phase: Parse wrangler.toml/json/jsonc files per folder, reconcile
+        # declared bindings against TypeScript Env interfaces and code env.X/c.env.X uses,
+        # and write WorkerConfig/Binding nodes plus DECLARES_BINDING/REFERENCES_BINDING/USES_BINDING.
         try:
             with Timer() as wrangler_phase:
                 from gristle.ingestion.wrangler_extractor import WranglerExtractor
 
-                wrangler_result = WranglerExtractor(self.graph, repo_path).extract()
+                wrangler_result = WranglerExtractor(self.graph, repo_path).extract(parsed_files)
                 result.worker_configs_found = wrangler_result.worker_configs_found
                 result.bindings_found = wrangler_result.bindings_found
+                result.binding_uses_found = wrangler_result.binding_uses_created
                 result.nodes_created += wrangler_result.nodes_created
                 result.relationships_created += wrangler_result.relationships_created
 
             if wrangler_result.worker_configs_found:
                 logger.info(
-                    "Wrangler phase complete: %d worker config(s), %d binding(s)",
+                    "Wrangler phase complete: %d worker config(s), %d binding(s), %d undeclared, %d use(s)",
                     wrangler_result.worker_configs_found,
                     wrangler_result.bindings_found,
+                    wrangler_result.undeclared_bindings_found,
+                    wrangler_result.binding_uses_created,
                     extra={
                         "event": "wrangler_phase_done",
                         "duration_ms": wrangler_phase.ms,

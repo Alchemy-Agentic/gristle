@@ -12,6 +12,8 @@ from gristle.config import settings
 from gristle.models import (
     AUTH_MIDDLEWARE_KEYWORDS,
     ParsedClass,
+    ParsedEnvField,
+    ParsedEnvInterface,
     ParsedFile,
     ParsedFunction,
     ParsedImport,
@@ -136,6 +138,155 @@ _DECORATOR_ARG_RE = re.compile(r"""\(\s*['"]([^'"]*)['"]""")
 # Serverless handler export patterns (AWS Lambda convention)
 _SERVERLESS_HANDLER_NAMES = frozenset({"handler"})
 
+# Non-Cloudflare runtime env objects whose `.env` properties are runtime env vars,
+# NOT Cloudflare Worker bindings (e.g. `process.env.X`, `import.meta.env.X`, `Deno.env`, `Bun.env`).
+_NON_WORKER_ENV_OWNERS = frozenset({"process", "Deno", "Bun"})
+
+# Built-in JS Object/String/Array/Promise properties that are never Cloudflare Worker bindings.
+_IGNORED_ENV_PROPERTIES = frozenset(
+    {
+        "toString",
+        "valueOf",
+        "hasOwnProperty",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "toLocaleString",
+        "constructor",
+        "prototype",
+        "__proto__",
+        "length",
+        "then",
+        "catch",
+        "finally",
+        "trim",
+        "trimStart",
+        "trimEnd",
+        "toLowerCase",
+        "toUpperCase",
+        "startsWith",
+        "endsWith",
+        "includes",
+        "indexOf",
+        "lastIndexOf",
+        "slice",
+        "substring",
+        "substr",
+        "split",
+        "replace",
+        "replaceAll",
+        "match",
+        "matchAll",
+        "search",
+        "padStart",
+        "padEnd",
+        "repeat",
+        "charAt",
+        "charCodeAt",
+        "concat",
+        "localeCompare",
+        "normalize",
+        "at",
+        "map",
+        "filter",
+        "forEach",
+        "reduce",
+        "find",
+        "some",
+        "every",
+        "join",
+        "push",
+        "pop",
+        "shift",
+        "unshift",
+        "keys",
+        "values",
+        "entries",
+        "bind",
+        "call",
+        "apply",
+    }
+)
+
+_BINDING_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+
+# Primitive / non-env type names that shadow a bare `env` parameter as non-Worker-Env.
+_NON_ENV_PARAM_TYPES = frozenset(
+    {
+        "string",
+        "number",
+        "boolean",
+        "symbol",
+        "bigint",
+        "null",
+        "undefined",
+        "void",
+        "never",
+        "RegExp",
+        "Date",
+        "URL",
+        "Error",
+        "Array",
+        "Map",
+        "Set",
+        "Promise",
+        "Response",
+        "Request",
+    }
+)
+
+# Type wrapper utilities that preserve the wrapped Env interface (e.g. `Readonly<Env>`).
+_ENV_TYPE_WRAPPERS = frozenset({"Readonly", "Partial", "Required", "Pick", "Omit"})
+
+# Conventional Cloudflare Worker Env/Bindings type names recognized on non-`env` params.
+_KNOWN_ENV_TYPE_NAMES = frozenset(
+    {
+        "Env",
+        "Bindings",
+        "CloudflareBindings",
+        "WorkerEnv",
+        "WorkerBindings",
+        "CloudflareEnv",
+        "AppBindings",
+        "Cloudflare.Env",
+    }
+)
+
+# Generic Hono / Cloudflare wrappers whose first type argument carries Env or `{ Bindings: Env }`.
+_HONO_ENV_GENERICS = frozenset(
+    {"Hono", "OpenAPIHono", "Context", "MiddlewareHandler", "createMiddleware", "createFactory"}
+)
+_CLOUDFLARE_ENV_GENERICS = frozenset(
+    {
+        "ExportedHandler",
+        "DurableObject",
+        "WorkerEntrypoint",
+        "WorkflowEntrypoint",
+        "PagesFunction",
+        "EventContext",
+    }
+)
+_TYPE_SUBTREE_NODES = frozenset(
+    {
+        "type_annotation",
+        "type_alias_declaration",
+        "interface_declaration",
+        "type_arguments",
+        "type_parameters",
+        "ambient_declaration",
+    }
+)
+_FUNC_SCOPE_NODES = frozenset(
+    {
+        "function_declaration",
+        "generator_function_declaration",
+        "function_expression",
+        "function",
+        "generator_function",
+        "arrow_function",
+        "method_definition",
+    }
+)
+
 
 class TypeScriptParser(LanguageParser):
     """Parses TypeScript and TSX source files."""
@@ -150,6 +301,7 @@ class TypeScriptParser(LanguageParser):
         self._synth_route_handlers: list[ParsedFunction] = []
         self._dynamic_router_names: set[str] = set()
         self._non_router_names: set[str] = set()
+        self._func_byte_spans: list[tuple[int, int]] = []
 
     @property
     def language_name(self) -> str:
@@ -170,6 +322,7 @@ class TypeScriptParser(LanguageParser):
         )
 
         is_test_file = self._is_test_file(file_path, root, src)
+        self._func_byte_spans = []
         self._dispatch_tables = self._collect_dispatch_tables(root, src)
         self._collect_string_bindings(root, src)
         functions = self._extract_module_functions(root, src, file_path)
@@ -245,6 +398,16 @@ class TypeScriptParser(LanguageParser):
                     if func.start_line <= finding.line <= func.end_line and tag not in func.security_findings:
                         func.security_findings.append(tag)
                         break
+            file_binding_uses = self._extract_orphan_binding_uses(root, src, self._func_byte_spans)
+            env_interfaces, env_type_refs = self._extract_env_interfaces_and_refs(root, src, file_path)
+        else:
+            for func in functions:
+                func.binding_uses = []
+            for cls in classes:
+                for method in cls.methods:
+                    method.binding_uses = []
+            file_binding_uses = []
+            env_interfaces, env_type_refs = [], []
 
         return ParsedFile(
             path=file_path,
@@ -268,6 +431,9 @@ class TypeScriptParser(LanguageParser):
             router_uses=router_uses,
             router_exports=router_exports,
             react_directive=self._detect_react_directive(root, src),
+            binding_uses=file_binding_uses,
+            env_interfaces=env_interfaces,
+            env_type_refs=env_type_refs,
         )
 
     # ------------------------------------------------------------------
@@ -790,6 +956,8 @@ class TypeScriptParser(LanguageParser):
         callback_refs = self._extract_callback_refs(body, src) if body else []
         raises, catches = self._extract_error_flow(body, src) if body else ([], [])
         has_error_handling = self._has_try(body) if body else False
+        binding_uses = self._extract_binding_uses(node, src) if body else []
+        self._func_byte_spans.append((node.start_byte, node.end_byte))
 
         return ParsedFunction(
             name=name,
@@ -808,6 +976,7 @@ class TypeScriptParser(LanguageParser):
             auth_guard=self._detect_auth_guard(body, src) if body else False,
             auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
+            binding_uses=binding_uses,
             renders=renders,
             calls_with_args=calls_with_args,
             callback_refs=callback_refs,
@@ -876,6 +1045,8 @@ class TypeScriptParser(LanguageParser):
         callback_refs = self._extract_callback_refs(body, src) if body else []
         raises, catches = self._extract_error_flow(body, src) if body else ([], [])
         has_error_handling = self._has_try(body) if body else False
+        binding_uses = self._extract_binding_uses(node, src) if body else []
+        self._func_byte_spans.append((node.start_byte, node.end_byte))
 
         return ParsedFunction(
             name=name,
@@ -893,6 +1064,7 @@ class TypeScriptParser(LanguageParser):
             auth_guard=self._detect_auth_guard(body, src) if body else False,
             auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
+            binding_uses=binding_uses,
             renders=renders,
             calls_with_args=calls_with_args,
             callback_refs=callback_refs,
@@ -939,6 +1111,8 @@ class TypeScriptParser(LanguageParser):
                 callback_refs = self._extract_callback_refs(body, src) if body else []
                 raises, catches = self._extract_error_flow(body, src) if body else ([], [])
                 has_error_handling = self._has_try(body) if body else False
+                binding_uses = self._extract_binding_uses(value_node, src) if body else []
+                self._func_byte_spans.append((node.start_byte, node.end_byte))
 
                 return ParsedFunction(
                     name=name,
@@ -956,6 +1130,7 @@ class TypeScriptParser(LanguageParser):
                     auth_guard=self._detect_auth_guard(body, src) if body else False,
                     auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
                     dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
+                    binding_uses=binding_uses,
                     renders=renders,
                     calls_with_args=calls_with_args,
                     callback_refs=callback_refs,
@@ -3704,6 +3879,8 @@ class TypeScriptParser(LanguageParser):
         """
         body = node.child_by_field_name("body")
         name = f"{method.upper()} {path}"
+        binding_uses = self._extract_binding_uses(node, src) if body else []
+        self._func_byte_spans.append((node.start_byte, node.end_byte))
         return ParsedFunction(
             name=name,
             qualified_name=f"{file_path}::{name}",
@@ -3722,6 +3899,7 @@ class TypeScriptParser(LanguageParser):
             auth_guard=self._detect_auth_guard(body, src) if body else False,
             auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
+            binding_uses=binding_uses,
         )
 
     def _try_get_exported_func_name(self, node: Node, src: bytes) -> str | None:
@@ -3974,6 +4152,711 @@ class TypeScriptParser(LanguageParser):
                     return text
         return "public"
 
+    # ------------------------------------------------------------------
+    # Cloudflare Worker binding uses & Env interface extraction
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_env_type_hint(type_name: str | None) -> bool:
+        """Whether a TS type name looks like a Worker Env / Bindings interface."""
+        if not type_name:
+            return False
+        base = type_name.rsplit(".", 1)[-1]
+        if type_name in _KNOWN_ENV_TYPE_NAMES or base in _KNOWN_ENV_TYPE_NAMES:
+            return True
+        return base.endswith(("Env", "Bindings")) and base not in {"AppEnv", "HonoEnv"}
+
+    def _unwrap_env_type_name(self, node: Node | None, src: bytes) -> str | None:
+        """Extract the underlying type name from a TS type annotation/expression, if concrete."""
+        if node is None:
+            return None
+        cur = node
+        if cur.type == "type_annotation":
+            named = cur.named_children
+            if not named:
+                return None
+            cur = named[0]
+        while cur.type == "parenthesized_type" and cur.named_children:
+            cur = cur.named_children[0]
+        if cur.type in ("type_identifier", "nested_type_identifier", "identifier"):
+            name = self._text(cur, src).strip()
+            base = name.rsplit(".", 1)[-1]
+            if base in _NON_ENV_PARAM_TYPES or base in ("any", "unknown", "object", "Record"):
+                return None
+            return name
+        if cur.type == "generic_type":
+            name_node = cur.child_by_field_name("name")
+            if name_node is None:
+                return None
+            gname = self._text(name_node, src).strip()
+            gbase = gname.rsplit(".", 1)[-1]
+            if gbase in _ENV_TYPE_WRAPPERS:
+                targs = cur.child_by_field_name("type_arguments")
+                if targs is not None and targs.named_children:
+                    return self._unwrap_env_type_name(targs.named_children[0], src)
+                return None
+            if gbase in _NON_ENV_PARAM_TYPES or gbase in ("any", "unknown", "object", "Record"):
+                return None
+            return gname
+        return None
+
+    def _is_non_env_type(self, type_node: Node | None, src: bytes) -> bool:
+        """True when a parameter's type annotation is explicitly a primitive/non-Env type."""
+        if type_node is None:
+            return False
+        cur = type_node
+        if cur.type == "type_annotation":
+            named = cur.named_children
+            if not named:
+                return False
+            cur = named[0]
+        while cur.type == "parenthesized_type" and cur.named_children:
+            cur = cur.named_children[0]
+        if cur.type in ("predefined_type", "literal_type", "array_type", "tuple_type"):
+            text = self._text(cur, src).strip()
+            return text not in ("any", "unknown", "object")
+        if cur.type in ("type_identifier", "identifier"):
+            return self._text(cur, src).strip() in _NON_ENV_PARAM_TYPES
+        return False
+
+    def _extract_destructured_prop_names(self, pattern: Node, src: bytes) -> list[str]:
+        """Extract static property names read from an ``object_pattern`` (``{ DB, DOCS: d, CACHE = x }``)."""
+        if pattern.type != "object_pattern":
+            return []
+        names: list[str] = []
+        for child in pattern.named_children:
+            prop_node = child
+            if prop_node.type == "object_assignment_pattern":
+                prop_node = prop_node.child_by_field_name("left") or prop_node
+            if prop_node.type == "shorthand_property_identifier_pattern":
+                name = self._text(prop_node, src).strip()
+                if self._is_valid_binding_name(name):
+                    names.append(name)
+            elif prop_node.type == "pair_pattern":
+                key = prop_node.child_by_field_name("key")
+                if key is None:
+                    continue
+                if key.type in ("property_identifier", "identifier"):
+                    name = self._text(key, src).strip()
+                elif key.type == "string":
+                    name = (self._string_value(key, src) or "").strip()
+                else:
+                    continue
+                if self._is_valid_binding_name(name):
+                    names.append(name)
+        return names
+
+    @staticmethod
+    def _is_valid_binding_name(name: str) -> bool:
+        if not name or name in _IGNORED_ENV_PROPERTIES:
+            return False
+        if name in ("Bindings", "Variables"):
+            return False
+        return bool(_BINDING_IDENT_RE.match(name))
+
+    def _is_non_worker_env_owner(self, owner: Node, src: bytes) -> bool:
+        """True for ``process``, ``import.meta``, ``Deno``, ``Bun``, or ``globalThis.process``."""
+        owner = self._strip_type_wrapper(owner)
+        if owner.type == "meta_property":
+            return True
+        if owner.type == "identifier":
+            return self._text(owner, src) in _NON_WORKER_ENV_OWNERS
+        if owner.type == "member_expression":
+            prop = owner.child_by_field_name("property")
+            if prop is not None and self._text(prop, src) in _NON_WORKER_ENV_OWNERS:
+                return True
+        return self._text(owner, src) == "import.meta"
+
+    def _is_env_root_expr(
+        self,
+        node: Node | None,
+        src: bytes,
+        env_aliases: set[str],
+        env_shadowed: bool,
+    ) -> bool:
+        """True when *node* evaluates to a Cloudflare Worker ``env`` bindings object."""
+        if node is None:
+            return False
+        node = self._strip_type_wrapper(node)
+        if node.type == "identifier":
+            name = self._text(node, src)
+            return (name == "env" and not env_shadowed) or (name in env_aliases)
+        if node.type == "member_expression":
+            prop = node.child_by_field_name("property")
+            if prop is None or self._text(prop, src) != "env":
+                return False
+            owner = node.child_by_field_name("object")
+            if owner is None:
+                return False
+            if self._is_non_worker_env_owner(owner, src):
+                return False
+            # Do not treat `c.env.env` (a binding literally named `env`) as another env root.
+            return not self._is_env_root_expr(owner, src, env_aliases, env_shadowed)
+        return False
+
+    def _is_direct_callee(self, node: Node) -> bool:
+        """True when *node* is directly called as a function (``env.toString()`` / ``env.get('k')``).
+
+        Cloudflare Worker bindings are objects/values (``env.DB.prepare()``, ``env.APP_ENV``),
+        never directly callable functions on ``env``.
+        """
+        cur = node
+        parent = cur.parent
+        while parent is not None and parent.type in (
+            "parenthesized_expression",
+            "non_null_expression",
+            "as_expression",
+            "satisfies_expression",
+        ):
+            cur = parent
+            parent = parent.parent
+        return parent is not None and parent.type == "call_expression" and parent.child_by_field_name("function") == cur
+
+    def _apply_func_params_to_env_scope(
+        self,
+        func_node: Node,
+        src: bytes,
+        env_aliases: set[str],
+        env_shadowed: bool,
+        out: set[str],
+    ) -> tuple[set[str], bool]:
+        """Update lexical ``env`` aliasing/shadowing and collect destructured Env params."""
+        aliases = set(env_aliases)
+        shadowed = env_shadowed
+
+        param_nodes: list[Node] = []
+        params = func_node.child_by_field_name("parameters")
+        if params is not None:
+            param_nodes.extend(params.named_children)
+        else:
+            single = func_node.child_by_field_name("parameter")
+            if single is not None:
+                param_nodes.append(single)
+
+        for param in param_nodes:
+            if param.type in ("required_parameter", "optional_parameter"):
+                pat = param.child_by_field_name("pattern") or param.child_by_field_name("name")
+                t_node = param.child_by_field_name("type")
+            elif param.type == "identifier":
+                pat = param
+                t_node = None
+            else:
+                continue
+            if pat is None:
+                continue
+
+            if pat.type == "identifier":
+                pname = self._text(pat, src)
+                if pname == "env":
+                    shadowed = self._is_non_env_type(t_node, src)
+                else:
+                    aliases.discard(pname)
+                    t_name = self._unwrap_env_type_name(t_node, src)
+                    if self._is_env_type_hint(t_name):
+                        aliases.add(pname)
+            elif pat.type == "object_pattern":
+                t_name = self._unwrap_env_type_name(t_node, src)
+                if self._is_env_type_hint(t_name):
+                    out.update(self._extract_destructured_prop_names(pat, src))
+        return aliases, shadowed
+
+    def _is_non_env_initializer(
+        self,
+        value: Node | None,
+        src: bytes,
+        env_aliases: set[str],
+        env_shadowed: bool,
+    ) -> bool:
+        """True when ``const env = <value>`` clearly binds a non-Env value (e.g. ``c.env.APP_ENV``)."""
+        if value is None:
+            return False
+        v = self._strip_type_wrapper(value)
+        if v.type in (
+            "string",
+            "template_string",
+            "number",
+            "true",
+            "false",
+            "null",
+            "undefined",
+            "array",
+            "unary_expression",
+        ):
+            return True
+        if v.type in ("member_expression", "subscript_expression"):
+            obj = v.child_by_field_name("object")
+            if self._is_env_root_expr(obj, src, env_aliases, env_shadowed):
+                return True
+            if obj is not None and self._is_non_worker_env_owner(obj, src):
+                return True
+            if obj is not None and obj.type == "member_expression":
+                inner_obj = obj.child_by_field_name("object")
+                inner_prop = obj.child_by_field_name("property")
+                if (
+                    inner_obj is not None
+                    and inner_prop is not None
+                    and self._text(inner_prop, src) == "env"
+                    and self._is_non_worker_env_owner(inner_obj, src)
+                ):
+                    return True
+        return False
+
+    def _extract_binding_uses(self, func_node: Node, src: bytes) -> list[str]:
+        """Extract Cloudflare Worker binding names accessed in *func_node* via AST."""
+        body = func_node.child_by_field_name("body")
+        if body is None:
+            return []
+        out: set[str] = set()
+        aliases, shadowed = self._apply_func_params_to_env_scope(func_node, src, set(), False, out)
+        self._walk_binding_uses(body, src, [aliases, shadowed], out, skip_spans=None)
+        return sorted(out)
+
+    def _extract_orphan_binding_uses(
+        self,
+        root: Node,
+        src: bytes,
+        covered_spans: list[tuple[int, int]],
+    ) -> list[str]:
+        """Extract binding accesses outside any ``ParsedFunction`` span (e.g. inline ``app.use``)."""
+        out: set[str] = set()
+        self._walk_binding_uses(root, src, [set(), False], out, skip_spans=covered_spans)
+        return sorted(out)
+
+    @staticmethod
+    def _span_covered(node: Node, spans: list[tuple[int, int]] | None) -> bool:
+        if not spans:
+            return False
+        ns, ne = node.start_byte, node.end_byte
+        return any(s <= ns and ne <= e for s, e in spans)
+
+    def _walk_binding_uses(
+        self,
+        node: Node,
+        src: bytes,
+        scope: list[object],
+        out: set[str],
+        skip_spans: list[tuple[int, int]] | None,
+    ) -> None:
+        if node.type in _TYPE_SUBTREE_NODES:
+            return
+        if self._span_covered(node, skip_spans):
+            return
+
+        aliases: set[str] = scope[0]  # type: ignore[assignment]
+        shadowed: bool = scope[1]  # type: ignore[assignment]
+
+        if node.type in _FUNC_SCOPE_NODES:
+            child_aliases, child_shadowed = self._apply_func_params_to_env_scope(node, src, aliases, shadowed, out)
+            body = node.child_by_field_name("body")
+            if body is not None:
+                self._walk_binding_uses(body, src, [child_aliases, child_shadowed], out, skip_spans)
+            return
+
+        if node.type == "statement_block":
+            block_scope: list[object] = [set(aliases), shadowed]
+            for child in node.children:
+                self._walk_binding_uses(child, src, block_scope, out, skip_spans)
+            return
+
+        if node.type == "variable_declarator":
+            name_node = node.child_by_field_name("name")
+            value_node = node.child_by_field_name("value")
+            if value_node is not None:
+                self._walk_binding_uses(value_node, src, scope, out, skip_spans)
+            if name_node is not None and value_node is not None:
+                if name_node.type == "object_pattern" and self._is_env_root_expr(value_node, src, aliases, shadowed):
+                    out.update(self._extract_destructured_prop_names(name_node, src))
+                elif name_node.type == "identifier":
+                    vname = self._text(name_node, src)
+                    if self._is_env_root_expr(value_node, src, aliases, shadowed):
+                        if vname == "env":
+                            scope[1] = False
+                        else:
+                            aliases.add(vname)
+                    elif vname == "env" and self._is_non_env_initializer(value_node, src, aliases, shadowed):
+                        scope[1] = True
+                    elif vname in aliases:
+                        aliases.discard(vname)
+            return
+
+        if node.type == "assignment_expression":
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if right is not None:
+                self._walk_binding_uses(right, src, scope, out, skip_spans)
+                if (
+                    left is not None
+                    and left.type == "object_pattern"
+                    and self._is_env_root_expr(right, src, aliases, shadowed)
+                ):
+                    out.update(self._extract_destructured_prop_names(left, src))
+            if left is not None and left.type != "object_pattern":
+                self._walk_binding_uses(left, src, scope, out, skip_spans)
+            return
+
+        if node.type == "member_expression":
+            obj = node.child_by_field_name("object")
+            prop = node.child_by_field_name("property")
+            if (
+                obj is not None
+                and prop is not None
+                and self._is_env_root_expr(obj, src, aliases, shadowed)
+                and not self._is_direct_callee(node)
+            ):
+                pname = self._text(prop, src).strip()
+                if self._is_valid_binding_name(pname):
+                    out.add(pname)
+            # Still walk object for nested expressions (e.g. getCtx(c.env.A).env.B).
+            if obj is not None:
+                self._walk_binding_uses(obj, src, scope, out, skip_spans)
+            return
+
+        if node.type == "subscript_expression":
+            obj = node.child_by_field_name("object")
+            index = node.child_by_field_name("index")
+            if (
+                obj is not None
+                and index is not None
+                and self._is_env_root_expr(obj, src, aliases, shadowed)
+                and not self._is_direct_callee(node)
+            ):
+                key: str | None = None
+                if index.type == "string":
+                    key = self._string_value(index, src)
+                elif index.type == "template_string" and not any(
+                    c.type == "template_substitution" for c in index.children
+                ):
+                    key = self._text(index, src).strip("`")
+                if key and self._is_valid_binding_name(key.strip()):
+                    out.add(key.strip())
+            if obj is not None:
+                self._walk_binding_uses(obj, src, scope, out, skip_spans)
+            if index is not None:
+                self._walk_binding_uses(index, src, scope, out, skip_spans)
+            return
+
+        for child in node.children:
+            self._walk_binding_uses(child, src, scope, out, skip_spans)
+
+    @staticmethod
+    def _normalize_type_text(text: str) -> str:
+        collapsed = " ".join(text.split())
+        return collapsed[:120]
+
+    def _extract_env_fields_from_body(self, body: Node | None, src: bytes, file_path: str) -> list[ParsedEnvField]:
+        """Extract ``ParsedEnvField`` entries from an ``interface_body`` or ``object_type``."""
+        if body is None:
+            return []
+        fields: list[ParsedEnvField] = []
+        for child in body.named_children:
+            if child.type != "property_signature":
+                continue
+            name_node = child.child_by_field_name("name")
+            if name_node is None:
+                continue
+            raw_name = self._text(name_node, src).strip()
+            if name_node.type == "string":
+                raw_name = (self._string_value(name_node, src) or "").strip()
+            if not raw_name:
+                continue
+            type_node = child.child_by_field_name("type")
+            type_text = self._normalize_type_text(self._text(type_node, src).lstrip(": ")) if type_node else ""
+            is_optional = any(c.type == "?" for c in child.children)
+            fields.append(
+                ParsedEnvField(
+                    name=raw_name,
+                    type_annotation=type_text,
+                    is_optional=is_optional,
+                    file_path=file_path,
+                    line=child.start_point[0] + 1,
+                )
+            )
+        return fields
+
+    def _collect_env_type_shape(
+        self,
+        node: Node | None,
+        src: bytes,
+        file_path: str,
+    ) -> tuple[list[str], list[ParsedEnvField]]:
+        """Extract ``(base_type_names, inline_fields)`` from a type expression (including intersections)."""
+        if node is None:
+            return [], []
+        cur = node
+        if cur.type == "type_annotation":
+            named = cur.named_children
+            if not named:
+                return [], []
+            cur = named[0]
+        while cur.type == "parenthesized_type" and cur.named_children:
+            cur = cur.named_children[0]
+
+        if cur.type == "object_type":
+            return [], self._extract_env_fields_from_body(cur, src, file_path)
+        if cur.type == "intersection_type":
+            bases: list[str] = []
+            fields: list[ParsedEnvField] = []
+            for part in cur.named_children:
+                b, f = self._collect_env_type_shape(part, src, file_path)
+                bases.extend(b)
+                fields.extend(f)
+            return bases, fields
+        tname = self._unwrap_env_type_name(cur, src)
+        return ([tname], []) if tname else ([], [])
+
+    def _extract_bindings_prop_node(self, body: Node | None, src: bytes) -> Node | None:
+        """If *body* is a Hono-style env shape containing ``Bindings: ...``, return the ``Bindings`` type node."""
+        if body is None:
+            return None
+        prop_names: list[str] = []
+        bindings_type: Node | None = None
+        for child in body.named_children:
+            if child.type != "property_signature":
+                continue
+            name_node = child.child_by_field_name("name")
+            if name_node is None:
+                continue
+            pname = self._text(name_node, src).strip().strip("'\"")
+            prop_names.append(pname)
+            if pname == "Bindings":
+                bindings_type = child.child_by_field_name("type")
+        if bindings_type is not None and set(prop_names) <= {"Bindings", "Variables"}:
+            return bindings_type
+        return None
+
+    def _extract_env_interfaces_and_refs(
+        self,
+        root: Node,
+        src: bytes,
+        file_path: str,
+    ) -> tuple[list[ParsedEnvInterface], list[str]]:
+        """Extract ambient/intersection/Hono ``Env`` declarations and explicit Env type references."""
+        env_interfaces: list[ParsedEnvInterface] = []
+        env_refs: list[str] = []
+
+        def add_ref(name: str | None) -> None:
+            if name and name not in env_refs:
+                env_refs.append(name)
+
+        def record_interface(iface: Node, namespace: str, is_ambient: bool) -> None:
+            name_node = iface.child_by_field_name("name")
+            if name_node is None:
+                return
+            short = self._text(name_node, src).strip()
+            if not short:
+                return
+            full_name = f"{namespace}.{short}" if namespace else short
+            body = iface.child_by_field_name("body")
+            bases = self._extract_heritage(iface, src)
+            bindings_prop = self._extract_bindings_prop_node(body, src)
+            if bindings_prop is not None:
+                b_bases, b_fields = self._collect_env_type_shape(bindings_prop, src, file_path)
+                env_interfaces.append(
+                    ParsedEnvInterface(
+                        name=full_name,
+                        file_path=file_path,
+                        line=iface.start_point[0] + 1,
+                        bases=b_bases,
+                        fields=b_fields,
+                        is_env_root=False,
+                        bindings_alias=b_bases[0] if len(b_bases) == 1 and not b_fields else "",
+                    )
+                )
+            elif is_ambient:
+                fields = self._extract_env_fields_from_body(body, src, file_path)
+                is_root = full_name in _KNOWN_ENV_TYPE_NAMES or short in _KNOWN_ENV_TYPE_NAMES
+                env_interfaces.append(
+                    ParsedEnvInterface(
+                        name=full_name,
+                        file_path=file_path,
+                        line=iface.start_point[0] + 1,
+                        bases=bases,
+                        fields=fields,
+                        is_env_root=is_root,
+                    )
+                )
+
+        def record_type_alias(alias: Node, is_ambient: bool) -> None:
+            name_node = alias.child_by_field_name("name")
+            val_node = alias.child_by_field_name("value")
+            if name_node is None or val_node is None:
+                return
+            name = self._text(name_node, src).strip()
+            if not name:
+                return
+            if val_node.type == "object_type":
+                bindings_prop = self._extract_bindings_prop_node(val_node, src)
+                if bindings_prop is not None:
+                    b_bases, b_fields = self._collect_env_type_shape(bindings_prop, src, file_path)
+                    env_interfaces.append(
+                        ParsedEnvInterface(
+                            name=name,
+                            file_path=file_path,
+                            line=alias.start_point[0] + 1,
+                            bases=b_bases,
+                            fields=b_fields,
+                            is_env_root=False,
+                            bindings_alias=b_bases[0] if len(b_bases) == 1 and not b_fields else "",
+                        )
+                    )
+                    return
+                if is_ambient:
+                    fields = self._extract_env_fields_from_body(val_node, src, file_path)
+                    env_interfaces.append(
+                        ParsedEnvInterface(
+                            name=name,
+                            file_path=file_path,
+                            line=alias.start_point[0] + 1,
+                            fields=fields,
+                            is_env_root=name in _KNOWN_ENV_TYPE_NAMES,
+                        )
+                    )
+                return
+
+            if val_node.type in ("intersection_type", "type_identifier", "nested_type_identifier", "generic_type"):
+                bases, fields = self._collect_env_type_shape(val_node, src, file_path)
+                if bases or fields:
+                    env_interfaces.append(
+                        ParsedEnvInterface(
+                            name=name,
+                            file_path=file_path,
+                            line=alias.start_point[0] + 1,
+                            bases=bases,
+                            fields=fields,
+                            is_env_root=is_ambient and name in _KNOWN_ENV_TYPE_NAMES,
+                        )
+                    )
+
+        def walk_declarations(container: Node, namespace: str, is_ambient: bool) -> None:
+            for child in container.named_children:
+                if child.type == "interface_declaration":
+                    record_interface(child, namespace, is_ambient)
+                elif child.type == "type_alias_declaration":
+                    record_type_alias(child, is_ambient)
+                elif child.type == "export_statement":
+                    decl = child.child_by_field_name("declaration")
+                    if decl is not None:
+                        if decl.type == "interface_declaration":
+                            record_interface(decl, namespace, is_ambient)
+                        elif decl.type == "type_alias_declaration":
+                            record_type_alias(decl, is_ambient)
+                elif child.type == "ambient_declaration":
+                    walk_declarations(child, namespace, True)
+                elif child.type in ("internal_module", "module"):
+                    ns_node = child.child_by_field_name("name")
+                    ns_name = self._text(ns_node, src).strip().strip("'\"") if ns_node else ""
+                    next_ns = f"{namespace}.{ns_name}" if namespace and ns_name else (ns_name or namespace)
+                    body = child.child_by_field_name("body")
+                    if body is not None:
+                        walk_declarations(body, next_ns, True)
+                elif child.type == "statement_block" and is_ambient:
+                    walk_declarations(child, namespace, True)
+
+        walk_declarations(root, "", False)
+
+        def inspect_generic_first_arg(targs: Node | None, is_hono: bool, line: int) -> None:
+            if targs is None or not targs.named_children:
+                return
+            first = targs.named_children[0]
+            if first.type == "object_type":
+                bindings_prop = self._extract_bindings_prop_node(first, src)
+                if bindings_prop is not None:
+                    b_bases, b_fields = self._collect_env_type_shape(bindings_prop, src, file_path)
+                    for b in b_bases:
+                        add_ref(b)
+                    if b_fields:
+                        env_interfaces.append(
+                            ParsedEnvInterface(
+                                name=f"<inline:{file_path}:L{line}:Bindings>",
+                                file_path=file_path,
+                                line=line,
+                                bases=b_bases,
+                                fields=b_fields,
+                                is_env_root=True,
+                            )
+                        )
+                elif not is_hono:
+                    fields = self._extract_env_fields_from_body(first, src, file_path)
+                    if fields:
+                        env_interfaces.append(
+                            ParsedEnvInterface(
+                                name=f"<inline:{file_path}:L{line}:Env>",
+                                file_path=file_path,
+                                line=line,
+                                fields=fields,
+                                is_env_root=True,
+                            )
+                        )
+            else:
+                add_ref(self._unwrap_env_type_name(first, src))
+
+        for node in self._iter_descendants(root):
+            if node.type == "new_expression":
+                ctor = node.child_by_field_name("constructor")
+                targs = node.child_by_field_name("type_arguments")
+                if ctor is not None and targs is not None:
+                    cname = self._text(ctor, src).rsplit(".", 1)[-1]
+                    if cname in _HONO_ENV_GENERICS:
+                        inspect_generic_first_arg(targs, True, node.start_point[0] + 1)
+            elif node.type == "call_expression":
+                func = node.child_by_field_name("function")
+                targs = node.child_by_field_name("type_arguments")
+                if func is not None and targs is not None:
+                    fname = self._text(func, src).rsplit(".", 1)[-1]
+                    if fname in _HONO_ENV_GENERICS:
+                        inspect_generic_first_arg(targs, True, node.start_point[0] + 1)
+            elif node.type == "extends_clause":
+                targs = node.child_by_field_name("type_arguments")
+                if targs is not None:
+                    base_val = node.child_by_field_name("value")
+                    bname = self._text(base_val, src).rsplit(".", 1)[-1] if base_val else ""
+                    if not bname:
+                        for c in node.named_children:
+                            if c != targs:
+                                bname = self._text(c, src).rsplit(".", 1)[-1]
+                                break
+                    if bname in _CLOUDFLARE_ENV_GENERICS:
+                        inspect_generic_first_arg(targs, False, node.start_point[0] + 1)
+            elif node.type == "generic_type":
+                gname_node = node.child_by_field_name("name")
+                targs = node.child_by_field_name("type_arguments")
+                if gname_node is not None and targs is not None:
+                    gname = self._text(gname_node, src).rsplit(".", 1)[-1]
+                    if gname in _HONO_ENV_GENERICS:
+                        inspect_generic_first_arg(targs, True, node.start_point[0] + 1)
+                    elif gname in _CLOUDFLARE_ENV_GENERICS:
+                        inspect_generic_first_arg(targs, False, node.start_point[0] + 1)
+            elif node.type in ("required_parameter", "optional_parameter"):
+                pat = node.child_by_field_name("pattern") or node.child_by_field_name("name")
+                t_node = node.child_by_field_name("type")
+                if pat is None or t_node is None:
+                    continue
+                if pat.type == "identifier" and self._text(pat, src) == "env":
+                    add_ref(self._unwrap_env_type_name(t_node, src))
+                elif pat.type == "object_pattern":
+                    tname = self._unwrap_env_type_name(t_node, src)
+                    if self._is_env_type_hint(tname):
+                        add_ref(tname)
+
+        return env_interfaces, env_refs
+
+    def extract_env_interfaces_from_source(
+        self,
+        file_path: str,
+        content: str,
+    ) -> tuple[list[ParsedEnvInterface], list[ParsedClass]]:
+        """Parse only interfaces and ambient Env declarations from a TypeScript source snippet.
+
+        Used as a fallback for large generated ``worker-configuration.d.ts`` files that exceed
+        ``settings.max_file_size_bytes`` in the normal repo walk.
+        """
+        tree = self._ts_parser.parse(content.encode())
+        root = tree.root_node
+        src = content.encode()
+        env_interfaces, _ = self._extract_env_interfaces_and_refs(root, src, file_path)
+        classes = self._extract_classes(root, src, file_path)
+        return env_interfaces, classes
+
     @staticmethod
     def _get_first_line(node: Node, src: bytes) -> str:
         text = src[node.start_byte : node.end_byte].decode(errors="replace")
@@ -4017,6 +4900,7 @@ class JavaScriptParser(LanguageParser):
         # Security pattern detection
         from gristle.parsers.security import detect_hardcoded_secrets, detect_sql_injection
 
+        self._ts_parser._func_byte_spans = []
         self._ts_parser._dispatch_tables = self._ts_parser._collect_dispatch_tables(root, src)
         self._ts_parser._collect_string_bindings(root, src)
         classes = self._ts_parser._extract_classes(root, src, file_path)
@@ -4053,6 +4937,16 @@ class JavaScriptParser(LanguageParser):
                     if func.start_line <= finding.line <= func.end_line and tag not in func.security_findings:
                         func.security_findings.append(tag)
                         break
+            file_binding_uses = self._ts_parser._extract_orphan_binding_uses(
+                root, src, self._ts_parser._func_byte_spans
+            )
+        else:
+            for func in functions:
+                func.binding_uses = []
+            for cls in classes:
+                for method in cls.methods:
+                    method.binding_uses = []
+            file_binding_uses = []
 
         ts_result = ParsedFile(
             path=file_path,
@@ -4076,6 +4970,7 @@ class JavaScriptParser(LanguageParser):
             router_uses=router_uses,
             router_exports=router_exports,
             react_directive=self._ts_parser._detect_react_directive(root, src),
+            binding_uses=file_binding_uses,
         )
 
         # Detect serve() / Deno.serve() entry points

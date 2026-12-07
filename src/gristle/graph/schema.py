@@ -75,7 +75,14 @@ logger = logging.getLogger(__name__)
 # durable_objects, queue, workers_ai, service, assets, rate_limit, var, etc. — never
 # storing [vars] values, only name, has_value, and looks_secret) linked via
 # (Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)-[:DECLARES_BINDING]->(Binding).
-GRAPH_SCHEMA_VERSION = 16
+# 17 = binding uses and Env interface reconciliation: Function-[:USES_BINDING]->Binding
+# (and File-[:USES_BINDING]->Binding for non-function inline middleware / module-level reads)
+# matched per WorkerConfig scope against wrangler bindings and TypeScript Env/Bindings
+# interfaces; WorkerConfig gains has_env_interface and env_interface_files; Binding gains
+# in_wrangler, in_env_interface, env_type, env_file_path, and used_by_count, with
+# (WorkerConfig)-[:REFERENCES_BINDING]->(Binding) linking Env-only and code-only bindings
+# not declared in wrangler.
+GRAPH_SCHEMA_VERSION = 17
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).

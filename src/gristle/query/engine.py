@@ -3969,7 +3969,9 @@ class QueryEngine:
                    coalesce(w.var_names, []) AS var_names,
                    coalesce(w.environments, []) AS environments,
                    coalesce(w.has_committed_dev_vars, false) AS has_committed_dev_vars,
-                   coalesce(w.parse_error, false) AS parse_error
+                   coalesce(w.parse_error, false) AS parse_error,
+                   coalesce(w.has_env_interface, false) AS has_env_interface,
+                   coalesce(w.env_interface_files, []) AS env_interface_files
             ORDER BY w.scope, w.file_path
             """,
             params or None,
@@ -3985,7 +3987,10 @@ class QueryEngine:
                    coalesce(b.resource, '') AS resource,
                    coalesce(b.env, '') AS env,
                    coalesce(b.has_value, false) AS has_value,
-                   coalesce(b.looks_secret, false) AS looks_secret
+                   coalesce(b.looks_secret, false) AS looks_secret,
+                   coalesce(b.in_env_interface, false) AS in_env_interface,
+                   coalesce(b.env_type, '') AS env_type,
+                   coalesce(b.used_by_count, 0) AS used_by_count
             ORDER BY b.env, b.kind, b.name
             """,
             params or None,
@@ -4002,6 +4007,9 @@ class QueryEngine:
                     "env": row["env"],
                     "has_value": row["has_value"],
                     "looks_secret": row["looks_secret"],
+                    "in_env_interface": row.get("in_env_interface", False),
+                    "env_type": row.get("env_type", ""),
+                    "used_by_count": row.get("used_by_count", 0),
                 }
             )
 
@@ -4022,10 +4030,21 @@ class QueryEngine:
         kind: str | None = None,
         scope: str | None = None,
         name: str | None = None,
+        include_undeclared: bool = False,
     ) -> dict[str, Any]:
-        """Return declared Cloudflare ``Binding`` nodes, optionally filtered by kind, scope, or name."""
+        """Return Cloudflare ``Binding`` nodes, optionally filtered by kind, scope, or name.
+
+        By default returns bindings declared in wrangler configs (``DECLARES_BINDING``).
+        Pass ``include_undeclared=True`` to also include Env-interface-only and code-only
+        references (``REFERENCES_BINDING``, ``in_wrangler=False``).
+        """
         clauses: list[str] = []
         params: dict[str, Any] = {}
+        if include_undeclared:
+            clauses.append("type(r) IN ['DECLARES_BINDING', 'REFERENCES_BINDING']")
+            rel_pattern = "-[r]->"
+        else:
+            rel_pattern = "-[:DECLARES_BINDING]->"
         if kind is not None:
             clauses.append("b.kind = $kind")
             params["kind"] = kind
@@ -4039,7 +4058,7 @@ class QueryEngine:
 
         records = self.graph.execute(
             f"""
-            MATCH (w:WorkerConfig)-[:DECLARES_BINDING]->(b:Binding)
+            MATCH (w:WorkerConfig){rel_pattern}(b:Binding)
             {where_sql}
             RETURN b.name AS name,
                    b.kind AS kind,
@@ -4048,7 +4067,12 @@ class QueryEngine:
                    b.file_path AS file_path,
                    coalesce(b.env, '') AS env,
                    coalesce(b.has_value, false) AS has_value,
-                   coalesce(b.looks_secret, false) AS looks_secret
+                   coalesce(b.looks_secret, false) AS looks_secret,
+                   coalesce(b.in_wrangler, true) AS in_wrangler,
+                   coalesce(b.in_env_interface, false) AS in_env_interface,
+                   coalesce(b.env_type, '') AS env_type,
+                   coalesce(b.env_file_path, '') AS env_file_path,
+                   coalesce(b.used_by_count, 0) AS used_by_count
             ORDER BY b.scope, b.env, b.kind, b.name
             """,
             params or None,
@@ -4062,6 +4086,159 @@ class QueryEngine:
             "total": len(records),
             "by_kind": by_kind,
             "bindings": records,
+        }
+
+    def get_binding_usage(
+        self,
+        scope: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """Audit Cloudflare Worker binding uses against wrangler declarations and ``Env`` interfaces.
+
+        Returns:
+        - ``used_bindings``: every binding referenced via ``USES_BINDING`` with its callers.
+        - ``declared_unused``: wrangler-declared bindings with zero production uses.
+        - ``used_undeclared``: bindings accessed in code that are absent from ``wrangler.*``
+          (carrying ``in_env_interface`` and ``env_type`` to separate runtime secrets typed
+          as ``string`` from missing resource bindings or typos).
+        - ``env_interface_mismatches``: for scopes with a TypeScript ``Env`` interface,
+          bindings present in wrangler but missing from ``Env`` or vice versa.
+        """
+        b_clauses = ["type(r) IN ['DECLARES_BINDING', 'REFERENCES_BINDING']"]
+        u_clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if scope is not None:
+            b_clauses.append("b.scope = $scope")
+            u_clauses.append("b.scope = $scope")
+            params["scope"] = scope
+        if name is not None:
+            b_clauses.append("b.name = $name")
+            u_clauses.append("b.name = $name")
+            params["name"] = name
+
+        b_where = f"WHERE {' AND '.join(b_clauses)}"
+        u_where = f"WHERE {' AND '.join(u_clauses)}" if u_clauses else ""
+
+        binding_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[r]->(b:Binding)
+            {b_where}
+            RETURN b.id AS id,
+                   b.name AS name,
+                   b.kind AS kind,
+                   coalesce(b.resource, '') AS resource,
+                   b.scope AS scope,
+                   b.file_path AS file_path,
+                   coalesce(b.env, '') AS env,
+                   coalesce(b.in_wrangler, true) AS in_wrangler,
+                   coalesce(b.in_env_interface, false) AS in_env_interface,
+                   coalesce(b.env_type, '') AS env_type,
+                   coalesce(b.env_file_path, '') AS env_file_path,
+                   coalesce(b.used_by_count, 0) AS used_by_count,
+                   coalesce(w.has_env_interface, false) AS has_env_interface
+            ORDER BY b.scope, b.env, b.kind, b.name
+            """,
+            params or None,
+        ).records
+
+        use_rows = self.graph.execute(
+            f"""
+            MATCH (u)-[:USES_BINDING]->(b:Binding)
+            {u_where}
+            RETURN b.id AS binding_id,
+                   labels(u) AS caller_labels,
+                   coalesce(u.name, u.path, '') AS caller_name,
+                   coalesce(u.qualified_name, u.path, '') AS caller_qualified_name,
+                   coalesce(u.file_path, u.path, '') AS caller_file_path
+            ORDER BY b.id, caller_file_path, caller_qualified_name
+            """,
+            params or None,
+        ).records
+
+        callers_by_binding: dict[str, list[dict[str, Any]]] = {}
+        for row in use_rows:
+            raw_labels = row.get("caller_labels") or []
+            label = raw_labels[0] if isinstance(raw_labels, list) and raw_labels else ""
+            callers_by_binding.setdefault(row["binding_id"], []).append(
+                {
+                    "kind": label.lower() if label else "unknown",
+                    "name": row["caller_name"],
+                    "qualified_name": row["caller_qualified_name"],
+                    "file_path": row["caller_file_path"],
+                }
+            )
+
+        used_bindings: list[dict[str, Any]] = []
+        declared_unused: list[dict[str, Any]] = []
+        used_undeclared: list[dict[str, Any]] = []
+        env_interface_mismatches: list[dict[str, Any]] = []
+        seen_mismatch_keys: set[tuple[str, str]] = set()
+
+        for row in binding_rows:
+            bid = row["id"]
+            callers = callers_by_binding.get(bid, [])
+            used_count = max(int(row.get("used_by_count") or 0), len(callers))
+            in_wrangler = bool(row.get("in_wrangler", True))
+            in_env = bool(row.get("in_env_interface", False))
+            has_env_iface = bool(row.get("has_env_interface", False))
+
+            if used_count > 0:
+                used_entry = {
+                    "scope": row["scope"],
+                    "file_path": row["file_path"],
+                    "name": row["name"],
+                    "kind": row["kind"],
+                    "resource": row["resource"],
+                    "env": row["env"],
+                    "in_wrangler": in_wrangler,
+                    "in_env_interface": in_env,
+                    "env_type": row["env_type"],
+                    "env_file_path": row["env_file_path"],
+                    "used_by_count": used_count,
+                    "used_by": callers,
+                }
+                used_bindings.append(used_entry)
+                if not in_wrangler:
+                    used_undeclared.append(used_entry)
+            elif in_wrangler:
+                declared_unused.append(
+                    {
+                        "scope": row["scope"],
+                        "file_path": row["file_path"],
+                        "name": row["name"],
+                        "kind": row["kind"],
+                        "resource": row["resource"],
+                        "env": row["env"],
+                        "in_env_interface": in_env,
+                        "env_type": row["env_type"],
+                    }
+                )
+
+            if has_env_iface and in_wrangler != in_env:
+                mkey = (row["scope"], row["name"])
+                if mkey not in seen_mismatch_keys:
+                    seen_mismatch_keys.add(mkey)
+                    env_interface_mismatches.append(
+                        {
+                            "scope": row["scope"],
+                            "name": row["name"],
+                            "kind": row["kind"],
+                            "mismatch": ("missing_from_env_interface" if in_wrangler else "missing_from_wrangler"),
+                            "in_wrangler": in_wrangler,
+                            "in_env_interface": in_env,
+                            "env_type": row["env_type"],
+                            "env_file_path": row["env_file_path"],
+                            "used_by_count": used_count,
+                        }
+                    )
+
+        return {
+            "total_bindings": len(binding_rows),
+            "total_uses": len(use_rows),
+            "used_bindings": used_bindings,
+            "declared_unused": declared_unused,
+            "used_undeclared": used_undeclared,
+            "env_interface_mismatches": env_interface_mismatches,
         }
 
     # ------------------------------------------------------------------
