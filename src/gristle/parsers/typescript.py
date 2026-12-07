@@ -977,6 +977,8 @@ class TypeScriptParser(LanguageParser):
             auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
             binding_uses=binding_uses,
+            swallows_errors=self._detect_swallows_errors(body, src, is_fetch=(name == "fetch")) if body else False,
+            uses_wait_until=self._detect_uses_wait_until(body, src) if body else False,
             renders=renders,
             calls_with_args=calls_with_args,
             callback_refs=callback_refs,
@@ -1065,6 +1067,8 @@ class TypeScriptParser(LanguageParser):
             auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
             binding_uses=binding_uses,
+            swallows_errors=self._detect_swallows_errors(body, src, is_fetch=(name == "fetch")) if body else False,
+            uses_wait_until=self._detect_uses_wait_until(body, src) if body else False,
             renders=renders,
             calls_with_args=calls_with_args,
             callback_refs=callback_refs,
@@ -1131,6 +1135,10 @@ class TypeScriptParser(LanguageParser):
                     auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
                     dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
                     binding_uses=binding_uses,
+                    swallows_errors=(
+                        self._detect_swallows_errors(body, src, is_fetch=(name == "fetch")) if body else False
+                    ),
+                    uses_wait_until=self._detect_uses_wait_until(body, src) if body else False,
                     renders=renders,
                     calls_with_args=calls_with_args,
                     callback_refs=callback_refs,
@@ -3880,6 +3888,8 @@ class TypeScriptParser(LanguageParser):
         body = node.child_by_field_name("body")
         name = f"{method.upper()} {path}"
         binding_uses = self._extract_binding_uses(node, src) if body else []
+        raises, catches = self._extract_error_flow(body, src) if body else ([], [])
+        has_error_handling = self._has_try(body) if body else False
         self._func_byte_spans.append((node.start_byte, node.end_byte))
         return ParsedFunction(
             name=name,
@@ -3896,11 +3906,125 @@ class TypeScriptParser(LanguageParser):
             calls=self._extract_calls(body, src) if body else [],
             renders=self._extract_renders(body, src) if body else [],
             calls_with_args=self._extract_call_arg_refs(body, src) if body else [],
+            raises=raises,
+            catches=catches,
+            has_error_handling=has_error_handling,
             auth_guard=self._detect_auth_guard(body, src) if body else False,
             auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
             dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
             binding_uses=binding_uses,
+            swallows_errors=self._detect_swallows_errors(body, src, is_fetch=True) if body else False,
+            uses_wait_until=self._detect_uses_wait_until(body, src) if body else False,
         )
+
+    def _synthesize_worker_handler_function(
+        self,
+        node: Node,
+        src: bytes,
+        kind: str,
+        file_path: str,
+        *,
+        name_override: str | None = None,
+    ) -> ParsedFunction:
+        """Synthesize a real ``Function`` node for an inline Cloudflare Worker entry handler
+        (``fetch``, ``scheduled``, ``queue``, ``email``, or ``tail``)."""
+        body = node.child_by_field_name("body")
+        params_node = node.child_by_field_name("parameters")
+        return_node = node.child_by_field_name("return_type")
+        name = name_override or kind
+        params_text = self._text(params_node, src) if params_node else "()"
+        return_text = self._text(return_node, src).lstrip(": ") if return_node else None
+        is_async = self._has_modifier(node, "async") or self._text(node, src).lstrip().startswith("async")
+        typed_params = self._extract_typed_params(params_node, src)
+        raises, catches = self._extract_error_flow(body, src) if body else ([], [])
+        has_error_handling = self._has_try(body) if body else False
+        return ParsedFunction(
+            name=name,
+            qualified_name=f"{file_path}::{name}",
+            file_path=file_path,
+            start_line=node.start_point[0] + 1,
+            end_line=node.end_point[0] + 1,
+            signature=f"{'async ' if is_async else ''}{name}{params_text}{f': {return_text}' if return_text else ''}",
+            is_async=is_async,
+            is_exported=True,
+            is_entry_point=True,
+            entry_point_reason=f"worker_{kind}",
+            visibility="public",
+            return_type=return_text,
+            complexity=self._cyclomatic_complexity(body) if body else 1,
+            calls=self._extract_calls(body, src) if body else [],
+            renders=self._extract_renders(body, src) if body else [],
+            calls_with_args=self._extract_call_arg_refs(body, src) if body else [],
+            callback_refs=self._extract_callback_refs(body, src) if body else [],
+            parameters=[p[0] for p in typed_params],
+            typed_parameters=typed_params,
+            raises=raises,
+            catches=catches,
+            has_error_handling=has_error_handling,
+            auth_guard=self._detect_auth_guard(body, src) if body else False,
+            auth_exemptions=self._detect_auth_exemptions(body, src) if body else [],
+            dispatch_calls=self._extract_dispatch_calls(body, src) if body else [],
+            binding_uses=self._extract_binding_uses(node, src) if body else [],
+            swallows_errors=self._detect_swallows_errors(body, src, is_fetch=(kind == "fetch")) if body else False,
+            uses_wait_until=self._detect_uses_wait_until(body, src) if body else False,
+        )
+
+    def _detect_uses_wait_until(self, body: Node, src: bytes) -> bool:
+        """True when *body* invokes ``*.waitUntil(...)`` or ``waitUntil(...)``."""
+        for node in self._iter_descendants(body):
+            if node.type != "call_expression":
+                continue
+            func = node.child_by_field_name("function")
+            if func is None:
+                continue
+            if func.type == "identifier" and self._text(func, src) == "waitUntil":
+                return True
+            if func.type == "member_expression":
+                prop = func.child_by_field_name("property")
+                if prop is not None and self._text(prop, src) == "waitUntil":
+                    return True
+        return False
+
+    def _detect_swallows_errors(self, body: Node, src: bytes, *, is_fetch: bool = False) -> bool:
+        """True when *body* has a ``catch`` clause that neither rethrows nor propagates failure.
+
+        Propagation counts as:
+        - a ``throw`` statement in the catch block;
+        - a call to ``.retry(...)``, ``.retryAll(...)``, ``Promise.reject(...)``, ``reject(...)``,
+          or ``Response.error(...)``;
+        - for ``fetch`` handlers, a ``return`` containing a 4xx/5xx numeric status literal.
+        """
+        for node in self._iter_descendants(body):
+            if node.type != "catch_clause":
+                continue
+            catch_body = node.child_by_field_name("body")
+            if catch_body is None:
+                return True
+            propagates = False
+            for inner in self._iter_descendants(catch_body):
+                if inner.type == "throw_statement":
+                    propagates = True
+                    break
+                if inner.type == "call_expression":
+                    callee = inner.child_by_field_name("function")
+                    if callee is not None:
+                        text = self._text(callee, src)
+                        last = text.rsplit(".", 1)[-1]
+                        if last in ("retry", "retryAll", "reject") or text == "Response.error":
+                            propagates = True
+                            break
+                if is_fetch and inner.type == "return_statement":
+                    for sub in self._iter_descendants(inner):
+                        if sub.type == "number":
+                            raw_num = self._text(sub, src)
+                            if raw_num.isdigit() and 400 <= int(raw_num) <= 599:
+                                propagates = True
+                                break
+                    if propagates:
+                        break
+            if not propagates:
+                return True
+        return False
 
     def _try_get_exported_func_name(self, node: Node, src: bytes) -> str | None:
         """Get the name of an exported function."""

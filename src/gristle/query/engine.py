@@ -4241,6 +4241,171 @@ class QueryEngine:
             "env_interface_mismatches": env_interface_mismatches,
         }
 
+    def get_worker_entry_points(
+        self,
+        scope: str | None = None,
+        kind: str | None = None,
+    ) -> dict[str, Any]:
+        """Return Cloudflare Worker entry points resolved from wrangler ``main`` files.
+
+        Covers ``fetch``, ``scheduled``, ``queue``, ``email``, and ``tail`` handlers paired
+        with each Worker's configured ``crons`` and ``queue_consumers``, plus handler
+        reliability signals (``has_error_handling``, ``swallows_errors``, ``uses_wait_until``),
+        ``missing_handlers`` (e.g. configured crons without a ``scheduled`` handler, queue
+        consumers without a ``queue`` handler, or unresolvable ``main`` files), and
+        ``unconfigured_handlers`` (e.g. a ``scheduled`` handler with no configured crons).
+        """
+        w_clauses: list[str] = []
+        ep_clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if scope is not None:
+            w_clauses.append("w.scope = $scope")
+            ep_clauses.append("e.scope = $scope")
+            params["scope"] = scope
+        if kind is not None:
+            ep_clauses.append("e.kind = $kind")
+            params["kind"] = kind
+
+        w_where = f"WHERE {' AND '.join(w_clauses)}" if w_clauses else ""
+        ep_where = f"WHERE {' AND '.join(ep_clauses)}" if ep_clauses else ""
+        w_params = {"scope": scope} if scope is not None else None
+
+        worker_rows = self.graph.execute(
+            f"""
+            MATCH (:Repository)-[:HAS_WORKER_CONFIG]->(w:WorkerConfig)
+            {w_where}
+            OPTIONAL MATCH (w)-[:ENTRY_FILE]->(ef:File)
+            RETURN w.file_path AS config_file_path,
+                   w.scope AS scope,
+                   coalesce(w.name, '') AS worker_name,
+                   coalesce(w.main, '') AS main,
+                   coalesce(w.main_path, '') AS main_path,
+                   coalesce(w.crons, []) AS crons,
+                   coalesce(w.queue_consumers, []) AS queue_consumers,
+                   coalesce(w.parse_error, false) AS parse_error,
+                   coalesce(ef.path, '') AS resolved_main_file
+            ORDER BY w.scope, w.file_path
+            """,
+            w_params,
+        ).records
+
+        ep_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:HAS_ENTRY_POINT]->(e:WorkerEntryPoint)
+            {ep_where}
+            OPTIONAL MATCH (e)-[:HANDLES]->(f:Function)
+            RETURN e.scope AS scope,
+                   e.config_file_path AS config_file_path,
+                   coalesce(w.name, '') AS worker_name,
+                   e.file_path AS file_path,
+                   e.kind AS kind,
+                   e.handler_name AS handler_name,
+                   e.handler_style AS handler_style,
+                   coalesce(e.line, 0) AS line,
+                   coalesce(f.qualified_name, '') AS function_qualified_name,
+                   coalesce(e.crons, []) AS crons,
+                   coalesce(e.queues, []) AS queues,
+                   coalesce(e.has_error_handling, false) AS has_error_handling,
+                   coalesce(e.swallows_errors, false) AS swallows_errors,
+                   coalesce(e.uses_wait_until, false) AS uses_wait_until
+            ORDER BY e.scope, e.config_file_path, e.kind, e.line
+            """,
+            params or None,
+        ).records
+
+        by_kind: dict[str, int] = {}
+        kinds_by_config: dict[str, set[str]] = {}
+        for row in ep_rows:
+            k = row["kind"]
+            by_kind[k] = by_kind.get(k, 0) + 1
+            kinds_by_config.setdefault(row["config_file_path"], set()).add(k)
+
+        # If filtering by kind, fetch unfiltered handler kinds for accurate missing/unconfigured checks.
+        if kind is not None:
+            all_kind_rows = self.graph.execute(
+                f"""
+                MATCH (w:WorkerConfig)-[:HAS_ENTRY_POINT]->(e:WorkerEntryPoint)
+                {w_where}
+                RETURN e.config_file_path AS config_file_path, e.kind AS kind
+                """,
+                {"scope": scope} if scope is not None else None,
+            ).records
+            kinds_by_config = {}
+            for r in all_kind_rows:
+                kinds_by_config.setdefault(r["config_file_path"], set()).add(r["kind"])
+
+        missing_handlers: list[dict[str, Any]] = []
+        for w in worker_rows:
+            if w.get("parse_error"):
+                continue
+            cfg_path = w["config_file_path"]
+            present = kinds_by_config.get(cfg_path, set())
+            if w["main_path"] and not w["resolved_main_file"]:
+                if kind is None:
+                    missing_handlers.append(
+                        {
+                            "scope": w["scope"],
+                            "config_file_path": cfg_path,
+                            "worker_name": w["worker_name"],
+                            "missing": "main_file",
+                            "configured_values": [w["main_path"]],
+                        }
+                    )
+                continue
+            if w["crons"] and "scheduled" not in present and kind in (None, "scheduled"):
+                missing_handlers.append(
+                    {
+                        "scope": w["scope"],
+                        "config_file_path": cfg_path,
+                        "worker_name": w["worker_name"],
+                        "missing": "scheduled",
+                        "configured_values": list(w["crons"]),
+                    }
+                )
+            if w["queue_consumers"] and "queue" not in present and kind in (None, "queue"):
+                missing_handlers.append(
+                    {
+                        "scope": w["scope"],
+                        "config_file_path": cfg_path,
+                        "worker_name": w["worker_name"],
+                        "missing": "queue",
+                        "configured_values": list(w["queue_consumers"]),
+                    }
+                )
+
+        unconfigured_handlers: list[dict[str, Any]] = []
+        for row in ep_rows:
+            if row["kind"] == "scheduled" and not row["crons"]:
+                unconfigured_handlers.append(
+                    {
+                        "scope": row["scope"],
+                        "config_file_path": row["config_file_path"],
+                        "worker_name": row["worker_name"],
+                        "kind": "scheduled",
+                        "handler_name": row["handler_name"],
+                        "file_path": row["file_path"],
+                    }
+                )
+            elif row["kind"] == "queue" and not row["queues"]:
+                unconfigured_handlers.append(
+                    {
+                        "scope": row["scope"],
+                        "config_file_path": row["config_file_path"],
+                        "worker_name": row["worker_name"],
+                        "kind": "queue",
+                        "handler_name": row["handler_name"],
+                        "file_path": row["file_path"],
+                    }
+                )
+
+        return {
+            "total": len(ep_rows),
+            "by_kind": by_kind,
+            "entry_points": ep_rows,
+            "missing_handlers": missing_handlers,
+            "unconfigured_handlers": unconfigured_handlers,
+        }
+
     # ------------------------------------------------------------------
     # Source code loader
     # ------------------------------------------------------------------

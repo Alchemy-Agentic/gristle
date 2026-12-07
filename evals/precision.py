@@ -393,6 +393,37 @@ def check_binding_audit(graph: GraphClient, entry: dict[str, Any]) -> list[Check
     return [compare("binding audit", "repository", expected, got, entry.get("known_gap"))]
 
 
+def check_worker_entry_points(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(WorkerConfig)-[:HAS_ENTRY_POINT]->(WorkerEntryPoint)`` facts."""
+    rows = _rows(
+        graph,
+        "MATCH (w:WorkerConfig)-[:HAS_ENTRY_POINT]->(e:WorkerEntryPoint) "
+        "OPTIONAL MATCH (e)-[:HANDLES]->(f:Function) "
+        "RETURN e.scope AS scope, e.file_path AS file_path, e.kind AS kind, "
+        "e.handler_name AS handler_name, e.handler_style AS handler_style, "
+        "coalesce(f.qualified_name, '') AS function, "
+        "coalesce(e.crons, []) AS crons, coalesce(e.queues, []) AS queues, "
+        "coalesce(e.has_error_handling, false) AS has_error_handling, "
+        "coalesce(e.swallows_errors, false) AS swallows_errors, "
+        "coalesce(e.uses_wait_until, false) AS uses_wait_until",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        crons = ",".join(sorted(item.get("crons") or [])) or "-"
+        queues = ",".join(sorted(item.get("queues") or [])) or "-"
+        return (
+            f"{item['scope']} {item['kind']}:{item['handler_name']} ({item['handler_style']}) "
+            f"fn={item.get('function') or '-'} crons=[{crons}] queues=[{queues}] "
+            f"try={bool(item.get('has_error_handling'))} "
+            f"swallows={bool(item.get('swallows_errors'))} "
+            f"waitUntil={bool(item.get('uses_wait_until'))}"
+        )
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("worker entries", "repository", expected, got, entry.get("known_gap"))]
+
+
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
     "callers": check_callers,
     "routes": check_routes,
@@ -410,6 +441,7 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "bindings": check_bindings,
     "binding_uses": check_binding_uses,
     "binding_audit": check_binding_audit,
+    "worker_entry_points": check_worker_entry_points,
 }
 
 

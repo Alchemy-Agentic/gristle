@@ -123,8 +123,11 @@ expected = [
 expected = [
     { caller = "apps/web/functions/api/proxy.ts::onRequest", scope = "apps/web", binding = "API_BASE_URL", in_wrangler = true, in_env_interface = false },
     { caller = "apps/web/functions/api/proxy.ts::onRequest", scope = "apps/web", binding = "API_WORKER", in_wrangler = true, in_env_interface = false },
+    { caller = "apps/worker/src/handlers/queue.ts::handleTaskQueue", scope = "apps/worker", binding = "CACHE", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/handlers/queue.ts::handleTaskQueue", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
     { caller = "apps/worker/src/index.ts::GET /health", scope = "apps/worker", binding = "APP_ENV", in_wrangler = true, in_env_interface = true },
     { caller = "apps/worker/src/index.ts::GET /v1/me", scope = "apps/worker", binding = "PUBLIC_API_ORIGIN", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/index.ts::purgeStaleCache", scope = "apps/worker", binding = "CACHE", in_wrangler = true, in_env_interface = true },
     { caller = "apps/worker/src/middleware/auth.ts::requireAuth", scope = "apps/worker", binding = "API_LIMITER", in_wrangler = true, in_env_interface = true },
     { caller = "apps/worker/src/middleware/auth.ts::requireAuth", scope = "apps/worker", binding = "AUTH_SIGNING_SECRET", in_wrangler = false, in_env_interface = true },
     { caller = "apps/worker/src/routes/tasks.ts::GET /", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
@@ -142,9 +145,9 @@ expected = [
     { scope = "apps/web", name = "API_WORKER", kind = "service", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 1 },
     { scope = "apps/web", name = "API_BASE_URL", kind = "var", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 1 },
     { scope = "apps/worker", name = "ASSETS", kind = "assets", in_wrangler = true, in_env_interface = true, env_type = "Fetcher", used_by_count = 0 },
-    { scope = "apps/worker", name = "DB", kind = "d1", in_wrangler = true, in_env_interface = true, env_type = "D1Database", used_by_count = 4 },
+    { scope = "apps/worker", name = "DB", kind = "d1", in_wrangler = true, in_env_interface = true, env_type = "D1Database", used_by_count = 5 },
     { scope = "apps/worker", name = "ROOMS", kind = "durable_objects", in_wrangler = true, in_env_interface = true, env_type = "DurableObjectNamespace", used_by_count = 0 },
-    { scope = "apps/worker", name = "CACHE", kind = "kv", in_wrangler = true, in_env_interface = true, env_type = "KVNamespace", used_by_count = 1 },
+    { scope = "apps/worker", name = "CACHE", kind = "kv", in_wrangler = true, in_env_interface = true, env_type = "KVNamespace", used_by_count = 3 },
     { scope = "apps/worker", name = "JOBS", kind = "queue", in_wrangler = true, in_env_interface = true, env_type = "Queue", used_by_count = 1 },
     { scope = "apps/worker", name = "FILES", kind = "r2", in_wrangler = true, in_env_interface = true, env_type = "R2Bucket", used_by_count = 1 },
     { scope = "apps/worker", name = "API_LIMITER", kind = "rate_limit", in_wrangler = true, in_env_interface = true, env_type = "RateLimit", used_by_count = 1 },
@@ -156,4 +159,19 @@ expected = [
     { scope = "apps/worker", name = "ARCHIVE_BUCKET", kind = "undeclared", in_wrangler = false, in_env_interface = true, env_type = "R2Bucket", used_by_count = 0 },
     { scope = "apps/worker", name = "AUTH_SIGNING_SECRET", kind = "undeclared", in_wrangler = false, in_env_interface = true, env_type = "string", used_by_count = 1 },
     { scope = "apps/worker", name = "MISSING_KV", kind = "undeclared", in_wrangler = false, in_env_interface = false, env_type = "", used_by_count = 1 },
+]
+
+# ---------------------------------------------------------------- worker entry points & call graph
+# Hand-verified from apps/worker/wrangler.toml (`main = "src/index.ts"`, `crons`, `queues.consumers`),
+# apps/worker/src/index.ts, and apps/worker/src/handlers/queue.ts.
+
+[[callers]]
+target = "apps/worker/src/index.ts::purgeStaleCache"
+expected = ["apps/worker/src/index.ts::scheduled"]
+
+[worker_entry_points]
+expected = [
+    { scope = "apps/worker", kind = "fetch", handler_name = "app.fetch", handler_style = "router_delegate", function = "", crons = [], queues = [], has_error_handling = false, swallows_errors = false, uses_wait_until = false },
+    { scope = "apps/worker", kind = "scheduled", handler_name = "scheduled", handler_style = "inline", function = "apps/worker/src/index.ts::scheduled", crons = ["0 * * * *", "0 3 * * *"], queues = [], has_error_handling = true, swallows_errors = true, uses_wait_until = false },
+    { scope = "apps/worker", kind = "queue", handler_name = "handleTaskQueue", handler_style = "named_ref", function = "apps/worker/src/handlers/queue.ts::handleTaskQueue", crons = [], queues = ["task-jobs"], has_error_handling = true, swallows_errors = false, uses_wait_until = true },
 ]

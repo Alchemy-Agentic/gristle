@@ -239,6 +239,9 @@ expected = [
     { kind = "hono", scope = ".", config = "" },
 ]
 
-# No wrangler config in this fixture: Worker binding uses must stay empty.
+# No wrangler config in this fixture: Worker binding uses and entry points must stay empty.
 [binding_uses]
+expected = []
+
+[worker_entry_points]
 expected = []

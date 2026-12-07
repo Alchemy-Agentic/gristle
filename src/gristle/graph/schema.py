@@ -82,7 +82,14 @@ logger = logging.getLogger(__name__)
 # in_wrangler, in_env_interface, env_type, env_file_path, and used_by_count, with
 # (WorkerConfig)-[:REFERENCES_BINDING]->(Binding) linking Env-only and code-only bindings
 # not declared in wrangler.
-GRAPH_SCHEMA_VERSION = 17
+# 18 = Cloudflare Worker entry points from wrangler `main`: WorkerEntryPoint nodes
+# ({id, kind, scope, config_file_path, file_path, handler_name, handler_style, line,
+# crons, queues, has_error_handling, swallows_errors, uses_wait_until}) covering fetch,
+# scheduled, queue, email, and tail handlers (inline, named_ref, router_delegate,
+# WorkerEntrypoint class methods), linked via (WorkerConfig)-[:ENTRY_FILE]->(File),
+# (WorkerConfig)-[:HAS_ENTRY_POINT]->(WorkerEntryPoint)-[:HANDLES]->(Function), with
+# inline and referenced handlers synthesized/promoted as real Function entry points.
+GRAPH_SCHEMA_VERSION = 18
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
@@ -144,6 +151,10 @@ _INDEXES: list[tuple[str, str]] = [
     ("Binding", "name"),
     ("Binding", "kind"),
     ("Binding", "scope"),
+    ("WorkerEntryPoint", "id"),
+    ("WorkerEntryPoint", "kind"),
+    ("WorkerEntryPoint", "scope"),
+    ("WorkerEntryPoint", "file_path"),
 ]
 
 # Full-text indexes for docstring search.
