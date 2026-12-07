@@ -82,6 +82,34 @@ expected = [
     { kind = "d1", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
     { kind = "kv", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
     { kind = "r2", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
+    { kind = "durable_objects", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
+    { kind = "queues", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
     { kind = "workers_ai", scope = "apps/worker", config = "apps/worker/wrangler.toml" },
     { kind = "hono", scope = "apps/worker", config = "" },
+]
+
+# ---------------------------------------------------------------- wrangler configs & bindings
+
+[worker_configs]
+expected = [
+    { file_path = "apps/web/wrangler.jsonc", scope = "apps/web", name = "task-board-web", main = "", compatibility_date = "2026-01-15", routes = [], custom_domains = ["app.example.test"], crons = [], var_names = ["API_BASE_URL"] },
+    { file_path = "apps/worker/wrangler.toml", scope = "apps/worker", name = "task-board-worker", main = "src/index.ts", compatibility_date = "2026-01-15", routes = ["api.example.test/*"], custom_domains = ["tasks.example.test"], crons = ["0 * * * *", "0 3 * * *"], var_names = ["APP_ENV", "EMPTY_OPTION", "PUBLIC_API_ORIGIN", "WEBHOOK_SECRET"] },
+]
+
+[bindings]
+expected = [
+    { file_path = "apps/web/wrangler.jsonc", kind = "service", name = "API_WORKER", resource = "task-board-worker" },
+    { file_path = "apps/web/wrangler.jsonc", kind = "var", name = "API_BASE_URL", resource = "", has_value = true, looks_secret = false },
+    { file_path = "apps/worker/wrangler.toml", kind = "assets", name = "ASSETS", resource = "public" },
+    { file_path = "apps/worker/wrangler.toml", kind = "d1", name = "DB", resource = "task-board-db" },
+    { file_path = "apps/worker/wrangler.toml", kind = "durable_objects", name = "ROOMS", resource = "TaskRoom" },
+    { file_path = "apps/worker/wrangler.toml", kind = "kv", name = "CACHE", resource = "00000000000000000000000000000002" },
+    { file_path = "apps/worker/wrangler.toml", kind = "queue", name = "JOBS", resource = "task-jobs" },
+    { file_path = "apps/worker/wrangler.toml", kind = "r2", name = "FILES", resource = "task-board-files" },
+    { file_path = "apps/worker/wrangler.toml", kind = "rate_limit", name = "API_LIMITER", resource = "1001" },
+    { file_path = "apps/worker/wrangler.toml", kind = "workers_ai", name = "AI", resource = "" },
+    { file_path = "apps/worker/wrangler.toml", kind = "var", name = "APP_ENV", resource = "", has_value = true, looks_secret = false },
+    { file_path = "apps/worker/wrangler.toml", kind = "var", name = "EMPTY_OPTION", resource = "", has_value = false, looks_secret = false },
+    { file_path = "apps/worker/wrangler.toml", kind = "var", name = "PUBLIC_API_ORIGIN", resource = "", has_value = true, looks_secret = false },
+    { file_path = "apps/worker/wrangler.toml", kind = "var", name = "WEBHOOK_SECRET", resource = "", has_value = true, looks_secret = true },
 ]

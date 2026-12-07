@@ -68,6 +68,8 @@ This clones the repo and runs full ingestion in one step.
 | `Token` | `id`, `name`, `raw_name`, `value`, `category`, `source_kind`, `references`, `file_path`, `line` | Design token — a CSS custom property (`--primary: 215 75% 25%`) from a `:root` selector or a Tailwind v4 `@theme` block. `category` is inferred (`color`/`spacing`/`typography`/`radius`/`shadow`/`z_index`/`animation`/`other`); `source_kind` is `css_theme` (the v4 utility layer) or `css_root` (semantic values); `references` are the token names this value points at via `var(--x)` (a v4 `--color-primary: hsl(var(--primary))` references `--primary`). Deduped per name (first/`:root` definition wins). Query with `gristle_tokens` |
 | `Repository` | `id`, `repo_id`, `name` | Root node for the ingested repository, linked to detected `Platform` facts via `RUNS_ON` |
 | `Platform` | `id`, `kind`, `scope`, `config`, `evidence`, `source`, `confidence` | Detected runtime, framework, database, or hosting platform fact per folder (`scope`: `"."` or relative directory). Decided from config files first (`wrangler.toml/json/jsonc`, `supabase/config.toml`, `schema.prisma`, `drizzle.config.*`, framework/hosting configs), then project structure, package manifests, and non-test imports. `config` holds the authoritative config path (or `""` when package/structure-only); `evidence` names the proving files/keys/packages and never stores secret or `[vars]` values. Query with `gristle_platforms` |
+| `WorkerConfig` | `id`, `file_path`, `scope`, `name`, `main`, `main_path`, `compatibility_date`, `compatibility_flags`, `routes`, `custom_domains`, `crons`, `queue_consumers`, `pages_build_output_dir`, `assets_directory`, `assets_binding`, `var_names`, `environments`, `has_committed_dev_vars`, `parse_error` | Parsed Cloudflare Wrangler configuration per `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` file. Never stores `[vars]` values (`var_names` holds names only) and never opens `.dev.vars` (`has_committed_dev_vars` checks filename presence only). Query with `gristle_worker_configs` |
+| `Binding` | `id`, `name`, `kind`, `resource`, `scope`, `file_path`, `env`, `has_value`, `looks_secret` | Cloudflare Worker binding declared in a wrangler file (`d1`, `kv`, `r2`, `durable_objects`, `queue`, `workers_ai`, `service`, `assets`, `rate_limit`, `var`, `hyperdrive`, `vectorize`, `analytics_engine`, `browser`, `images`, `workflow`, `send_email`, `mtls`, `dispatch_namespace`, `version_metadata`, `secrets_store`, `unsafe`). For `kind: "var"`, `resource` is always `""` and the value is never stored — only `name`, `has_value`, and `looks_secret`. Query with `gristle_bindings` |
 
 ### Edge Types
 
@@ -105,10 +107,12 @@ This clones the repo and runs full ingestion in one step.
 | `USES_TOKEN` | Function | Token | A component/function uses a design token — resolved from a literal `className` utility class (a Tailwind prefix→namespace map: `bg-primary`→`--color-primary`, `p-4`→`--spacing-4`, `text-lg` vs `text-primary` disambiguated by which token exists) or a `var(--x)` reference in its body. **Name-gated**: only a class/var that resolves to a real `Token` yields an edge (stock utilities like `flex`, default-scale classes, and arbitrary `bg-[#fff]` values produce nothing). Feeds each token's `used_by` count and the dead-token / retire-candidate signal |
 | `GATES` | Flag | Function | A feature flag gates a function that checks it, via a configured check call (`useFeatureFlag('K')`, `isFeatureFlagEnabled(sb, 'K', id)`), a direct flag-table read (`.from('feature_flags').eq('id','K')`), or a registry/cache member read (`featureFlags.K` / `runtimeFlagCache.K`). A key passed as a `const` resolves to the const's value. The count mirrors `Flag.gates_count`; a registry flag with zero gates is a retire candidate. Key extraction is position-configured, so a non-key string argument (a log tag) is never taken as the key |
 | `RUNS_ON` | Repository | Platform | The repository runs on a detected platform fact (`Platform.kind`) in folder `Platform.scope`, backed by `Platform.config` and `Platform.evidence` |
+| `HAS_WORKER_CONFIG` | Repository | WorkerConfig | Connects the repository to each parsed Wrangler configuration file |
+| `DECLARES_BINDING` | WorkerConfig | Binding | A Wrangler configuration declares a Cloudflare binding (`env.<name>`) |
 
 ### Indexes
 
-40 property indexes on node `id`, `name`, `qualified_name`, `file_path`, `path`, `module_path`, `method`, `doc_type`, `orm`, `kind`, `scope`. Two full-text indexes on `Function.docstring` and `Class.docstring`.
+48 property indexes on node `id`, `name`, `qualified_name`, `file_path`, `path`, `module_path`, `method`, `doc_type`, `orm`, `kind`, `scope`. Two full-text indexes on `Function.docstring` and `Class.docstring`.
 
 ---
 
@@ -585,6 +589,18 @@ Pair with `gristle_tokens` (what tokens exist / are unused) for the full design-
 ### `gristle_platforms(kind?, scope?, repo_id?)`
 
 List detected platform facts — what the repository runs on, per folder (`(Repository)-[:RUNS_ON]->(Platform)`). Returns `total`, distinct sorted `kinds`, a `by_scope` map (`{scope: [kind, ...]}`), and the `platforms` list (`kind`, `scope`, `config`, `evidence`, `source`, `confidence`). Pass `kind` (e.g. `"cloudflare_workers"`, `"d1"`, `"hono"`) and/or `scope` (e.g. `"."`, `"apps/worker"`) to filter.
+
+---
+
+### `gristle_worker_configs(scope?, repo_id?)`
+
+List parsed Cloudflare Wrangler configurations (`wrangler.toml`/`wrangler.json`/`wrangler.jsonc`) per folder (`(Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)`), each with its `name`, `main`, `main_path`, `compatibility_date`, `compatibility_flags`, `routes`, `custom_domains`, `crons`, `queue_consumers`, `assets_directory`, `assets_binding`, `pages_build_output_dir`, `var_names`, `environments`, `has_committed_dev_vars`, `parse_error`, and declared `bindings`. Never returns `[vars]` values.
+
+---
+
+### `gristle_bindings(kind?, scope?, name?, repo_id?)`
+
+List declared Cloudflare Worker `Binding` nodes (`(WorkerConfig)-[:DECLARES_BINDING]->(Binding)`), optionally filtered by `kind` (e.g. `"d1"`, `"r2"`, `"kv"`, `"rate_limit"`, `"var"`), folder `scope`, or binding `name`. For `kind: "var"`, returns only `name`, `has_value`, and `looks_secret` — never values.
 
 ---
 

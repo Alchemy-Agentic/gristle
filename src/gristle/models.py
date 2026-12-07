@@ -597,3 +597,61 @@ class PlatformExtractionResult:
     platforms_found: int = 0  # Distinct (kind, scope) Platform nodes
     nodes_created: int = 0
     relationships_created: int = 0
+
+
+@dataclass(slots=True)
+class ParsedBinding:
+    """A Cloudflare Worker binding declared in a wrangler config file.
+
+    For ``kind == "var"`` (``[vars]`` entries), ``resource`` is ALWAYS ``""`` and the
+    variable's value is NEVER stored or logged — only ``name``, ``has_value`` (whether a
+    non-empty value is present), and ``looks_secret`` (boolean shape check computed in
+    memory) are recorded.
+    """
+
+    name: str  # JS binding identifier on env.<name> / c.env.<name>
+    kind: str  # d1 | kv | r2 | durable_objects | queue | workers_ai | service | assets | rate_limit | var | ...
+    resource: str = ""  # External resource name/id (database_name, bucket_name, class_name, etc.); "" for var
+    scope: str = "."  # Folder scope of the declaring wrangler file
+    file_path: str = ""  # Repo-relative path to wrangler.toml/json/jsonc
+    env: str = ""  # "" for top-level, or named environment from [env.<name>]
+    has_value: bool = False  # For kind == "var": whether a non-empty value is present
+    looks_secret: bool = False  # For kind == "var": True when name/value looks key- or secret-like
+
+
+@dataclass(slots=True)
+class ParsedWorkerConfig:
+    """Structured metadata extracted from one ``wrangler.toml`` / ``wrangler.json`` / ``wrangler.jsonc`` file.
+
+    Never stores ``[vars]`` values or secret values; ``var_names`` holds names only.
+    """
+
+    file_path: str
+    scope: str
+    name: str = ""
+    main: str = ""
+    main_path: str = ""  # Repo-relative resolved path of `main` within `scope`
+    compatibility_date: str = ""
+    compatibility_flags: list[str] = field(default_factory=list)
+    routes: list[str] = field(default_factory=list)
+    custom_domains: list[str] = field(default_factory=list)
+    crons: list[str] = field(default_factory=list)
+    queue_consumers: list[str] = field(default_factory=list)
+    pages_build_output_dir: str = ""
+    assets_directory: str = ""
+    assets_binding: str = ""
+    var_names: list[str] = field(default_factory=list)
+    environments: list[str] = field(default_factory=list)
+    has_committed_dev_vars: bool = False
+    parse_error: bool = False
+    bindings: list[ParsedBinding] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class WranglerExtractionResult:
+    """Result of the wrangler config and Binding extraction phase."""
+
+    worker_configs_found: int = 0
+    bindings_found: int = 0
+    nodes_created: int = 0
+    relationships_created: int = 0

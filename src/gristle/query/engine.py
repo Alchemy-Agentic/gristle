@@ -3936,6 +3936,134 @@ class QueryEngine:
             "platforms": records,
         }
 
+    def get_worker_configs(self, scope: str | None = None) -> dict[str, Any]:
+        """Return Cloudflare ``WorkerConfig`` nodes and their declared ``Binding`` nodes.
+
+        Never returns ``[vars]`` values — only variable names, ``has_value``, and ``looks_secret``.
+        """
+        clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if scope is not None:
+            clauses.append("w.scope = $scope")
+            params["scope"] = scope
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        workers = self.graph.execute(
+            f"""
+            MATCH (:Repository)-[:HAS_WORKER_CONFIG]->(w:WorkerConfig)
+            {where_sql}
+            RETURN w.file_path AS file_path,
+                   w.scope AS scope,
+                   coalesce(w.name, '') AS name,
+                   coalesce(w.main, '') AS main,
+                   coalesce(w.main_path, '') AS main_path,
+                   coalesce(w.compatibility_date, '') AS compatibility_date,
+                   coalesce(w.compatibility_flags, []) AS compatibility_flags,
+                   coalesce(w.routes, []) AS routes,
+                   coalesce(w.custom_domains, []) AS custom_domains,
+                   coalesce(w.crons, []) AS crons,
+                   coalesce(w.queue_consumers, []) AS queue_consumers,
+                   coalesce(w.pages_build_output_dir, '') AS pages_build_output_dir,
+                   coalesce(w.assets_directory, '') AS assets_directory,
+                   coalesce(w.assets_binding, '') AS assets_binding,
+                   coalesce(w.var_names, []) AS var_names,
+                   coalesce(w.environments, []) AS environments,
+                   coalesce(w.has_committed_dev_vars, false) AS has_committed_dev_vars,
+                   coalesce(w.parse_error, false) AS parse_error
+            ORDER BY w.scope, w.file_path
+            """,
+            params or None,
+        ).records
+
+        bindings_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:DECLARES_BINDING]->(b:Binding)
+            {where_sql}
+            RETURN w.file_path AS file_path,
+                   b.name AS name,
+                   b.kind AS kind,
+                   coalesce(b.resource, '') AS resource,
+                   coalesce(b.env, '') AS env,
+                   coalesce(b.has_value, false) AS has_value,
+                   coalesce(b.looks_secret, false) AS looks_secret
+            ORDER BY b.env, b.kind, b.name
+            """,
+            params or None,
+        ).records
+
+        by_file: dict[str, list[dict[str, Any]]] = {}
+        for row in bindings_rows:
+            fp = row["file_path"]
+            by_file.setdefault(fp, []).append(
+                {
+                    "name": row["name"],
+                    "kind": row["kind"],
+                    "resource": row["resource"],
+                    "env": row["env"],
+                    "has_value": row["has_value"],
+                    "looks_secret": row["looks_secret"],
+                }
+            )
+
+        enriched: list[dict[str, Any]] = []
+        for worker in workers:
+            entry = dict(worker)
+            entry["bindings"] = by_file.get(worker["file_path"], [])
+            enriched.append(entry)
+
+        return {
+            "total": len(enriched),
+            "total_bindings": len(bindings_rows),
+            "workers": enriched,
+        }
+
+    def get_bindings(
+        self,
+        kind: str | None = None,
+        scope: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """Return declared Cloudflare ``Binding`` nodes, optionally filtered by kind, scope, or name."""
+        clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if kind is not None:
+            clauses.append("b.kind = $kind")
+            params["kind"] = kind
+        if scope is not None:
+            clauses.append("b.scope = $scope")
+            params["scope"] = scope
+        if name is not None:
+            clauses.append("b.name = $name")
+            params["name"] = name
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        records = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:DECLARES_BINDING]->(b:Binding)
+            {where_sql}
+            RETURN b.name AS name,
+                   b.kind AS kind,
+                   coalesce(b.resource, '') AS resource,
+                   b.scope AS scope,
+                   b.file_path AS file_path,
+                   coalesce(b.env, '') AS env,
+                   coalesce(b.has_value, false) AS has_value,
+                   coalesce(b.looks_secret, false) AS looks_secret
+            ORDER BY b.scope, b.env, b.kind, b.name
+            """,
+            params or None,
+        ).records
+
+        by_kind: dict[str, int] = {}
+        for rec in records:
+            by_kind[rec["kind"]] = by_kind.get(rec["kind"], 0) + 1
+
+        return {
+            "total": len(records),
+            "by_kind": by_kind,
+            "bindings": records,
+        }
+
     # ------------------------------------------------------------------
     # Source code loader
     # ------------------------------------------------------------------
