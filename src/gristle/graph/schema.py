@@ -68,7 +68,14 @@ logger = logging.getLogger(__name__)
 # source, confidence}), and (Repository)-[:RUNS_ON]->(Platform) edges decided per folder
 # from config files first (wrangler, supabase, prisma, drizzle, framework/hosting configs),
 # then structure, packages, and non-test imports.
-GRAPH_SCHEMA_VERSION = 15
+# 16 = wrangler config and Binding nodes: WorkerConfig nodes (per wrangler.toml/json/jsonc,
+# including name, main, main_path, compatibility_date, compatibility_flags, routes,
+# custom_domains, crons, queue_consumers, assets, pages_build_output_dir, var_names,
+# environments, has_committed_dev_vars, parse_error) and Binding nodes (d1, kv, r2,
+# durable_objects, queue, workers_ai, service, assets, rate_limit, var, etc. — never
+# storing [vars] values, only name, has_value, and looks_secret) linked via
+# (Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)-[:DECLARES_BINDING]->(Binding).
+GRAPH_SCHEMA_VERSION = 16
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
@@ -122,6 +129,14 @@ _INDEXES: list[tuple[str, str]] = [
     ("Platform", "id"),
     ("Platform", "kind"),
     ("Platform", "scope"),
+    ("WorkerConfig", "id"),
+    ("WorkerConfig", "scope"),
+    ("WorkerConfig", "file_path"),
+    ("WorkerConfig", "name"),
+    ("Binding", "id"),
+    ("Binding", "name"),
+    ("Binding", "kind"),
+    ("Binding", "scope"),
 ]
 
 # Full-text indexes for docstring search.

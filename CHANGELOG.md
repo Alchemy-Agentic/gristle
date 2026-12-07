@@ -6,15 +6,30 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 15. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 16. Existing graphs should be re-ingested** — they hold false call
 edges, routes and unauthenticated-route flags that this release stops producing, and lack the new
-`Repository`/`Platform` nodes. A consumer that keys re-ingestion on `schema_version` will refresh
-on its next access. (10 brought the call-edge, route, and dependency fixes; 11 the auth, dispatch,
-and test-file ones; 12 the type-only import flag and the ingested commit below; 13 drops API-client
-calls from routes; 14 drops routes from test files and remaining API-client call patterns; 15 adds
-per-folder platform facts via `(Repository)-[:RUNS_ON]->(Platform)`.)
+`Repository`, `Platform`, `WorkerConfig`, and `Binding` nodes. A consumer that keys re-ingestion on
+`schema_version` will refresh on its next access. (10 brought the call-edge, route, and dependency
+fixes; 11 the auth, dispatch, and test-file ones; 12 the type-only import flag and the ingested
+commit below; 13 drops API-client calls from routes; 14 drops routes from test files and remaining
+API-client call patterns; 15 adds per-folder platform facts; 16 adds Cloudflare `WorkerConfig` and
+`Binding` nodes.)
 
 ### Added
+- **Wrangler configuration and `Binding` nodes (`(Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)-[:DECLARES_BINDING]->(Binding)`).**
+  Gristle now parses `wrangler.toml`, `wrangler.json`, and `wrangler.jsonc` per folder, recording
+  `name`, `main`, `main_path`, `compatibility_date`, `compatibility_flags`, `routes`,
+  `custom_domains`, `crons`, `queue_consumers`, `assets_directory`, `assets_binding`,
+  `pages_build_output_dir`, `var_names`, `environments`, `has_committed_dev_vars` (filename check
+  only — `.dev.vars` is never opened or read), and `parse_error`, along with `Binding` nodes for
+  D1, KV, R2, Durable Objects, Queue producers, Workers AI, Services, Assets, Rate Limiters
+  (`[[ratelimits]]` and `[[unsafe.bindings]]` `type = "ratelimit"`), Hyperdrive, Vectorize,
+  Analytics Engine, Browser, Images, Workflows, Send Email, mTLS, Dispatch Namespaces, Version
+  Metadata, Secrets Store, unsafe bindings, and `[vars]`. Never stores or logs `[vars]` values —
+  only `name`, `has_value`, and `looks_secret`. Exposed via `QueryEngine.get_worker_configs()`,
+  `QueryEngine.get_bindings()`, MCP tools `gristle_worker_configs` and `gristle_bindings`, and
+  precision harness `[worker_configs]` / `[bindings]` checks. Additive schema change: adds
+  `WorkerConfig`, `Binding`, `HAS_WORKER_CONFIG`, and `DECLARES_BINDING`.
 - **Platform facts per folder (`(Repository)-[:RUNS_ON]->(Platform)`).** Gristle now records what
   each repository runs on per folder (`scope`), decided from configuration files first
   (`wrangler.toml`/`wrangler.json`/`wrangler.jsonc` including Cloudflare Workers, Pages, D1, KV,

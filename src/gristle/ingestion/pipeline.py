@@ -67,6 +67,8 @@ class IngestionResult:
     model_fields_found: int = 0
     model_relations_found: int = 0
     platforms_found: int = 0
+    worker_configs_found: int = 0
+    bindings_found: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -448,6 +450,33 @@ class IngestionPipeline:
         except Exception as e:
             logger.warning("Platform phase failed: %s", e, exc_info=True)
             result.errors.append(f"Platform phase failed: {e}")
+
+        # Wrangler phase: Parse wrangler.toml/json/jsonc files per folder and write
+        # (Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)-[:DECLARES_BINDING]->(Binding).
+        try:
+            with Timer() as wrangler_phase:
+                from gristle.ingestion.wrangler_extractor import WranglerExtractor
+
+                wrangler_result = WranglerExtractor(self.graph, repo_path).extract()
+                result.worker_configs_found = wrangler_result.worker_configs_found
+                result.bindings_found = wrangler_result.bindings_found
+                result.nodes_created += wrangler_result.nodes_created
+                result.relationships_created += wrangler_result.relationships_created
+
+            if wrangler_result.worker_configs_found:
+                logger.info(
+                    "Wrangler phase complete: %d worker config(s), %d binding(s)",
+                    wrangler_result.worker_configs_found,
+                    wrangler_result.bindings_found,
+                    extra={
+                        "event": "wrangler_phase_done",
+                        "duration_ms": wrangler_phase.ms,
+                        "repo_id": self.graph.repo_id,
+                    },
+                )
+        except Exception as e:
+            logger.warning("Wrangler phase failed: %s", e, exc_info=True)
+            result.errors.append(f"Wrangler phase failed: {e}")
 
         # Phase 3: Walk and process documentation files
         try:

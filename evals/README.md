@@ -124,6 +124,12 @@ expected = [{ name = "hono", declared = "^4.12.34", resolved = "4.13.21" }]
 
 [platforms]                            # exact (Repository)-[:RUNS_ON]->(Platform) facts
 expected = [{ kind = "cloudflare_workers", scope = "apps/worker", config = "apps/worker/wrangler.toml" }]
+
+[worker_configs]                       # exact (Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig) facts
+expected = [{ file_path = "apps/worker/wrangler.toml", scope = "apps/worker", name = "my-worker", main = "src/index.ts", compatibility_date = "2026-01-15", routes = [], custom_domains = [], crons = [], var_names = ["APP_ENV"] }]
+
+[bindings]                             # exact (WorkerConfig)-[:DECLARES_BINDING]->(Binding) facts
+expected = [{ file_path = "apps/worker/wrangler.toml", kind = "d1", name = "DB", resource = "my-db" }]
 ```
 
 A section name the harness does not know is an error, so a misspelling cannot pass by

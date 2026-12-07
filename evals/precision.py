@@ -295,6 +295,55 @@ def check_platforms(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResu
     return [compare("platforms", "repository", expected, got, entry.get("known_gap"))]
 
 
+def check_worker_configs(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(Repository)-[:HAS_WORKER_CONFIG]->(WorkerConfig)`` facts."""
+    rows = _rows(
+        graph,
+        "MATCH (:Repository)-[:HAS_WORKER_CONFIG]->(w:WorkerConfig) "
+        "RETURN w.file_path AS file_path, w.scope AS scope, coalesce(w.name, '') AS name, "
+        "coalesce(w.main, '') AS main, coalesce(w.compatibility_date, '') AS compatibility_date, "
+        "coalesce(w.routes, []) AS routes, coalesce(w.custom_domains, []) AS custom_domains, "
+        "coalesce(w.crons, []) AS crons, coalesce(w.var_names, []) AS var_names",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        routes = ",".join(sorted(item.get("routes") or [])) or "-"
+        domains = ",".join(sorted(item.get("custom_domains") or [])) or "-"
+        crons = ",".join(sorted(item.get("crons") or [])) or "-"
+        var_names = ",".join(sorted(item.get("var_names") or [])) or "-"
+        return (
+            f"{item['file_path']} scope={item['scope']} name={item.get('name') or '-'} "
+            f"main={item.get('main') or '-'} compat={item.get('compatibility_date') or '-'} "
+            f"routes=[{routes}] domains=[{domains}] crons=[{crons}] vars=[{var_names}]"
+        )
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("worker configs", "repository", expected, got, entry.get("known_gap"))]
+
+
+def check_bindings(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(WorkerConfig)-[:DECLARES_BINDING]->(Binding)`` facts."""
+    rows = _rows(
+        graph,
+        "MATCH (w:WorkerConfig)-[:DECLARES_BINDING]->(b:Binding) "
+        "RETURN b.file_path AS file_path, coalesce(b.env, '') AS env, b.kind AS kind, "
+        "b.name AS name, coalesce(b.resource, '') AS resource, "
+        "coalesce(b.has_value, false) AS has_value, coalesce(b.looks_secret, false) AS looks_secret",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        env = item.get("env") or "default"
+        base = f"{item['file_path']} [{env}] {item['kind']}:{item['name']} resource={item.get('resource') or '-'}"
+        if item["kind"] == "var":
+            return f"{base} has_value={bool(item.get('has_value'))} looks_secret={bool(item.get('looks_secret'))}"
+        return base
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("bindings", "repository", expected, got, entry.get("known_gap"))]
+
+
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
     "callers": check_callers,
     "routes": check_routes,
@@ -308,6 +357,8 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "security": check_security,
     "dependencies": check_dependencies,
     "platforms": check_platforms,
+    "worker_configs": check_worker_configs,
+    "bindings": check_bindings,
 }
 
 

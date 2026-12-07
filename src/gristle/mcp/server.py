@@ -1660,6 +1660,58 @@ async def gristle_platforms(
 
 
 @mcp.tool()
+async def gristle_worker_configs(
+    scope: str | None = None,
+    repo_id: str | None = None,
+) -> dict:
+    """List parsed Cloudflare Wrangler configurations (``wrangler.toml`` / ``json`` / ``jsonc``).
+
+    Returns one entry per wrangler file with ``name``, ``main``, ``main_path``,
+    ``compatibility_date``, ``compatibility_flags``, ``routes``, ``custom_domains``,
+    ``crons``, ``queue_consumers``, ``assets_directory``, ``assets_binding``,
+    ``pages_build_output_dir``, ``var_names``, ``environments``,
+    ``has_committed_dev_vars``, ``parse_error``, and declared ``bindings``.
+    Never returns ``[vars]`` values — only names, ``has_value``, and ``looks_secret``.
+
+    Args:
+        scope: Optional folder scope filter (e.g. ".", "apps/worker").
+        repo_id: Repository identifier (optional, uses most recent if omitted).
+    """
+    engine = _resolve_engine(repo_id)
+    if engine is None:
+        return {"error": "No repository ingested. Call gristle_ingest first."}
+
+    return engine.get_worker_configs(scope=scope)
+
+
+@mcp.tool()
+async def gristle_bindings(
+    kind: str | None = None,
+    scope: str | None = None,
+    name: str | None = None,
+    repo_id: str | None = None,
+) -> dict:
+    """List Cloudflare Worker ``Binding`` nodes declared across wrangler configs.
+
+    Covers D1, KV, R2, Durable Objects, Queue producers, Workers AI, Services, Assets,
+    Rate Limiters, Hyperdrive, Vectorize, Analytics Engine, Browser, Images, Workflows,
+    Send Email, mTLS, Dispatch Namespaces, Version Metadata, Secrets Store, and ``[vars]``
+    (names, ``has_value``, and ``looks_secret`` only — never values).
+
+    Args:
+        kind: Optional binding kind filter (e.g. "d1", "r2", "kv", "var", "rate_limit").
+        scope: Optional folder scope filter (e.g. ".", "apps/worker").
+        name: Optional binding name filter (e.g. "DB", "FILES").
+        repo_id: Repository identifier (optional, uses most recent if omitted).
+    """
+    engine = _resolve_engine(repo_id)
+    if engine is None:
+        return {"error": "No repository ingested. Call gristle_ingest first."}
+
+    return engine.get_bindings(kind=kind, scope=scope, name=name)
+
+
+@mcp.tool()
 async def gristle_subgraph(
     view: Literal["call_hierarchy", "blast_radius", "request_trace", "component_tree"],
     center: str | None = None,

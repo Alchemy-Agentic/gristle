@@ -7,8 +7,8 @@ Each file exercises a pattern relevant to Cloudflare Worker repositories:
 
 | Pattern | Where |
 |---|---|
-| Worker wrangler TOML with D1, R2, KV, Workers AI bindings, and `[vars]` | `apps/worker/wrangler.toml` |
-| Pages wrangler JSONC (with comments + trailing comma) and Vite config in a sibling folder | `apps/web/wrangler.jsonc`, `apps/web/vite.config.ts` |
+| Worker wrangler TOML with compatibility_date/flags, routes, custom domain, crons, assets, D1, R2, KV, Workers AI, Durable Objects, Queues, rate limiter, and `[vars]` | `apps/worker/wrangler.toml` |
+| Pages wrangler JSONC (with comments + trailing comma, custom domain, service binding, `[vars]`) and Vite config in a sibling folder | `apps/web/wrangler.jsonc`, `apps/web/vite.config.ts` |
 | Worker Hono entry with public routes, path-scoped `app.use('/v1/*', requireAuth())`, and `app.route('/v1/tasks', tasks)` | `apps/worker/src/index.ts`, `apps/worker/src/middleware/auth.ts`, `apps/worker/src/routes/tasks.ts` |
 | Browser API client object (`api`) with its own internal call | `apps/web/src/lib/api.ts` |
 | React `.tsx` screen calling `api.get` / `api.post` / `api.patch` / `api.delete` with parameters, destructured props, member expressions, Promise chains, `FormData`, `JSON.stringify`, ternaries, and `useState` | `apps/web/src/screens/Tasks.tsx` |

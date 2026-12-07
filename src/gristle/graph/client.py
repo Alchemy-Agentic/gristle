@@ -35,6 +35,10 @@ _ID_PREFIX_TO_LABEL: dict[str, str] = {
     "dbfunc": "DBFunction",
     "flag": "Flag",
     "token": "Token",
+    "repo": "Repository",
+    "platform": "Platform",
+    "worker_config": "WorkerConfig",
+    "binding": "Binding",
 }
 
 
