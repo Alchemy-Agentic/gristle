@@ -136,6 +136,9 @@ expected = [{ caller = "apps/worker/src/index.ts::GET /", scope = "apps/worker",
 
 [binding_audit]                        # exact reconciliation state of every Worker Binding node
 expected = [{ scope = "apps/worker", name = "DB", kind = "d1", in_wrangler = true, in_env_interface = true, env_type = "D1Database", used_by_count = 1 }]
+
+[worker_entry_points]                  # exact (WorkerConfig)-[:HAS_ENTRY_POINT]->(WorkerEntryPoint) facts
+expected = [{ scope = "apps/worker", kind = "scheduled", handler_name = "scheduled", handler_style = "inline", function = "apps/worker/src/index.ts::scheduled", crons = ["0 * * * *"], queues = [], has_error_handling = true, swallows_errors = true, uses_wait_until = false }]
 ```
 
 A section name the harness does not know is an error, so a misspelling cannot pass by

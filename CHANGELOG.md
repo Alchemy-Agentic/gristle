@@ -6,17 +6,30 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 17. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 18. Existing graphs should be re-ingested** — they hold false call
 edges, routes and unauthenticated-route flags that this release stops producing, and lack the new
-`Repository`, `Platform`, `WorkerConfig`, `Binding`, and `USES_BINDING` graph facts. A consumer
-that keys re-ingestion on `schema_version` will refresh on its next access. (10 brought the
-call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the
-type-only import flag and the ingested commit below; 13 drops API-client calls from routes; 14
+`Repository`, `Platform`, `WorkerConfig`, `Binding`, `USES_BINDING`, and `WorkerEntryPoint` graph
+facts. A consumer that keys re-ingestion on `schema_version` will refresh on its next access. (10
+brought the call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12
+the type-only import flag and the ingested commit below; 13 drops API-client calls from routes; 14
 drops routes from test files and remaining API-client call patterns; 15 adds per-folder platform
 facts; 16 adds Cloudflare `WorkerConfig` and `Binding` nodes; 17 adds `USES_BINDING` edges,
-`REFERENCES_BINDING`, and `Env` interface reconciliation.)
+`REFERENCES_BINDING`, and `Env` interface reconciliation; 18 adds `WorkerEntryPoint` nodes from
+wrangler `main` including `scheduled`, `queue`, `email`, and `tail` handlers.)
 
 ### Added
+- **Cloudflare Worker entry points from wrangler `main` (`(WorkerConfig)-[:HAS_ENTRY_POINT]->(WorkerEntryPoint)-[:HANDLES]->(Function)`).**
+  Gristle now resolves each `WorkerConfig.main_path` to its source file (`(WorkerConfig)-[:ENTRY_FILE]->(File)`)
+  and extracts exported `fetch`, `scheduled`, `queue`, `email`, and `tail` handlers across default-exported
+  handler objects, wrapper calls (`withSentry(opts, { ... })`), local `const` objects, `satisfies`/`as`
+  expressions, `export { x as default }`, `WorkerEntrypoint` classes (named and anonymous), and Hono/router
+  delegates. Inline handlers are synthesized into real `Function` entry-point nodes before Phase 2 so
+  `CALLS`, `USES_BINDING`, impact analysis, and dead-export checks trace directly through them; local and
+  cross-file imported named handlers are resolved and promoted to `is_entry_point = true`. Each
+  `WorkerEntryPoint` carries configured `crons` / `queues` plus AST reliability signals
+  (`has_error_handling`, `swallows_errors`, `uses_wait_until`). Exposed via
+  `QueryEngine.get_worker_entry_points()`, MCP tool `gristle_worker_entry_points`, and the
+  `[worker_entry_points]` precision check.
 - **Cloudflare Worker binding uses and `Env` interface reconciliation (`(Function|File)-[:USES_BINDING]->(Binding)`).**
   Gristle's TypeScript and JavaScript tree-sitter parsers now extract Worker binding accesses
   (`env.X`, `c.env.X`, `context.env.X`, `this.env.X`, optional chaining, static subscript keys,

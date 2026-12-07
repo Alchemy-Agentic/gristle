@@ -201,6 +201,10 @@ class ParsedFunction:
     # this.env.X / destructuring from env; never process.env or import.meta.env;
     # empty in test files). Resolved to Function-[:USES_BINDING]->Binding per Worker scope.
     binding_uses: list[str] = field(default_factory=list)
+    # In-memory Worker handler reliability signals (JS/TS): whether a catch block catches
+    # without rethrowing/retrying/returning an error status, and whether the body invokes waitUntil().
+    swallows_errors: bool = False
+    uses_wait_until: bool = False
 
 
 @dataclass(slots=True)
@@ -389,6 +393,8 @@ class ParsedFile:
     env_interfaces: list[ParsedEnvInterface] = field(default_factory=list)
     # Type names explicitly referenced as Worker Env / Hono Bindings in this file.
     env_type_refs: list[str] = field(default_factory=list)
+    # Cloudflare Worker entry-point handlers exported from a wrangler `main` file.
+    worker_handlers: list[ParsedWorkerHandler] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------
@@ -689,12 +695,29 @@ class ParsedEnvInterface:
 
 
 @dataclass(slots=True)
+class ParsedWorkerHandler:
+    """A Cloudflare Worker entry-point handler exported from a wrangler ``main`` file."""
+
+    kind: str  # fetch | scheduled | queue | email | tail
+    handler_name: str  # e.g. "scheduled", "handleQueue", "app.fetch", "MyWorker.fetch"
+    handler_style: str  # inline | named_ref | router_delegate | class_method
+    file_path: str
+    line: int = 0
+    target_qualified_name: str = ""  # Function.qualified_name when resolved locally/inline/class_method
+    target_ref_name: str = ""  # Raw referenced name for cross-file resolution
+    has_error_handling: bool = False
+    swallows_errors: bool = False
+    uses_wait_until: bool = False
+
+
+@dataclass(slots=True)
 class WranglerExtractionResult:
-    """Result of the wrangler config, Binding, and binding-use extraction phase."""
+    """Result of the wrangler config, Binding, binding-use, and entry-point extraction phase."""
 
     worker_configs_found: int = 0
     bindings_found: int = 0
     undeclared_bindings_found: int = 0
     binding_uses_created: int = 0
+    entry_points_found: int = 0
     nodes_created: int = 0
     relationships_created: int = 0

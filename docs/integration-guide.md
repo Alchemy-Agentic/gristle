@@ -70,6 +70,7 @@ This clones the repo and runs full ingestion in one step.
 | `Platform` | `id`, `kind`, `scope`, `config`, `evidence`, `source`, `confidence` | Detected runtime, framework, database, or hosting platform fact per folder (`scope`: `"."` or relative directory). Decided from config files first (`wrangler.toml/json/jsonc`, `supabase/config.toml`, `schema.prisma`, `drizzle.config.*`, framework/hosting configs), then project structure, package manifests, and non-test imports. `config` holds the authoritative config path (or `""` when package/structure-only); `evidence` names the proving files/keys/packages and never stores secret or `[vars]` values. Query with `gristle_platforms` |
 | `WorkerConfig` | `id`, `file_path`, `scope`, `name`, `main`, `main_path`, `compatibility_date`, `compatibility_flags`, `routes`, `custom_domains`, `crons`, `queue_consumers`, `pages_build_output_dir`, `assets_directory`, `assets_binding`, `var_names`, `environments`, `has_committed_dev_vars`, `parse_error`, `has_env_interface`, `env_interface_files` | Parsed Cloudflare Wrangler configuration per `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` file. Never stores `[vars]` values (`var_names` holds names only) and never opens `.dev.vars` (`has_committed_dev_vars` checks filename presence only). `has_env_interface` / `env_interface_files` record whether the folder scope defines a TypeScript `Env` / `Bindings` interface. Query with `gristle_worker_configs` |
 | `Binding` | `id`, `name`, `kind`, `resource`, `scope`, `file_path`, `env`, `has_value`, `looks_secret`, `in_wrangler`, `in_env_interface`, `env_type`, `env_file_path`, `used_by_count` | Cloudflare Worker binding declared in a wrangler file (`d1`, `kv`, `r2`, `durable_objects`, `queue`, `workers_ai`, `service`, `assets`, `rate_limit`, `var`, `hyperdrive`, `vectorize`, `analytics_engine`, `browser`, `images`, `workflow`, `send_email`, `mtls`, `dispatch_namespace`, `version_metadata`, `secrets_store`, `unsafe`) or referenced only in a TypeScript `Env` interface / Worker code (`kind: "undeclared"`, `in_wrangler: false`). For `kind: "var"`, `resource` is always `""` and the value is never stored — only `name`, `has_value`, and `looks_secret`. `in_env_interface`, `env_type`, `env_file_path`, and `used_by_count` reconcile wrangler declarations against the scope's `Env` interface and `USES_BINDING` reads. Query with `gristle_bindings` and `gristle_binding_usage` |
+| `WorkerEntryPoint` | `id`, `kind`, `scope`, `config_file_path`, `file_path`, `handler_name`, `handler_style`, `line`, `crons`, `queues`, `has_error_handling`, `swallows_errors`, `uses_wait_until` | Cloudflare Worker entry-point handler resolved from a wrangler config's `main` file (`kind`: `fetch`, `scheduled`, `queue`, `email`, `tail`; `handler_style`: `inline`, `named_ref`, `router_delegate`, `class_method`). Carries configured `crons` (for `scheduled`) and `queues` (for `queue`), plus handler reliability facts (`has_error_handling`, `swallows_errors`, `uses_wait_until`). Query with `gristle_worker_entry_points` |
 
 ### Edge Types
 
@@ -94,7 +95,7 @@ This clones the repo and runs full ingestion in one step.
 | `DEPENDS_ON` | File | Dependency | File-level external dependency |
 | `REFERENCES` | DocumentSection | Function, Class, File | Doc references code |
 | `HAS_SECTION` | Document | DocumentSection | Doc contains section |
-| `HANDLES` | Route | Function, Class | Route handler. Targets a `Function` for function/arrow handlers; targets a `Class` for class-based views (Django CBV / DRF `ViewSet`, where the class's methods do the work) |
+| `HANDLES` | Route, WorkerEntryPoint | Function, Class | Route or Worker entry-point handler. From `Route`: targets a `Function` for function/arrow handlers or a `Class` for Django/DRF CBVs. From `WorkerEntryPoint`: targets the concrete `Function` (inline, named/imported ref, or `WorkerEntrypoint` class method) serving `fetch`/`scheduled`/`queue`/`email`/`tail` |
 | `USES_MIDDLEWARE` | Route | Function, Class | Middleware applied to a route (`app.get('/x', requireAuth, handler)`), resolved to the middleware function/class. Unresolved names remain in the route's `middleware` property |
 | `DEFINED_IN` | EnvVar | File | Env var defined in config file |
 | `USES_ENV` | File | EnvVar | Source file references env var |
@@ -111,10 +112,12 @@ This clones the repo and runs full ingestion in one step.
 | `DECLARES_BINDING` | WorkerConfig | Binding | A Wrangler configuration declares a Cloudflare binding (`env.<name>`, `in_wrangler: true`) |
 | `REFERENCES_BINDING` | WorkerConfig | Binding | A binding referenced by a Worker scope's TypeScript `Env` interface and/or production code (`env.X` / `c.env.X`) that is not declared in `wrangler.*` (`kind: "undeclared"`, `in_wrangler: false`) |
 | `USES_BINDING` | Function, File | Binding | Production Worker code accesses `env.<name>` / `c.env.<name>` / `this.env.<name>` (or destructures from `env`). Source is `Function` (including methods and inline route handlers), or `File` for non-function inline middleware / module-level default-export handlers. Excludes `process.env`, `import.meta.env`, `Deno.env`, `Bun.env`, and test files |
+| `ENTRY_FILE` | WorkerConfig | File | Connects a Wrangler configuration to its resolved `main` source file |
+| `HAS_ENTRY_POINT` | WorkerConfig | WorkerEntryPoint | Connects a Wrangler configuration to each Worker handler exported from its `main` file (`fetch`, `scheduled`, `queue`, `email`, `tail`) |
 
 ### Indexes
 
-48 property indexes on node `id`, `name`, `qualified_name`, `file_path`, `path`, `module_path`, `method`, `doc_type`, `orm`, `kind`, `scope`. Two full-text indexes on `Function.docstring` and `Class.docstring`.
+52 property indexes on node `id`, `name`, `qualified_name`, `file_path`, `path`, `module_path`, `method`, `doc_type`, `orm`, `kind`, `scope`. Two full-text indexes on `Function.docstring` and `Class.docstring`.
 
 ---
 
@@ -609,6 +612,12 @@ List Cloudflare Worker `Binding` nodes (`(WorkerConfig)-[:DECLARES_BINDING]->(Bi
 ### `gristle_binding_usage(scope?, name?, repo_id?)`
 
 Audit Cloudflare Worker binding uses against wrangler declarations and TypeScript `Env` interfaces. Returns `used_bindings` (with calling functions/files via `USES_BINDING`), `declared_unused` (wrangler bindings with zero production uses), `used_undeclared` (code reads absent from `wrangler.*`, annotated with `in_env_interface` and `env_type` so runtime secrets typed as `string` are distinct from missing resource bindings or typos), and `env_interface_mismatches` for scopes that define a TypeScript `Env` / `Bindings` interface.
+
+---
+
+### `gristle_worker_entry_points(scope?, kind?, repo_id?)`
+
+List Cloudflare Worker entry-point handlers resolved from wrangler `main` files (`fetch`, `scheduled`, `queue`, `email`, `tail`), paired with each Worker's configured `crons` and `queue_consumers`, handler reliability facts (`has_error_handling`, `swallows_errors`, `uses_wait_until`), `missing_handlers` (configured crons without a `scheduled` handler, queue consumers without a `queue` handler, or unresolvable `main` files), and `unconfigured_handlers`.
 
 ---
 

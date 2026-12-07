@@ -1747,6 +1747,33 @@ async def gristle_binding_usage(
 
 
 @mcp.tool()
+async def gristle_worker_entry_points(
+    scope: str | None = None,
+    kind: str | None = None,
+    repo_id: str | None = None,
+) -> dict:
+    """List Cloudflare Worker entry-point handlers resolved from wrangler ``main`` files.
+
+    Covers ``fetch``, ``scheduled``, ``queue``, ``email``, and ``tail`` handlers
+    (inline, named/imported references, router delegates, and ``WorkerEntrypoint`` class
+    methods), paired with configured ``crons`` and ``queue_consumers``, reliability facts
+    (``has_error_handling``, ``swallows_errors``, ``uses_wait_until``), plus
+    ``missing_handlers`` (e.g. configured crons without a ``scheduled`` handler) and
+    ``unconfigured_handlers``.
+
+    Args:
+        scope: Optional folder scope filter (e.g. ".", "apps/worker").
+        kind: Optional handler kind filter ("fetch", "scheduled", "queue", "email", "tail").
+        repo_id: Repository identifier (optional, uses most recent if omitted).
+    """
+    engine = _resolve_engine(repo_id)
+    if engine is None:
+        return {"error": "No repository ingested. Call gristle_ingest first."}
+
+    return engine.get_worker_entry_points(scope=scope, kind=kind)
+
+
+@mcp.tool()
 async def gristle_subgraph(
     view: Literal["call_hierarchy", "blast_radius", "request_trace", "component_tree"],
     center: str | None = None,

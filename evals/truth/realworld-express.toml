@@ -132,6 +132,9 @@ expected = [
     { kind = "node", scope = ".", config = "" },
 ]
 
-# Non-Cloudflare Express repo: Worker binding uses must stay empty.
+# Non-Cloudflare Express repo: Worker binding uses and entry points must stay empty.
 [binding_uses]
+expected = []
+
+[worker_entry_points]
 expected = []

@@ -26,6 +26,7 @@ from gristle.ingestion.walker import _is_gitignored, _load_gitignore
 from gristle.models import ParsedWorkerConfig, WranglerExtractionResult
 from gristle.parsers.binding_uses import reconcile_worker_bindings
 from gristle.parsers.platforms import normalize_scope
+from gristle.parsers.worker_entry_points import reconcile_worker_entry_points
 from gristle.parsers.wrangler import (
     is_dev_vars_path,
     is_wrangler_config_path,
@@ -104,29 +105,39 @@ def collect_wrangler_configs(repo_path: str | Path) -> list[ParsedWorkerConfig]:
 
 
 class WranglerExtractor:
-    """Writes WorkerConfig and Binding nodes plus HAS_WORKER_CONFIG, DECLARES_BINDING,
-    REFERENCES_BINDING, and USES_BINDING edges."""
+    """Writes WorkerConfig, Binding, and WorkerEntryPoint nodes plus HAS_WORKER_CONFIG,
+    ENTRY_FILE, DECLARES_BINDING, REFERENCES_BINDING, USES_BINDING, HAS_ENTRY_POINT,
+    and HANDLES edges."""
 
     def __init__(self, graph: GraphClient, repo_path: str | Path) -> None:
         self.graph = graph
         self._repo_path = Path(repo_path).resolve()
 
-    def extract(self, parsed_files: list[ParsedFile] | None = None) -> WranglerExtractionResult:
-        configs = collect_wrangler_configs(self._repo_path)
-        if not configs:
+    def extract(
+        self,
+        parsed_files: list[ParsedFile] | None = None,
+        configs: list[ParsedWorkerConfig] | None = None,
+    ) -> WranglerExtractionResult:
+        resolved_configs = configs if configs is not None else collect_wrangler_configs(self._repo_path)
+        if not resolved_configs:
             return WranglerExtractionResult()
 
+        files_list = parsed_files or []
         reconciled = reconcile_worker_bindings(
-            configs,
-            parsed_files or [],
+            resolved_configs,
+            files_list,
             repo_path=self._repo_path,
         )
+        entry_by_wc = {ep.worker_config_id: ep for ep in reconcile_worker_entry_points(resolved_configs, files_list)}
 
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         repo_node_id = f"repo::{self.graph.repo_id}"
         bindings_total = 0
         undeclared_total = 0
         uses_total = 0
+        entry_points_total = 0
+        promoted_funcs: list[dict[str, str]] = []
+        seen_promoted: set[str] = set()
 
         for item in reconciled:
             cfg = item.config
@@ -190,12 +201,59 @@ class WranglerExtractor:
                 batch.add_relationship("USES_BINDING", source_id, binding_id)
                 uses_total += 1
 
+            ep_bundle = entry_by_wc.get(wc_id)
+            if ep_bundle is not None:
+                if ep_bundle.main_file_path:
+                    batch.add_relationship("ENTRY_FILE", wc_id, f"file::{ep_bundle.main_file_path}")
+                for ep in ep_bundle.entry_points:
+                    batch.add_node(
+                        "WorkerEntryPoint",
+                        {
+                            "id": ep.id,
+                            "kind": ep.kind,
+                            "scope": ep.scope,
+                            "config_file_path": ep.config_file_path,
+                            "file_path": ep.file_path,
+                            "handler_name": ep.handler_name,
+                            "handler_style": ep.handler_style,
+                            "line": ep.line,
+                            "crons": ep.crons,
+                            "queues": ep.queues,
+                            "has_error_handling": ep.has_error_handling,
+                            "swallows_errors": ep.swallows_errors,
+                            "uses_wait_until": ep.uses_wait_until,
+                        },
+                    )
+                    batch.add_relationship("HAS_ENTRY_POINT", wc_id, ep.id)
+                    if ep.target_function_id:
+                        batch.add_relationship("HANDLES", ep.id, ep.target_function_id)
+                    entry_points_total += 1
+                for func_id, reason in ep_bundle.promoted_functions:
+                    if func_id not in seen_promoted:
+                        seen_promoted.add(func_id)
+                        promoted_funcs.append({"id": func_id, "reason": reason})
+
         counts = batch.flush()
+
+        # Promote cross-file Worker handler functions to entry points in one batched update.
+        if promoted_funcs:
+            bs = settings.ingestion_batch_size
+            for i in range(0, len(promoted_funcs), bs):
+                self.graph.execute(
+                    "UNWIND $items AS item "
+                    "MATCH (f:Function) WHERE f.id = item.id "
+                    "SET f.is_entry_point = true, "
+                    "    f.entry_point_reason = CASE WHEN coalesce(f.entry_point_reason, '') = '' "
+                    "        THEN item.reason ELSE f.entry_point_reason END",
+                    {"items": promoted_funcs[i : i + bs]},
+                )
+
         return WranglerExtractionResult(
             worker_configs_found=len(reconciled),
             bindings_found=bindings_total,
             undeclared_bindings_found=undeclared_total,
             binding_uses_created=uses_total,
+            entry_points_found=entry_points_total,
             nodes_created=counts["nodes_created"],
             relationships_created=counts["relationships_created"],
         )

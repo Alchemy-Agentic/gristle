@@ -388,7 +388,13 @@ export async function handle(env: Env) {
         assert len(key_sets) == 1
 
         rel_calls = {call.args[0]: call.args[1] for call in graph.batch_create_relationships.call_args_list}
-        assert set(rel_calls) == {"HAS_WORKER_CONFIG", "DECLARES_BINDING", "REFERENCES_BINDING", "USES_BINDING"}
+        assert set(rel_calls) == {
+            "HAS_WORKER_CONFIG",
+            "ENTRY_FILE",
+            "DECLARES_BINDING",
+            "REFERENCES_BINDING",
+            "USES_BINDING",
+        }
         assert {(r["from_id"], r["to_id"]) for r in rel_calls["REFERENCES_BINDING"]} == {
             ("worker_config::wrangler.toml", "binding::wrangler.toml::undeclared::API_SECRET"),
             ("worker_config::wrangler.toml", "binding::wrangler.toml::undeclared::TYPO_KV"),

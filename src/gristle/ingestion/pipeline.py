@@ -70,6 +70,7 @@ class IngestionResult:
     worker_configs_found: int = 0
     bindings_found: int = 0
     binding_uses_found: int = 0
+    worker_entry_points_found: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -272,11 +273,35 @@ class IngestionPipeline:
                 ", ".join(result.files_too_large[:10]),
             )
 
+        # Pre-collect wrangler configs so Phase 1 knows which files are Worker `main`
+        # entry points (synthesizing inline scheduled/queue/email/fetch handlers into real
+        # Function nodes before Phase 2 call resolution and Wrangler binding-use linking).
+        wrangler_configs = None
+        worker_main_files: set[str] = set()
+        try:
+            from gristle.ingestion.wrangler_extractor import collect_wrangler_configs
+            from gristle.parsers.worker_entry_points import resolve_main_file
+
+            wrangler_configs = collect_wrangler_configs(repo_path)
+            if wrangler_configs:
+                walked_paths = {wf.relative_path for wf in files}
+                for wcfg in wrangler_configs:
+                    if not wcfg.parse_error and wcfg.main_path:
+                        resolved_main = resolve_main_file(wcfg.main_path, walked_paths)
+                        if resolved_main:
+                            worker_main_files.add(resolved_main)
+        except Exception as e:
+            logger.warning("Wrangler pre-scan failed: %s", e, exc_info=True)
+
         # Phase 1: Parse all files and build nodes
         with Timer() as phase1:
             parsed_files: list[ParsedFile] = []
             for wf in files:
-                parsed = self._parse_and_build(wf, result)
+                parsed = self._parse_and_build(
+                    wf,
+                    result,
+                    is_worker_main=(wf.relative_path in worker_main_files),
+                )
                 if parsed:
                     parsed_files.append(parsed)
 
@@ -454,25 +479,32 @@ class IngestionPipeline:
 
         # Wrangler phase: Parse wrangler.toml/json/jsonc files per folder, reconcile
         # declared bindings against TypeScript Env interfaces and code env.X/c.env.X uses,
-        # and write WorkerConfig/Binding nodes plus DECLARES_BINDING/REFERENCES_BINDING/USES_BINDING.
+        # reconcile Worker `main` entry points (fetch/scheduled/queue/email/tail), and write
+        # WorkerConfig/Binding/WorkerEntryPoint nodes and edges.
         try:
             with Timer() as wrangler_phase:
                 from gristle.ingestion.wrangler_extractor import WranglerExtractor
 
-                wrangler_result = WranglerExtractor(self.graph, repo_path).extract(parsed_files)
+                wrangler_result = WranglerExtractor(self.graph, repo_path).extract(
+                    parsed_files,
+                    configs=wrangler_configs,
+                )
                 result.worker_configs_found = wrangler_result.worker_configs_found
                 result.bindings_found = wrangler_result.bindings_found
                 result.binding_uses_found = wrangler_result.binding_uses_created
+                result.worker_entry_points_found = wrangler_result.entry_points_found
                 result.nodes_created += wrangler_result.nodes_created
                 result.relationships_created += wrangler_result.relationships_created
 
             if wrangler_result.worker_configs_found:
                 logger.info(
-                    "Wrangler phase complete: %d worker config(s), %d binding(s), %d undeclared, %d use(s)",
+                    "Wrangler phase complete: %d worker config(s), %d binding(s), %d undeclared, "
+                    "%d use(s), %d entry point(s)",
                     wrangler_result.worker_configs_found,
                     wrangler_result.bindings_found,
                     wrangler_result.undeclared_bindings_found,
                     wrangler_result.binding_uses_created,
+                    wrangler_result.entry_points_found,
                     extra={
                         "event": "wrangler_phase_done",
                         "duration_ms": wrangler_phase.ms,
@@ -794,7 +826,13 @@ class IngestionPipeline:
     # Internal: parse + build
     # ------------------------------------------------------------------
 
-    def _parse_and_build(self, wf: WalkedFile, result: IngestionResult) -> ParsedFile | None:
+    def _parse_and_build(
+        self,
+        wf: WalkedFile,
+        result: IngestionResult,
+        *,
+        is_worker_main: bool = False,
+    ) -> ParsedFile | None:
         try:
             content = read_text_file(wf.absolute_path)
         except OSError as e:
@@ -813,6 +851,14 @@ class IngestionPipeline:
         if parsed is None:
             result.files_skipped += 1
             return None
+
+        if is_worker_main and not parsed.is_test_file and parsed.language in ("typescript", "javascript"):
+            try:
+                from gristle.parsers.worker_entry_points import extract_worker_main_handlers
+
+                extract_worker_main_handlers(wf.relative_path, content, parsed)
+            except Exception as e:
+                logger.warning("Worker main handler extraction failed for %s: %s", wf.relative_path, e)
 
         self._build_file_graph(parsed, result)
         result.files_processed += 1

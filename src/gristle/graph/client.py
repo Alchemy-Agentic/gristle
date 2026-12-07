@@ -39,6 +39,7 @@ _ID_PREFIX_TO_LABEL: dict[str, str] = {
     "platform": "Platform",
     "worker_config": "WorkerConfig",
     "binding": "Binding",
+    "worker_entry": "WorkerEntryPoint",
 }
 
 
