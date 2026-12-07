@@ -31,7 +31,9 @@ tasks.patch('/:id', async (c) => {
   const attachment = await c.env.FILES.get(id);
   // Intentionally undeclared in both wrangler.toml and Env to exercise undeclared-use checks.
   const extra = await (c.env as Record<string, any>).MISSING_KV.get(id);
-  return c.json({ id, attachment, extra, ...(await c.req.json()) });
+  // Intentionally undeclared secret read to exercise referenced-undeclared secret detection.
+  const webhookSig = (c.env as Record<string, any>).UNDECLARED_WEBHOOK_SECRET;
+  return c.json({ id, attachment, extra, hasSig: Boolean(webhookSig), ...(await c.req.json()) });
 });
 
 tasks.delete('/:id', async (c) => {

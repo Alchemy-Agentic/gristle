@@ -1774,6 +1774,33 @@ async def gristle_worker_entry_points(
 
 
 @mcp.tool()
+async def gristle_worker_secrets(
+    scope: str | None = None,
+    name: str | None = None,
+    repo_id: str | None = None,
+) -> dict:
+    """Audit Cloudflare Worker secret names declared against those referenced in code.
+
+    Names and boolean provenance flags ONLY — never reads ``.dev.vars`` or stores/returns
+    secret values. Reconciles TypeScript ``Env`` interfaces, ``.dev.vars.example`` templates,
+    ``[[secrets_store_secrets]]``, secret-like entries placed in plaintext ``[vars]``, and
+    production ``env.X`` / ``c.env.X`` reads, returning ``secrets``, ``declared_unreferenced``,
+    ``referenced_undeclared``, ``plaintext_in_wrangler_vars``, ``declaration_drift``, and
+    ``committed_dev_vars_scopes``.
+
+    Args:
+        scope: Optional folder scope filter (e.g. ".", "apps/worker").
+        name: Optional secret name filter (e.g. "AUTH_SIGNING_SECRET").
+        repo_id: Repository identifier (optional, uses most recent if omitted).
+    """
+    engine = _resolve_engine(repo_id)
+    if engine is None:
+        return {"error": "No repository ingested. Call gristle_ingest first."}
+
+    return engine.get_worker_secrets(scope=scope, name=name)
+
+
+@mcp.tool()
 async def gristle_subgraph(
     view: Literal["call_hierarchy", "blast_radius", "request_trace", "component_tree"],
     center: str | None = None,

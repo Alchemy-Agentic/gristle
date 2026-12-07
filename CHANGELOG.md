@@ -6,18 +6,30 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 18. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 19. Existing graphs should be re-ingested** — they hold false call
 edges, routes and unauthenticated-route flags that this release stops producing, and lack the new
-`Repository`, `Platform`, `WorkerConfig`, `Binding`, `USES_BINDING`, and `WorkerEntryPoint` graph
-facts. A consumer that keys re-ingestion on `schema_version` will refresh on its next access. (10
-brought the call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12
-the type-only import flag and the ingested commit below; 13 drops API-client calls from routes; 14
-drops routes from test files and remaining API-client call patterns; 15 adds per-folder platform
-facts; 16 adds Cloudflare `WorkerConfig` and `Binding` nodes; 17 adds `USES_BINDING` edges,
-`REFERENCES_BINDING`, and `Env` interface reconciliation; 18 adds `WorkerEntryPoint` nodes from
-wrangler `main` including `scheduled`, `queue`, `email`, and `tail` handlers.)
+`Repository`, `Platform`, `WorkerConfig`, `Binding`, `USES_BINDING`, `WorkerEntryPoint`, and
+`WorkerSecret` graph facts. A consumer that keys re-ingestion on `schema_version` will refresh on
+its next access. (10 brought the call-edge, route, and dependency fixes; 11 the auth, dispatch,
+and test-file ones; 12 the type-only import flag and the ingested commit below; 13 drops
+API-client calls from routes; 14 drops routes from test files and remaining API-client call
+patterns; 15 adds per-folder platform facts; 16 adds Cloudflare `WorkerConfig` and `Binding`
+nodes; 17 adds `USES_BINDING` edges, `REFERENCES_BINDING`, and `Env` interface reconciliation;
+18 adds `WorkerEntryPoint` nodes from wrangler `main` including `scheduled`, `queue`, `email`,
+and `tail` handlers; 19 adds `WorkerSecret` nodes reconciling declared vs referenced secret names.)
 
 ### Added
+- **Cloudflare Worker secrets declared against referenced (`(WorkerConfig)-[:HAS_SECRET]->(WorkerSecret)`, `(Function|File)-[:USES_SECRET]->(WorkerSecret)`).**
+  Gristle now reconciles Worker secret **names** (never values) per `WorkerConfig` scope across
+  TypeScript `Env` interfaces (string-typed fields absent from `wrangler.*`),
+  `.dev.vars.{example,sample,template}` files (key names left of `=` only — real `.dev.vars` is
+  never opened or read), `[[secrets_store_secrets]]`, secret-like entries placed in plaintext
+  `[vars]` (`looks_secret: true`), and production code references (`env.X` / `c.env.X`).
+  `WorkerConfig` gains `dev_vars_template_files`. Exposed via `QueryEngine.get_worker_secrets()`,
+  MCP tool `gristle_worker_secrets`, and the `[worker_secrets]` precision harness check.
+- **Docs note:** Documented in `README.md` and `docs/integration-guide.md` that `swallows_errors`
+  on a `fetch` handler returning 4xx/5xx is normal web behavior and consumers should judge
+  `swallows_errors` only for `scheduled` and `queue` handlers.
 - **Cloudflare Worker entry points from wrangler `main` (`(WorkerConfig)-[:HAS_ENTRY_POINT]->(WorkerEntryPoint)-[:HANDLES]->(Function)`).**
   Gristle now resolves each `WorkerConfig.main_path` to its source file (`(WorkerConfig)-[:ENTRY_FILE]->(File)`)
   and extracts exported `fetch`, `scheduled`, `queue`, `email`, and `tail` handlers across default-exported

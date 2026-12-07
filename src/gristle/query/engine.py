@@ -3971,7 +3971,8 @@ class QueryEngine:
                    coalesce(w.has_committed_dev_vars, false) AS has_committed_dev_vars,
                    coalesce(w.parse_error, false) AS parse_error,
                    coalesce(w.has_env_interface, false) AS has_env_interface,
-                   coalesce(w.env_interface_files, []) AS env_interface_files
+                   coalesce(w.env_interface_files, []) AS env_interface_files,
+                   coalesce(w.dev_vars_template_files, []) AS dev_vars_template_files
             ORDER BY w.scope, w.file_path
             """,
             params or None,
@@ -4404,6 +4405,174 @@ class QueryEngine:
             "entry_points": ep_rows,
             "missing_handlers": missing_handlers,
             "unconfigured_handlers": unconfigured_handlers,
+        }
+
+    def get_worker_secrets(
+        self,
+        scope: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        """Audit Cloudflare Worker secret names declared against those referenced in code.
+
+        Names and boolean provenance flags ONLY — never stores or returns secret values.
+        Reconciles TypeScript ``Env`` interfaces, ``.dev.vars.example`` templates,
+        ``[[secrets_store_secrets]]``, plaintext ``[vars]`` (``looks_secret=True``),
+        and production ``USES_SECRET`` references, plus committed ``.dev.vars`` scopes.
+        """
+        s_clauses: list[str] = []
+        u_clauses: list[str] = []
+        w_clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if scope is not None:
+            s_clauses.append("s.scope = $scope")
+            u_clauses.append("s.scope = $scope")
+            w_clauses.append("w.scope = $scope")
+            params["scope"] = scope
+        if name is not None:
+            s_clauses.append("s.name = $name")
+            u_clauses.append("s.name = $name")
+            params["name"] = name
+
+        s_where = f"WHERE {' AND '.join(s_clauses)}" if s_clauses else ""
+        u_where = f"WHERE {' AND '.join(u_clauses)}" if u_clauses else ""
+        w_where = f"WHERE {' AND '.join(w_clauses)}" if w_clauses else ""
+        w_params = {"scope": scope} if scope is not None else None
+
+        secret_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:HAS_SECRET]->(s:WorkerSecret)
+            {s_where}
+            RETURN s.id AS id,
+                   s.name AS name,
+                   s.scope AS scope,
+                   s.config_file_path AS config_file_path,
+                   coalesce(w.name, '') AS worker_name,
+                   coalesce(s.in_env_interface, false) AS in_env_interface,
+                   coalesce(s.env_file_path, '') AS env_file_path,
+                   coalesce(s.in_dev_vars_template, false) AS in_dev_vars_template,
+                   coalesce(s.dev_vars_template_path, '') AS dev_vars_template_path,
+                   coalesce(s.in_secrets_store, false) AS in_secrets_store,
+                   coalesce(s.in_wrangler_vars, false) AS in_wrangler_vars,
+                   coalesce(s.referenced_by_count, 0) AS referenced_by_count,
+                   coalesce(w.has_env_interface, false) AS worker_has_env_interface,
+                   coalesce(w.dev_vars_template_files, []) AS worker_dev_vars_templates
+            ORDER BY s.scope, s.name
+            """,
+            params or None,
+        ).records
+
+        use_rows = self.graph.execute(
+            f"""
+            MATCH (u)-[:USES_SECRET]->(s:WorkerSecret)
+            {u_where}
+            RETURN s.id AS secret_id,
+                   labels(u) AS caller_labels,
+                   coalesce(u.name, u.path, '') AS caller_name,
+                   coalesce(u.qualified_name, u.path, '') AS caller_qualified_name,
+                   coalesce(u.file_path, u.path, '') AS caller_file_path
+            ORDER BY s.id, caller_file_path, caller_qualified_name
+            """,
+            params or None,
+        ).records
+
+        committed_rows = self.graph.execute(
+            f"""
+            MATCH (:Repository)-[:HAS_WORKER_CONFIG]->(w:WorkerConfig)
+            {w_where}
+            RETURN w.scope AS scope,
+                   w.file_path AS config_file_path,
+                   coalesce(w.name, '') AS worker_name,
+                   coalesce(w.has_committed_dev_vars, false) AS has_committed_dev_vars
+            ORDER BY w.scope, w.file_path
+            """,
+            w_params,
+        ).records
+
+        callers_by_secret: dict[str, list[dict[str, Any]]] = {}
+        for row in use_rows:
+            raw_labels = row.get("caller_labels") or []
+            label = raw_labels[0] if isinstance(raw_labels, list) and raw_labels else ""
+            callers_by_secret.setdefault(row["secret_id"], []).append(
+                {
+                    "kind": label.lower() if label else "unknown",
+                    "name": row["caller_name"],
+                    "qualified_name": row["caller_qualified_name"],
+                    "file_path": row["caller_file_path"],
+                }
+            )
+
+        secrets: list[dict[str, Any]] = []
+        declared_unreferenced: list[dict[str, Any]] = []
+        referenced_undeclared: list[dict[str, Any]] = []
+        plaintext_in_wrangler_vars: list[dict[str, Any]] = []
+        declaration_drift: list[dict[str, Any]] = []
+
+        for row in secret_rows:
+            sid = row["id"]
+            callers = callers_by_secret.get(sid, [])
+            ref_count = max(int(row.get("referenced_by_count") or 0), len(callers))
+            in_env = bool(row.get("in_env_interface"))
+            in_tpl = bool(row.get("in_dev_vars_template"))
+            in_store = bool(row.get("in_secrets_store"))
+            in_vars = bool(row.get("in_wrangler_vars"))
+            declared = in_env or in_tpl or in_store or in_vars
+
+            entry = {
+                "scope": row["scope"],
+                "config_file_path": row["config_file_path"],
+                "worker_name": row["worker_name"],
+                "name": row["name"],
+                "in_env_interface": in_env,
+                "env_file_path": row["env_file_path"],
+                "in_dev_vars_template": in_tpl,
+                "dev_vars_template_path": row["dev_vars_template_path"],
+                "in_secrets_store": in_store,
+                "in_wrangler_vars": in_vars,
+                "referenced_by_count": ref_count,
+                "referenced_by": callers,
+            }
+            secrets.append(entry)
+
+            if declared and ref_count == 0:
+                declared_unreferenced.append(entry)
+            if ref_count > 0 and not declared:
+                referenced_undeclared.append(entry)
+            if in_vars:
+                plaintext_in_wrangler_vars.append(entry)
+
+            has_env_iface = bool(row.get("worker_has_env_interface"))
+            has_tpl = bool(row.get("worker_dev_vars_templates"))
+            if has_env_iface and has_tpl and not in_store and not in_vars and in_env != in_tpl:
+                declaration_drift.append(
+                    {
+                        "scope": row["scope"],
+                        "name": row["name"],
+                        "drift": "missing_from_dev_vars_template" if in_env else "missing_from_env_interface",
+                        "in_env_interface": in_env,
+                        "in_dev_vars_template": in_tpl,
+                        "referenced_by_count": ref_count,
+                    }
+                )
+
+        committed_dev_vars_scopes = [
+            {
+                "scope": r["scope"],
+                "config_file_path": r["config_file_path"],
+                "worker_name": r["worker_name"],
+            }
+            for r in committed_rows
+            if r.get("has_committed_dev_vars")
+        ]
+
+        return {
+            "total": len(secrets),
+            "total_references": len(use_rows),
+            "secrets": secrets,
+            "declared_unreferenced": declared_unreferenced,
+            "referenced_undeclared": referenced_undeclared,
+            "plaintext_in_wrangler_vars": plaintext_in_wrangler_vars,
+            "declaration_drift": declaration_drift,
+            "committed_dev_vars_scopes": committed_dev_vars_scopes,
         }
 
     # ------------------------------------------------------------------

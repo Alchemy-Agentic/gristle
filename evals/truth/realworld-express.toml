@@ -138,3 +138,6 @@ expected = []
 
 [worker_entry_points]
 expected = []
+
+[worker_secrets]
+expected = []

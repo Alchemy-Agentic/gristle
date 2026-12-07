@@ -712,12 +712,14 @@ class ParsedWorkerHandler:
 
 @dataclass(slots=True)
 class WranglerExtractionResult:
-    """Result of the wrangler config, Binding, binding-use, and entry-point extraction phase."""
+    """Result of the wrangler config, Binding, binding-use, entry-point, and secret phase."""
 
     worker_configs_found: int = 0
     bindings_found: int = 0
     undeclared_bindings_found: int = 0
     binding_uses_created: int = 0
     entry_points_found: int = 0
+    secrets_found: int = 0
+    secret_uses_created: int = 0
     nodes_created: int = 0
     relationships_created: int = 0

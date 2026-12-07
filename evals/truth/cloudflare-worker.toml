@@ -137,6 +137,7 @@ expected = [
     { caller = "apps/worker/src/routes/tasks.ts::POST /", scope = "apps/worker", binding = "JOBS", in_wrangler = true, in_env_interface = true },
     { caller = "apps/worker/src/routes/tasks.ts::PATCH /:id", scope = "apps/worker", binding = "FILES", in_wrangler = true, in_env_interface = true },
     { caller = "apps/worker/src/routes/tasks.ts::PATCH /:id", scope = "apps/worker", binding = "MISSING_KV", in_wrangler = false, in_env_interface = false },
+    { caller = "apps/worker/src/routes/tasks.ts::PATCH /:id", scope = "apps/worker", binding = "UNDECLARED_WEBHOOK_SECRET", in_wrangler = false, in_env_interface = false },
     { caller = "apps/worker/src/routes/tasks.ts::DELETE /:id", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
 ]
 
@@ -159,6 +160,8 @@ expected = [
     { scope = "apps/worker", name = "ARCHIVE_BUCKET", kind = "undeclared", in_wrangler = false, in_env_interface = true, env_type = "R2Bucket", used_by_count = 0 },
     { scope = "apps/worker", name = "AUTH_SIGNING_SECRET", kind = "undeclared", in_wrangler = false, in_env_interface = true, env_type = "string", used_by_count = 1 },
     { scope = "apps/worker", name = "MISSING_KV", kind = "undeclared", in_wrangler = false, in_env_interface = false, env_type = "", used_by_count = 1 },
+    { scope = "apps/worker", name = "STALE_API_KEY", kind = "undeclared", in_wrangler = false, in_env_interface = true, env_type = "string", used_by_count = 0 },
+    { scope = "apps/worker", name = "UNDECLARED_WEBHOOK_SECRET", kind = "undeclared", in_wrangler = false, in_env_interface = false, env_type = "", used_by_count = 1 },
 ]
 
 # ---------------------------------------------------------------- worker entry points & call graph
@@ -174,4 +177,17 @@ expected = [
     { scope = "apps/worker", kind = "fetch", handler_name = "app.fetch", handler_style = "router_delegate", function = "", crons = [], queues = [], has_error_handling = false, swallows_errors = false, uses_wait_until = false },
     { scope = "apps/worker", kind = "scheduled", handler_name = "scheduled", handler_style = "inline", function = "apps/worker/src/index.ts::scheduled", crons = ["0 * * * *", "0 3 * * *"], queues = [], has_error_handling = true, swallows_errors = true, uses_wait_until = false },
     { scope = "apps/worker", kind = "queue", handler_name = "handleTaskQueue", handler_style = "named_ref", function = "apps/worker/src/handlers/queue.ts::handleTaskQueue", crons = [], queues = ["task-jobs"], has_error_handling = true, swallows_errors = false, uses_wait_until = true },
+]
+
+# ---------------------------------------------------------------- worker secrets (names only)
+# Hand-verified from apps/worker/src/env.ts, apps/worker/.dev.vars.example,
+# apps/worker/wrangler.toml [vars], and production code accesses (never values).
+
+[worker_secrets]
+expected = [
+    { scope = "apps/worker", name = "AUTH_SIGNING_SECRET", in_env_interface = true, in_dev_vars_template = true, in_secrets_store = false, in_wrangler_vars = false, referenced_by_count = 1 },
+    { scope = "apps/worker", name = "STALE_API_KEY", in_env_interface = true, in_dev_vars_template = false, in_secrets_store = false, in_wrangler_vars = false, referenced_by_count = 0 },
+    { scope = "apps/worker", name = "UNDECLARED_WEBHOOK_SECRET", in_env_interface = false, in_dev_vars_template = false, in_secrets_store = false, in_wrangler_vars = false, referenced_by_count = 1 },
+    { scope = "apps/worker", name = "UNUSED_TEMPLATE_SECRET", in_env_interface = false, in_dev_vars_template = true, in_secrets_store = false, in_wrangler_vars = false, referenced_by_count = 0 },
+    { scope = "apps/worker", name = "WEBHOOK_SECRET", in_env_interface = false, in_dev_vars_template = false, in_secrets_store = false, in_wrangler_vars = true, referenced_by_count = 0 },
 ]

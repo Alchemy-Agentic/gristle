@@ -424,6 +424,34 @@ def check_worker_entry_points(graph: GraphClient, entry: dict[str, Any]) -> list
     return [compare("worker entries", "repository", expected, got, entry.get("known_gap"))]
 
 
+def check_worker_secrets(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(WorkerConfig)-[:HAS_SECRET]->(WorkerSecret)`` facts (names only)."""
+    rows = _rows(
+        graph,
+        "MATCH (w:WorkerConfig)-[:HAS_SECRET]->(s:WorkerSecret) "
+        "RETURN s.scope AS scope, s.name AS name, "
+        "coalesce(s.in_env_interface, false) AS in_env_interface, "
+        "coalesce(s.in_dev_vars_template, false) AS in_dev_vars_template, "
+        "coalesce(s.in_secrets_store, false) AS in_secrets_store, "
+        "coalesce(s.in_wrangler_vars, false) AS in_wrangler_vars, "
+        "coalesce(s.referenced_by_count, 0) AS referenced_by_count",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        return (
+            f"{item['scope']}:{item['name']} "
+            f"env={bool(item.get('in_env_interface'))} "
+            f"tpl={bool(item.get('in_dev_vars_template'))} "
+            f"store={bool(item.get('in_secrets_store'))} "
+            f"vars={bool(item.get('in_wrangler_vars'))} "
+            f"refs={int(item.get('referenced_by_count', 0))}"
+        )
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("worker secrets", "repository", expected, got, entry.get("known_gap"))]
+
+
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
     "callers": check_callers,
     "routes": check_routes,
@@ -442,6 +470,7 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "binding_uses": check_binding_uses,
     "binding_audit": check_binding_audit,
     "worker_entry_points": check_worker_entry_points,
+    "worker_secrets": check_worker_secrets,
 }
 
 
