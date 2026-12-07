@@ -131,3 +131,7 @@ expected = [
     { kind = "express", scope = ".", config = "" },
     { kind = "node", scope = ".", config = "" },
 ]
+
+# Non-Cloudflare Express repo: Worker binding uses must stay empty.
+[binding_uses]
+expected = []

@@ -1689,6 +1689,7 @@ async def gristle_bindings(
     kind: str | None = None,
     scope: str | None = None,
     name: str | None = None,
+    include_undeclared: bool = False,
     repo_id: str | None = None,
 ) -> dict:
     """List Cloudflare Worker ``Binding`` nodes declared across wrangler configs.
@@ -1696,10 +1697,44 @@ async def gristle_bindings(
     Covers D1, KV, R2, Durable Objects, Queue producers, Workers AI, Services, Assets,
     Rate Limiters, Hyperdrive, Vectorize, Analytics Engine, Browser, Images, Workflows,
     Send Email, mTLS, Dispatch Namespaces, Version Metadata, Secrets Store, and ``[vars]``
-    (names, ``has_value``, and ``looks_secret`` only — never values).
+    (names, ``has_value``, and ``looks_secret`` only — never values). Each binding also
+    reports ``in_wrangler``, ``in_env_interface``, ``env_type``, and ``used_by_count``.
 
     Args:
-        kind: Optional binding kind filter (e.g. "d1", "r2", "kv", "var", "rate_limit").
+        kind: Optional binding kind filter (e.g. "d1", "r2", "kv", "var", "rate_limit", "undeclared").
+        scope: Optional folder scope filter (e.g. ".", "apps/worker").
+        name: Optional binding name filter (e.g. "DB", "FILES").
+        include_undeclared: When true, also return bindings referenced in Env interfaces or code
+            that are not declared in wrangler (``in_wrangler=False``).
+        repo_id: Repository identifier (optional, uses most recent if omitted).
+    """
+    engine = _resolve_engine(repo_id)
+    if engine is None:
+        return {"error": "No repository ingested. Call gristle_ingest first."}
+
+    return engine.get_bindings(
+        kind=kind,
+        scope=scope,
+        name=name,
+        include_undeclared=include_undeclared,
+    )
+
+
+@mcp.tool()
+async def gristle_binding_usage(
+    scope: str | None = None,
+    name: str | None = None,
+    repo_id: str | None = None,
+) -> dict:
+    """Audit Cloudflare Worker binding usage against wrangler configs and TypeScript ``Env`` interfaces.
+
+    Reports ``used_bindings`` (with calling functions/files via ``USES_BINDING``),
+    ``declared_unused`` (wrangler bindings with zero production uses), ``used_undeclared``
+    (code reads absent from wrangler, annotated with ``in_env_interface`` and ``env_type``
+    so runtime secrets typed as ``string`` are distinguishable from missing resource bindings),
+    and ``env_interface_mismatches`` for scopes that define an ``Env`` interface.
+
+    Args:
         scope: Optional folder scope filter (e.g. ".", "apps/worker").
         name: Optional binding name filter (e.g. "DB", "FILES").
         repo_id: Repository identifier (optional, uses most recent if omitted).
@@ -1708,7 +1743,7 @@ async def gristle_bindings(
     if engine is None:
         return {"error": "No repository ingested. Call gristle_ingest first."}
 
-    return engine.get_bindings(kind=kind, scope=scope, name=name)
+    return engine.get_binding_usage(scope=scope, name=name)
 
 
 @mcp.tool()

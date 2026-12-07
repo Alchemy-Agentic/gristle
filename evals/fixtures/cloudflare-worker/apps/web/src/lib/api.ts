@@ -1,6 +1,8 @@
 // Browser HTTP client named `api`. Neither its definition nor its internal calls are routes.
+// Vite `import.meta.env` reads are client build vars, never Cloudflare Worker bindings.
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
+  const baseUrl = import.meta.env.VITE_API_URL ?? '';
+  const res = await fetch(`${baseUrl}${path}`, {
     method,
     body: body === undefined ? undefined : JSON.stringify(body),
   });

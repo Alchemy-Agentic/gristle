@@ -197,6 +197,10 @@ class ParsedFunction:
     # Functions a dispatch table this body indexes and calls may reach:
     # `const handlers = { a: onA }` ... `handlers[kind](x)` gives ["onA"] (JS/TS only).
     dispatch_calls: list[str] = field(default_factory=list)
+    # Cloudflare Worker binding names accessed in this function (env.X / c.env.X /
+    # this.env.X / destructuring from env; never process.env or import.meta.env;
+    # empty in test files). Resolved to Function-[:USES_BINDING]->Binding per Worker scope.
+    binding_uses: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -378,6 +382,13 @@ class ParsedFile:
     # Export name -> router it exports ("default" for a default export)
     router_exports: dict[str, str] = field(default_factory=dict)
     react_directive: str | None = None  # "use client" or "use server" (Next.js)
+    # Non-function (module-level / inline middleware / default-export handler) Worker
+    # binding accesses in this file (JS/TS non-test files only).
+    binding_uses: list[str] = field(default_factory=list)
+    # Ambient/intersection/inline Cloudflare Env interface declarations found in this file.
+    env_interfaces: list[ParsedEnvInterface] = field(default_factory=list)
+    # Type names explicitly referenced as Worker Env / Hono Bindings in this file.
+    env_type_refs: list[str] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------
@@ -648,10 +659,42 @@ class ParsedWorkerConfig:
 
 
 @dataclass(slots=True)
+class ParsedEnvField:
+    """A binding field declared on a Cloudflare Worker Env/Bindings TypeScript interface or type."""
+
+    name: str
+    type_annotation: str = ""
+    is_optional: bool = False
+    file_path: str = ""
+    line: int = 0
+
+
+@dataclass(slots=True)
+class ParsedEnvInterface:
+    """A TypeScript interface/type shape relevant to Cloudflare Worker Env resolution.
+
+    Captures ambient declarations (``declare namespace Cloudflare { interface Env }``,
+    ``declare global { interface CloudflareBindings }``), intersection type aliases
+    (``type Env = BaseEnv & { ... }``), and Hono ``{ Bindings: ... }`` wrappers without
+    altering the core ``Class`` / ``TypeField`` graph.
+    """
+
+    name: str
+    file_path: str
+    line: int = 0
+    bases: list[str] = field(default_factory=list)
+    fields: list[ParsedEnvField] = field(default_factory=list)
+    is_env_root: bool = False
+    bindings_alias: str = ""
+
+
+@dataclass(slots=True)
 class WranglerExtractionResult:
-    """Result of the wrangler config and Binding extraction phase."""
+    """Result of the wrangler config, Binding, and binding-use extraction phase."""
 
     worker_configs_found: int = 0
     bindings_found: int = 0
+    undeclared_bindings_found: int = 0
+    binding_uses_created: int = 0
     nodes_created: int = 0
     relationships_created: int = 0
