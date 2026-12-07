@@ -26,6 +26,7 @@ from gristle.ingestion.walker import _is_gitignored, _load_gitignore
 from gristle.models import ParsedWorkerConfig, WranglerExtractionResult
 from gristle.parsers.binding_uses import reconcile_worker_bindings
 from gristle.parsers.platforms import normalize_scope
+from gristle.parsers.worker_durable_objects import reconcile_worker_durable_objects
 from gristle.parsers.worker_entry_points import reconcile_worker_entry_points
 from gristle.parsers.worker_secrets import collect_dev_vars_templates, reconcile_worker_secrets
 from gristle.parsers.wrangler import (
@@ -132,6 +133,7 @@ class WranglerExtractor:
         entry_by_wc = {ep.worker_config_id: ep for ep in reconcile_worker_entry_points(resolved_configs, files_list)}
         dev_vars_templates = collect_dev_vars_templates(self._repo_path)
         secrets_by_wc = {sec.worker_config_id: sec for sec in reconcile_worker_secrets(reconciled, dev_vars_templates)}
+        do_by_wc = {do.worker_config_id: do for do in reconcile_worker_durable_objects(reconciled, files_list)}
 
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         repo_node_id = f"repo::{self.graph.repo_id}"
@@ -141,6 +143,8 @@ class WranglerExtractor:
         entry_points_total = 0
         secrets_total = 0
         secret_uses_total = 0
+        durable_objects_total = 0
+        do_migrations_total = 0
         promoted_funcs: list[dict[str, str]] = []
         seen_promoted: set[str] = set()
 
@@ -148,6 +152,7 @@ class WranglerExtractor:
             cfg = item.config
             wc_id = item.worker_config_id
             sec_bundle = secrets_by_wc.get(wc_id)
+            do_bundle = do_by_wc.get(wc_id)
             batch.add_node(
                 "WorkerConfig",
                 {
@@ -173,6 +178,7 @@ class WranglerExtractor:
                     "has_env_interface": item.has_env_interface,
                     "env_interface_files": item.env_interface_files,
                     "dev_vars_template_files": sec_bundle.dev_vars_template_files if sec_bundle else [],
+                    "migration_tags": do_bundle.migration_tags if do_bundle else [],
                 },
             )
             batch.add_relationship("HAS_WORKER_CONFIG", repo_node_id, wc_id)
@@ -264,6 +270,58 @@ class WranglerExtractor:
                     batch.add_relationship("USES_SECRET", source_id, secret_id)
                     secret_uses_total += 1
 
+            if do_bundle is not None:
+                for do in do_bundle.durable_objects:
+                    batch.add_node(
+                        "DurableObject",
+                        {
+                            "id": do.id,
+                            "class_name": do.class_name,
+                            "scope": do.scope,
+                            "config_file_path": do.config_file_path,
+                            "is_external": do.is_external,
+                            "script_name": do.script_name,
+                            "binding_names": do.binding_names,
+                            "in_code": do.in_code,
+                            "class_file_path": do.class_file_path,
+                            "class_qualified_name": do.class_qualified_name,
+                            "exported_from_main": do.exported_from_main,
+                            "extends_durable_object": do.extends_durable_object,
+                            "migration_status": do.migration_status,
+                            "storage_backend": do.storage_backend,
+                            "introduced_tag": do.introduced_tag,
+                            "latest_migration_tag": do.latest_migration_tag,
+                            "renamed_from": do.renamed_from,
+                            "renamed_to": do.renamed_to,
+                        },
+                    )
+                    batch.add_relationship("HAS_DURABLE_OBJECT", wc_id, do.id)
+                    if do.class_node_id:
+                        batch.add_relationship("IMPLEMENTED_BY", do.id, do.class_node_id)
+                    for bid in do.binding_ids:
+                        batch.add_relationship("BINDS_DURABLE_OBJECT", bid, do.id)
+                    durable_objects_total += 1
+
+                for mig in do_bundle.migrations:
+                    batch.add_node(
+                        "DurableObjectMigration",
+                        {
+                            "id": mig.id,
+                            "tag": mig.tag,
+                            "order": mig.order,
+                            "scope": mig.scope,
+                            "config_file_path": mig.config_file_path,
+                            "env": mig.env,
+                            "new_classes": mig.new_classes,
+                            "new_sqlite_classes": mig.new_sqlite_classes,
+                            "renamed_classes": mig.renamed_classes,
+                            "deleted_classes": mig.deleted_classes,
+                            "transferred_classes": mig.transferred_classes,
+                        },
+                    )
+                    batch.add_relationship("HAS_DO_MIGRATION", wc_id, mig.id)
+                    do_migrations_total += 1
+
         counts = batch.flush()
 
         # Promote cross-file Worker handler functions to entry points in one batched update.
@@ -287,6 +345,8 @@ class WranglerExtractor:
             entry_points_found=entry_points_total,
             secrets_found=secrets_total,
             secret_uses_created=secret_uses_total,
+            durable_objects_found=durable_objects_total,
+            do_migrations_found=do_migrations_total,
             nodes_created=counts["nodes_created"],
             relationships_created=counts["relationships_created"],
         )

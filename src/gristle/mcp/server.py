@@ -1801,6 +1801,34 @@ async def gristle_worker_secrets(
 
 
 @mcp.tool()
+async def gristle_durable_objects(
+    scope: str | None = None,
+    class_name: str | None = None,
+    repo_id: str | None = None,
+) -> dict:
+    """Audit Cloudflare Durable Object classes against wrangler ``[[migrations]]`` and ``main`` exports.
+
+    Reconciles concrete Durable Object classes in production code, named exports from each
+    Worker's ``main`` entrypoint, ``[durable_objects]`` bindings (distinguishing local classes
+    from external ``script_name`` bindings), and ordered ``[[migrations]]`` entries
+    (``new_classes``, ``new_sqlite_classes``, ``renamed_classes``, ``deleted_classes``,
+    ``transferred_classes``). Reports ``unmigrated_classes``, ``missing_classes``,
+    ``not_exported_from_main``, ``deleted_still_referenced``, ``renamed_still_referenced``,
+    ``unbound_classes``, and ``migration_issues``.
+
+    Args:
+        scope: Optional folder scope filter (e.g. ".", "apps/worker").
+        class_name: Optional Durable Object class name filter (e.g. "TaskRoom").
+        repo_id: Repository identifier (optional, uses most recent if omitted).
+    """
+    engine = _resolve_engine(repo_id)
+    if engine is None:
+        return {"error": "No repository ingested. Call gristle_ingest first."}
+
+    return engine.get_durable_objects(scope=scope, class_name=class_name)
+
+
+@mcp.tool()
 async def gristle_subgraph(
     view: Literal["call_hierarchy", "blast_radius", "request_trace", "component_tree"],
     center: str | None = None,

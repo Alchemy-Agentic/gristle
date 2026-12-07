@@ -452,6 +452,67 @@ def check_worker_secrets(graph: GraphClient, entry: dict[str, Any]) -> list[Chec
     return [compare("worker secrets", "repository", expected, got, entry.get("known_gap"))]
 
 
+def check_durable_objects(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject)`` facts."""
+    rows = _rows(
+        graph,
+        "MATCH (w:WorkerConfig)-[:HAS_DURABLE_OBJECT]->(d:DurableObject) "
+        "RETURN d.scope AS scope, d.class_name AS class_name, "
+        "coalesce(d.is_external, false) AS is_external, "
+        "coalesce(d.binding_names, []) AS bindings, "
+        "coalesce(d.in_code, false) AS in_code, "
+        "coalesce(d.exported_from_main, false) AS exported_from_main, "
+        "coalesce(d.extends_durable_object, false) AS extends_durable_object, "
+        "coalesce(d.migration_status, 'unmigrated') AS migration_status, "
+        "coalesce(d.storage_backend, '') AS storage_backend, "
+        "coalesce(d.renamed_from, '') AS renamed_from, "
+        "coalesce(d.renamed_to, '') AS renamed_to",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        bindings = ",".join(sorted(item.get("bindings") or [])) or "-"
+        return (
+            f"{item['scope']}:{item['class_name']} "
+            f"ext={bool(item.get('is_external'))} bindings=[{bindings}] "
+            f"code={bool(item.get('in_code'))} main={bool(item.get('exported_from_main'))} "
+            f"do_base={bool(item.get('extends_durable_object'))} "
+            f"status={item.get('migration_status') or 'unmigrated'} "
+            f"storage={item.get('storage_backend') or '-'} "
+            f"from={item.get('renamed_from') or '-'} to={item.get('renamed_to') or '-'}"
+        )
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("durable objects", "repository", expected, got, entry.get("known_gap"))]
+
+
+def check_do_migrations(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(WorkerConfig)-[:HAS_DO_MIGRATION]->(DurableObjectMigration)`` facts."""
+    rows = _rows(
+        graph,
+        "MATCH (w:WorkerConfig)-[:HAS_DO_MIGRATION]->(m:DurableObjectMigration) "
+        "RETURN m.scope AS scope, coalesce(m.order, 0) AS order, coalesce(m.tag, '') AS tag, "
+        "coalesce(m.new_classes, []) AS new_classes, "
+        "coalesce(m.new_sqlite_classes, []) AS new_sqlite_classes, "
+        "coalesce(m.renamed_classes, []) AS renamed_classes, "
+        "coalesce(m.deleted_classes, []) AS deleted_classes",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        nc = ",".join(sorted(item.get("new_classes") or [])) or "-"
+        nsc = ",".join(sorted(item.get("new_sqlite_classes") or [])) or "-"
+        rc = ",".join(sorted(item.get("renamed_classes") or [])) or "-"
+        dc = ",".join(sorted(item.get("deleted_classes") or [])) or "-"
+        return (
+            f"{item['scope']} #{int(item.get('order', 0))}:{item.get('tag') or '-'} "
+            f"new=[{nc}] sqlite=[{nsc}] renamed=[{rc}] deleted=[{dc}]"
+        )
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("do migrations", "repository", expected, got, entry.get("known_gap"))]
+
+
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
     "callers": check_callers,
     "routes": check_routes,
@@ -471,6 +532,8 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "binding_audit": check_binding_audit,
     "worker_entry_points": check_worker_entry_points,
     "worker_secrets": check_worker_secrets,
+    "durable_objects": check_durable_objects,
+    "do_migrations": check_do_migrations,
 }
 
 

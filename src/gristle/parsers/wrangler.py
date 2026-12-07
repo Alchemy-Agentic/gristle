@@ -24,7 +24,7 @@ import re
 import tomllib
 from typing import Any
 
-from gristle.models import ParsedBinding, ParsedWorkerConfig
+from gristle.models import ParsedBinding, ParsedDOMigration, ParsedWorkerConfig
 from gristle.parsers.platforms import normalize_path, normalize_scope, strip_jsonc_comments
 from gristle.parsers.security import _NOT_A_SECRET_RE, _SECRET_PATTERNS, _SECRET_SKIP_RE
 
@@ -180,6 +180,69 @@ def _collect_crons_from_table(table: dict[str, Any], crons: set[str]) -> None:
         for item in raw_crons:
             if isinstance(item, str) and item.strip():
                 crons.add(item.strip())
+
+
+def _str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
+def _collect_migrations_from_table(
+    table: dict[str, Any],
+    *,
+    env: str,
+    migrations: list[ParsedDOMigration],
+) -> None:
+    """Extract ordered Durable Object ``[[migrations]]`` entries from one wrangler table."""
+    raw = table.get("migrations")
+    if not isinstance(raw, list):
+        return
+    order = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        order += 1
+        tag = _str_field(item, "tag")
+        new_classes = _str_list(item.get("new_classes"))
+        new_sqlite_classes = _str_list(item.get("new_sqlite_classes"))
+        deleted_classes = _str_list(item.get("deleted_classes"))
+
+        renamed: list[tuple[str, str]] = []
+        raw_renamed = item.get("renamed_classes")
+        if isinstance(raw_renamed, list):
+            for entry in raw_renamed:
+                if not isinstance(entry, dict):
+                    continue
+                src_cls = _str_field(entry, "from")
+                dst_cls = _str_field(entry, "to")
+                if src_cls and dst_cls:
+                    renamed.append((src_cls, dst_cls))
+
+        transferred: list[tuple[str, str, str]] = []
+        raw_transferred = item.get("transferred_classes")
+        if isinstance(raw_transferred, list):
+            for entry in raw_transferred:
+                if not isinstance(entry, dict):
+                    continue
+                from_script = _str_field(entry, "from_script")
+                src_cls = _str_field(entry, "from")
+                dst_cls = _str_field(entry, "to")
+                if src_cls and dst_cls:
+                    transferred.append((from_script, src_cls, dst_cls))
+
+        migrations.append(
+            ParsedDOMigration(
+                tag=tag,
+                order=order,
+                env=env,
+                new_classes=new_classes,
+                new_sqlite_classes=new_sqlite_classes,
+                renamed_classes=renamed,
+                deleted_classes=deleted_classes,
+                transferred_classes=transferred,
+            )
+        )
 
 
 def _collect_bindings_from_table(
@@ -388,9 +451,11 @@ def parse_wrangler_config(
     queue_consumers: set[str] = set()
     var_names: set[str] = set()
     bindings: list[ParsedBinding] = []
+    migrations: list[ParsedDOMigration] = []
 
     _collect_routes_from_table(data, routes, custom_domains)
     _collect_crons_from_table(data, crons)
+    _collect_migrations_from_table(data, env="", migrations=migrations)
     _collect_bindings_from_table(
         data,
         scope=scope,
@@ -414,6 +479,7 @@ def parse_wrangler_config(
             environments.append(env_name)
             _collect_routes_from_table(env_table, routes, custom_domains)
             _collect_crons_from_table(env_table, crons)
+            _collect_migrations_from_table(env_table, env=env_name, migrations=migrations)
             _collect_bindings_from_table(
                 env_table,
                 scope=scope,
@@ -450,4 +516,5 @@ def parse_wrangler_config(
         has_committed_dev_vars=has_committed_dev_vars,
         parse_error=False,
         bindings=sorted_bindings,
+        migrations=migrations,
     )

@@ -3972,7 +3972,8 @@ class QueryEngine:
                    coalesce(w.parse_error, false) AS parse_error,
                    coalesce(w.has_env_interface, false) AS has_env_interface,
                    coalesce(w.env_interface_files, []) AS env_interface_files,
-                   coalesce(w.dev_vars_template_files, []) AS dev_vars_template_files
+                   coalesce(w.dev_vars_template_files, []) AS dev_vars_template_files,
+                   coalesce(w.migration_tags, []) AS migration_tags
             ORDER BY w.scope, w.file_path
             """,
             params or None,
@@ -4573,6 +4574,139 @@ class QueryEngine:
             "plaintext_in_wrangler_vars": plaintext_in_wrangler_vars,
             "declaration_drift": declaration_drift,
             "committed_dev_vars_scopes": committed_dev_vars_scopes,
+        }
+
+    def get_durable_objects(
+        self,
+        scope: str | None = None,
+        class_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Audit Cloudflare Durable Object classes against wrangler ``[[migrations]]`` and ``main`` exports.
+
+        Returns every reconciled ``DurableObject`` class, the ordered ``[[migrations]]`` list,
+        and structured mismatch buckets:
+
+        - ``unmigrated_classes``: local DO classes (in code or bound) missing from ``[[migrations]]``.
+        - ``missing_classes``: active migrated or bound local DO classes missing from production code.
+        - ``not_exported_from_main``: local DO classes present in code but not exported from wrangler ``main``.
+        - ``deleted_still_referenced``: classes deleted in ``[[migrations]]`` that are still bound or present in code.
+        - ``renamed_still_referenced``: old class names renamed away in ``[[migrations]]`` still bound or in code.
+        - ``unbound_classes``: active, migrated, exported DO classes with no ``[durable_objects]`` binding.
+        - ``migration_issues``: invalid ``[[migrations]]`` sequence entries (duplicate/missing tags, bad renames/deletes).
+        """
+        from gristle.parsers.worker_durable_objects import validate_do_migration_rows
+
+        do_clauses: list[str] = []
+        mig_clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if scope is not None:
+            do_clauses.append("d.scope = $scope")
+            mig_clauses.append("m.scope = $scope")
+            params["scope"] = scope
+        if class_name is not None:
+            do_clauses.append("d.class_name = $class_name")
+            params["class_name"] = class_name
+
+        do_where = f"WHERE {' AND '.join(do_clauses)}" if do_clauses else ""
+        mig_where = f"WHERE {' AND '.join(mig_clauses)}" if mig_clauses else ""
+        mig_params = {"scope": scope} if scope is not None else None
+
+        do_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:HAS_DURABLE_OBJECT]->(d:DurableObject)
+            {do_where}
+            RETURN d.scope AS scope,
+                   d.config_file_path AS config_file_path,
+                   coalesce(w.name, '') AS worker_name,
+                   d.class_name AS class_name,
+                   coalesce(d.is_external, false) AS is_external,
+                   coalesce(d.script_name, '') AS script_name,
+                   coalesce(d.binding_names, []) AS binding_names,
+                   coalesce(d.in_code, false) AS in_code,
+                   coalesce(d.class_file_path, '') AS class_file_path,
+                   coalesce(d.class_qualified_name, '') AS class_qualified_name,
+                   coalesce(d.exported_from_main, false) AS exported_from_main,
+                   coalesce(d.extends_durable_object, false) AS extends_durable_object,
+                   coalesce(d.migration_status, 'unmigrated') AS migration_status,
+                   coalesce(d.storage_backend, '') AS storage_backend,
+                   coalesce(d.introduced_tag, '') AS introduced_tag,
+                   coalesce(d.latest_migration_tag, '') AS latest_migration_tag,
+                   coalesce(d.renamed_from, '') AS renamed_from,
+                   coalesce(d.renamed_to, '') AS renamed_to
+            ORDER BY d.scope, d.config_file_path, d.is_external, d.class_name
+            """,
+            params or None,
+        ).records
+
+        mig_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:HAS_DO_MIGRATION]->(m:DurableObjectMigration)
+            {mig_where}
+            RETURN m.scope AS scope,
+                   m.config_file_path AS config_file_path,
+                   coalesce(w.name, '') AS worker_name,
+                   coalesce(m.env, '') AS env,
+                   coalesce(m.order, 0) AS order,
+                   coalesce(m.tag, '') AS tag,
+                   coalesce(m.new_classes, []) AS new_classes,
+                   coalesce(m.new_sqlite_classes, []) AS new_sqlite_classes,
+                   coalesce(m.renamed_classes, []) AS renamed_classes,
+                   coalesce(m.deleted_classes, []) AS deleted_classes,
+                   coalesce(m.transferred_classes, []) AS transferred_classes
+            ORDER BY m.scope, m.config_file_path, m.env, m.order
+            """,
+            mig_params,
+        ).records
+
+        unmigrated_classes: list[dict[str, Any]] = []
+        missing_classes: list[dict[str, Any]] = []
+        not_exported_from_main: list[dict[str, Any]] = []
+        deleted_still_referenced: list[dict[str, Any]] = []
+        renamed_still_referenced: list[dict[str, Any]] = []
+        unbound_classes: list[dict[str, Any]] = []
+
+        for row in do_rows:
+            if row.get("is_external"):
+                continue
+            status = row["migration_status"]
+            in_code = bool(row.get("in_code"))
+            exported = bool(row.get("exported_from_main"))
+            has_binding = bool(row.get("binding_names"))
+
+            if status == "unmigrated":
+                unmigrated_classes.append(row)
+                if not in_code:
+                    missing_classes.append(row)
+                elif not exported:
+                    not_exported_from_main.append(row)
+            elif status == "migrated":
+                if not in_code:
+                    missing_classes.append(row)
+                elif not exported:
+                    not_exported_from_main.append(row)
+                elif not has_binding:
+                    unbound_classes.append(row)
+            elif status == "deleted" and (has_binding or in_code):
+                deleted_still_referenced.append(row)
+            elif status == "renamed" and (has_binding or in_code):
+                renamed_still_referenced.append(row)
+
+        migration_issues = validate_do_migration_rows(mig_rows)
+        if class_name is not None:
+            migration_issues = [i for i in migration_issues if i.get("class_name") in ("", class_name)]
+
+        return {
+            "total": len(do_rows),
+            "total_migrations": len(mig_rows),
+            "durable_objects": do_rows,
+            "migrations": mig_rows,
+            "unmigrated_classes": unmigrated_classes,
+            "missing_classes": missing_classes,
+            "not_exported_from_main": not_exported_from_main,
+            "deleted_still_referenced": deleted_still_referenced,
+            "renamed_still_referenced": renamed_still_referenced,
+            "unbound_classes": unbound_classes,
+            "migration_issues": migration_issues,
         }
 
     # ------------------------------------------------------------------

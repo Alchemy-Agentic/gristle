@@ -20,6 +20,8 @@ async function purgeStaleCache(env: Env): Promise<void> {
   await env.CACHE.delete('stale');
 }
 
+export { PresenceRoom, TaskRoom } from './do/task-room.js';
+
 export default {
   fetch: app.fetch,
   async scheduled(_controller: ScheduledController, env: Env) {

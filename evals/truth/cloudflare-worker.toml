@@ -191,3 +191,23 @@ expected = [
     { scope = "apps/worker", name = "UNUSED_TEMPLATE_SECRET", in_env_interface = false, in_dev_vars_template = true, in_secrets_store = false, in_wrangler_vars = false, referenced_by_count = 0 },
     { scope = "apps/worker", name = "WEBHOOK_SECRET", in_env_interface = false, in_dev_vars_template = false, in_secrets_store = false, in_wrangler_vars = true, referenced_by_count = 0 },
 ]
+
+# ---------------------------------------------------------------- Durable Objects & [[migrations]]
+# Hand-verified from apps/worker/wrangler.toml (`[durable_objects]`, `[[migrations]]`),
+# apps/worker/src/index.ts (`export { PresenceRoom, TaskRoom }`), and apps/worker/src/do/*.ts.
+
+[do_migrations]
+expected = [
+    { scope = "apps/worker", order = 1, tag = "v1", new_classes = [], new_sqlite_classes = ["LegacyRoom", "RetiredRoom"], renamed_classes = [], deleted_classes = [] },
+    { scope = "apps/worker", order = 2, tag = "v2", new_classes = ["GhostRoom"], new_sqlite_classes = [], renamed_classes = ["LegacyRoom->TaskRoom"], deleted_classes = ["RetiredRoom"] },
+]
+
+[durable_objects]
+expected = [
+    { scope = "apps/worker", class_name = "DraftRoom", is_external = false, bindings = [], in_code = true, exported_from_main = false, extends_durable_object = true, migration_status = "unmigrated", storage_backend = "", renamed_from = "", renamed_to = "" },
+    { scope = "apps/worker", class_name = "GhostRoom", is_external = false, bindings = [], in_code = false, exported_from_main = false, extends_durable_object = false, migration_status = "migrated", storage_backend = "kv", renamed_from = "", renamed_to = "" },
+    { scope = "apps/worker", class_name = "LegacyRoom", is_external = false, bindings = [], in_code = false, exported_from_main = false, extends_durable_object = false, migration_status = "renamed", storage_backend = "sqlite", renamed_from = "", renamed_to = "TaskRoom" },
+    { scope = "apps/worker", class_name = "PresenceRoom", is_external = false, bindings = [], in_code = true, exported_from_main = true, extends_durable_object = true, migration_status = "unmigrated", storage_backend = "", renamed_from = "", renamed_to = "" },
+    { scope = "apps/worker", class_name = "RetiredRoom", is_external = false, bindings = [], in_code = false, exported_from_main = false, extends_durable_object = false, migration_status = "deleted", storage_backend = "sqlite", renamed_from = "", renamed_to = "" },
+    { scope = "apps/worker", class_name = "TaskRoom", is_external = false, bindings = ["ROOMS"], in_code = true, exported_from_main = true, extends_durable_object = true, migration_status = "migrated", storage_backend = "sqlite", renamed_from = "LegacyRoom", renamed_to = "" },
+]
