@@ -4730,6 +4730,7 @@ class QueryEngine:
         operation: str | None = None,
         table: str | None = None,
         injectable: bool | None = None,
+        unresolved: bool | None = None,
         in_loop: bool | None = None,
         has_limit: bool | None = None,
     ) -> dict[str, Any]:
@@ -4737,12 +4738,16 @@ class QueryEngine:
 
         Supports filtering by ``scope``, ``binding_name``, ``operation`` (``select``,
         ``insert``, ``update``, ``delete``, ``other``), ``table`` (read or written),
-        ``injectable`` (whether a raw variable/parameter reaches the SQL text), ``in_loop``
+        ``injectable`` (whether a raw variable or unverified helper reaches the SQL text;
+        ``injectable=False`` excludes unresolved queries so unresolved SQL is never counted
+        as safe), ``unresolved`` (whether ``sql_resolved`` is ``False``), ``in_loop``
         (whether the query executes inside a loop in the same function), and ``has_limit``.
 
         Returns ``queries`` plus structured audit slices: ``injectable_queries``,
-        ``loop_queries``, ``unbounded_selects``, and ``bind_mismatches``.
+        ``unresolved_queries``, ``loop_queries``, ``unbounded_selects``, and ``bind_mismatches``.
         """
+        from gristle.parsers.d1_queries import is_aggregate_only_select
+
         clauses: list[str] = []
         params: dict[str, Any] = {}
         if scope is not None:
@@ -4757,6 +4762,12 @@ class QueryEngine:
         if injectable is not None:
             clauses.append("coalesce(q.is_injectable, false) = $injectable")
             params["injectable"] = bool(injectable)
+            if not injectable:
+                # Unresolved SQL is never counted as safe.
+                clauses.append("coalesce(q.sql_resolved, true) = true")
+        if unresolved is not None:
+            clauses.append("coalesce(q.sql_resolved, true) = $sql_resolved")
+            params["sql_resolved"] = not bool(unresolved)
         if in_loop is not None:
             clauses.append("coalesce(q.in_loop, false) = $in_loop")
             params["in_loop"] = bool(in_loop)
@@ -4784,6 +4795,7 @@ class QueryEngine:
                    coalesce(q.terminal_method, '') AS terminal_method,
                    coalesce(q.in_batch, false) AS in_batch,
                    coalesce(q.sql_text, '') AS sql_text,
+                   coalesce(q.sql_resolved, true) AS sql_resolved,
                    coalesce(q.operation, 'other') AS operation,
                    coalesce(q.tables_read, []) AS tables_read,
                    coalesce(q.tables_written, []) AS tables_written,
@@ -4805,6 +4817,7 @@ class QueryEngine:
         queries: list[dict[str, Any]] = []
         by_operation: dict[str, int] = {}
         injectable_queries: list[dict[str, Any]] = []
+        unresolved_queries: list[dict[str, Any]] = []
         loop_queries: list[dict[str, Any]] = []
         unbounded_selects: list[dict[str, Any]] = []
         bind_mismatches: list[dict[str, Any]] = []
@@ -4826,13 +4839,16 @@ class QueryEngine:
                 for i in range(len(kinds))
             ]
 
+            sql_resolved = bool(row.get("sql_resolved", True))
             interpolates = bool(row.get("interpolates"))
             has_bind = bool(row.get("has_bind"))
             bind_count = int(row.get("bind_count") or 0)
             placeholder_count = int(row.get("placeholder_count") or 0)
             bind_mismatch = (
-                not interpolates
+                sql_resolved
+                and not interpolates
                 and bind_count >= 0
+                and placeholder_count >= 0
                 and ((has_bind and bind_count != placeholder_count) or (not has_bind and placeholder_count > 0))
             )
 
@@ -4849,6 +4865,7 @@ class QueryEngine:
                 "terminal_method": row["terminal_method"],
                 "in_batch": bool(row.get("in_batch")),
                 "sql_text": row["sql_text"],
+                "sql_resolved": sql_resolved,
                 "operation": row["operation"],
                 "tables_read": reads,
                 "tables_written": writes,
@@ -4868,9 +4885,17 @@ class QueryEngine:
 
             if entry["is_injectable"]:
                 injectable_queries.append(entry)
+            if not sql_resolved:
+                unresolved_queries.append(entry)
             if entry["in_loop"]:
                 loop_queries.append(entry)
-            if op == "select" and not entry["has_limit"]:
+            if (
+                op == "select"
+                and sql_resolved
+                and not entry["has_limit"]
+                and entry["terminal_method"] != "first"
+                and not is_aggregate_only_select(entry["sql_text"])
+            ):
                 unbounded_selects.append(entry)
             if bind_mismatch:
                 bind_mismatches.append(entry)
@@ -4880,6 +4905,7 @@ class QueryEngine:
             "by_operation": by_operation,
             "queries": queries,
             "injectable_queries": injectable_queries,
+            "unresolved_queries": unresolved_queries,
             "loop_queries": loop_queries,
             "unbounded_selects": unbounded_selects,
             "bind_mismatches": bind_mismatches,

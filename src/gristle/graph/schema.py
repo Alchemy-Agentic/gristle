@@ -109,9 +109,9 @@ logger = logging.getLogger(__name__)
 # WorkerConfig gains migration_tags.
 # 21 = Cloudflare D1 SQL queries as facts: D1Query nodes ({id, scope, config_file_path,
 # file_path, line, caller_qualified_name, binding_name, method, terminal_method, in_batch,
-# sql_text, operation, tables_read, tables_written, interpolates, interpolation_kinds,
-# interpolation_exprs, is_injectable, has_bind, bind_count, placeholder_count, has_limit,
-# in_loop}) linked via (WorkerConfig)-[:HAS_D1_QUERY]->(D1Query),
+# sql_text, sql_resolved, operation, tables_read, tables_written, interpolates,
+# interpolation_kinds, interpolation_exprs, is_injectable, has_bind, bind_count,
+# placeholder_count, has_limit, in_loop}) linked via (WorkerConfig)-[:HAS_D1_QUERY]->(D1Query),
 # (Function|File)-[:EXECUTES_D1_QUERY]->(D1Query), and (D1Query)-[:RUNS_ON_BINDING]->(Binding).
 GRAPH_SCHEMA_VERSION = 21
 

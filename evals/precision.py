@@ -525,6 +525,7 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
         "coalesce(b.name, q.binding_name, '') AS binding, "
         "coalesce(q.method, 'prepare') AS method, "
         "coalesce(q.in_batch, false) AS in_batch, "
+        "coalesce(q.sql_resolved, true) AS sql_resolved, "
         "coalesce(q.operation, 'other') AS operation, "
         "coalesce(q.tables_read, []) AS tables_read, "
         "coalesce(q.tables_written, []) AS tables_written, "
@@ -545,6 +546,7 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
         return (
             f"{item['scope']} {item['caller']} -> {item.get('binding') or '-'} "
             f"{item.get('method', 'prepare')}(batch={bool(item.get('in_batch'))}) "
+            f"resolved={bool(item.get('sql_resolved', True))} "
             f"{item['operation']} read=[{reads}] write=[{writes}] "
             f"interp={bool(item.get('interpolates'))}[{ikinds}] "
             f"injectable={bool(item.get('is_injectable'))} "

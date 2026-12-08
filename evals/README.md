@@ -149,8 +149,8 @@ expected = [{ scope = "apps/worker", order = 1, tag = "v1", new_classes = [], ne
 [durable_objects]                      # exact (WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject) reconciliation
 expected = [{ scope = "apps/worker", class_name = "TaskRoom", is_external = false, bindings = ["ROOMS"], in_code = true, exported_from_main = true, extends_durable_object = true, migration_status = "migrated", storage_backend = "sqlite", renamed_from = "", renamed_to = "" }]
 
-[d1_queries]                           # exact D1Query facts with caller, binding, interpolation, bind, limit, and loop flags
-expected = [{ scope = "apps/worker", caller = "apps/worker/src/routes/tasks.ts::GET /:id", binding = "DB", method = "prepare", in_batch = false, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = false }]
+[d1_queries]                           # exact D1Query facts with caller, binding, sql_resolved, interpolation, bind, limit, and loop flags
+expected = [{ scope = "apps/worker", caller = "apps/worker/src/routes/tasks.ts::GET /:id", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = false }]
 ```
 
 A section name the harness does not know is an error, so a misspelling cannot pass by

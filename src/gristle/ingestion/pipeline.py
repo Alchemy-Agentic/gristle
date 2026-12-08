@@ -185,6 +185,8 @@ class IngestionPipeline:
         self._unlinked_middleware: list[tuple[str, str, str]] = []
         # PASSED_TO target IDs for is_callback batch update
         self._callback_target_ids: set[str] = set()
+        # Reconciled Wrangler configs cached for incremental D1Query updates
+        self._reconciled_worker_configs: list[Any] = []
 
     def _register_name(self, name: str, node_id: str) -> None:
         """Register a name in both exact and case-insensitive lookup maps."""
@@ -261,6 +263,7 @@ class IngestionPipeline:
         self._unlinked_routes.clear()
         self._unlinked_middleware.clear()
         self._callback_target_ids.clear()
+        self._reconciled_worker_configs.clear()
 
         # Walk and collect source files (include .prisma/.sql for schema extraction,
         # .css for design-token extraction)
@@ -489,11 +492,13 @@ class IngestionPipeline:
             with Timer() as wrangler_phase:
                 from gristle.ingestion.wrangler_extractor import WranglerExtractor
 
-                wrangler_result = WranglerExtractor(self.graph, repo_path).extract(
+                wrangler_extractor = WranglerExtractor(self.graph, repo_path)
+                wrangler_result = wrangler_extractor.extract(
                     parsed_files,
                     configs=wrangler_configs,
                     import_resolver=self._resolve_import_to_file_id,
                 )
+                self._reconciled_worker_configs = wrangler_extractor.last_reconciled_configs
                 result.worker_configs_found = wrangler_result.worker_configs_found
                 result.bindings_found = wrangler_result.bindings_found
                 result.binding_uses_found = wrangler_result.binding_uses_created
@@ -691,6 +696,9 @@ class IngestionPipeline:
         # Put back the edges other files hold into this file's entities.
         self._restore_incoming_edges(parsed, incoming, result)
 
+        # Re-extract and re-link D1Query nodes for this file (stale ones were deleted above).
+        self._refresh_d1_queries_for_file(repo_path, parsed, result)
+
         self._refresh_router_mounts()
 
         logger.info(
@@ -700,6 +708,27 @@ class IngestionPipeline:
             result.relationships_created,
         )
         return result
+
+    def _refresh_d1_queries_for_file(
+        self,
+        repo_path: str,
+        parsed: ParsedFile,
+        result: IngestionResult,
+    ) -> None:
+        """Re-extract and link ``D1Query`` nodes for one incrementally updated file."""
+        if parsed.is_test_file or not parsed.d1_queries:
+            return
+        try:
+            from gristle.ingestion.wrangler_extractor import WranglerExtractor
+
+            counts = WranglerExtractor(self.graph, repo_path).refresh_d1_queries_for_file(
+                parsed,
+                reconciled_configs=self._reconciled_worker_configs or None,
+            )
+            result.nodes_created += counts["nodes_created"]
+            result.relationships_created += counts["relationships_created"]
+        except Exception as e:
+            logger.warning("Failed to refresh D1 queries for %s: %s", parsed.path, e)
 
     def _refresh_router_mounts(self) -> None:
         """Re-resolve router mounts after an incremental update.
@@ -772,7 +801,9 @@ class IngestionPipeline:
         INHERITS_FROM, REFERENCES, GATES, ...), with their properties.
         """
         edges: list[dict[str, Any]] = []
-        targets = [(label, "file_path") for label in self._FILE_PATH_LABELS] + [("File", "path")]
+        # D1Query nodes and their WorkerConfig -> HAS_D1_QUERY edges are rebuilt fresh
+        # by `_refresh_d1_queries_for_file`, so skip capturing stale incoming edges to them.
+        targets = [(label, "file_path") for label in self._FILE_PATH_LABELS if label != "D1Query"] + [("File", "path")]
         for label, key in targets:
             found = self.graph.execute(
                 f"MATCH (s)-[r]->(t:{label}) WHERE t.{key} = $fp "
@@ -4038,6 +4069,7 @@ class IngestionPipeline:
         "Import",
         "DocumentSection",
         "Model",
+        "D1Query",
     )
 
     def _delete_file_nodes(self, file_path: str) -> None:

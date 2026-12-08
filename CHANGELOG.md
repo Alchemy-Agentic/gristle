@@ -28,14 +28,18 @@ wrangler `main` including `scheduled`, `queue`, `email`, and `tail` handlers; 19
   production JS/TS ASTs (including `env.<BINDING>`, `c.env.<BINDING>`, `context.env`, `this.env`,
   destructured bindings, local aliases like `const db = env.DB`, and `D1Database`-typed receivers,
   excluding test files and non-D1 bindings). Each `D1Query` records normalized `sql_text` (with
-  dynamic interpolations marked `${0}`, `${1}`, ...), per-part `interpolation_kinds`
-  (`identifier_helper`, `fixed_column_list`, `constant`, `raw_variable`), `is_injectable` (`true`
-  only when a raw variable or parameter reaches SQL text — safe identifier helpers like
-  `quoteIdent(table)`, fixed column lists, `?` placeholder builders, and allowlist lookups do not
-  count as injectable), `.bind()` counts against `?` placeholders (including `.bind(...spread)`),
-  `operation`, `tables_read` / `tables_written` (`"unknown"` when table names are interpolated),
-  `has_limit`, `in_batch`, and `in_loop`. Exposed via `QueryEngine.get_d1_queries()`, MCP tool
-  `gristle_d1_queries`, and the `[d1_queries]` precision check.
+  dynamic interpolations marked `${0}`, `${1}`, ...), `sql_resolved` (`false` when SQL cannot be
+  statically resolved, such as parameter SQL or opaque external builders — unresolved queries are
+  never counted as safe), per-part `interpolation_kinds` (`identifier_helper`, `fixed_column_list`,
+  `constant`, `unverified_helper`, `raw_variable`), `is_injectable` (`true` when a `raw_variable`
+  or `unverified_helper` reaches SQL text — local helpers are proven ONLY from their AST body,
+  never by name; imported and member helpers are marked `unverified_helper`), `.bind()` counts
+  against distinct `?NNN` plus bare `?` placeholders (including `.bind(...spread)`), `operation`,
+  `tables_read` / `tables_written` (`"unknown"` when table names are interpolated), `has_limit`,
+  `in_batch`, and `in_loop`. Incremental `update_file` purges stale `D1Query` nodes and
+  re-extracts/re-links updated queries. Exposed via `QueryEngine.get_d1_queries()` (with
+  `unresolved` filter, `unresolved_queries`, and `unbounded_selects` excluding `.first()` and
+  aggregate-only `SELECT`s), MCP tool `gristle_d1_queries`, and the `[d1_queries]` precision check.
 - **Cloudflare Durable Object classes against `[[migrations]]` (`(WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject)`, `(WorkerConfig)-[:HAS_DO_MIGRATION]->(DurableObjectMigration)`, `(DurableObject)-[:IMPLEMENTED_BY]->(Class)`, `(Binding)-[:BINDS_DURABLE_OBJECT]->(DurableObject)`).**
   Gristle now parses ordered `[[migrations]]` entries (`new_classes`, `new_sqlite_classes`,
   `renamed_classes`, `deleted_classes`, `transferred_classes`) from `wrangler.toml`/`.json`/`.jsonc`,

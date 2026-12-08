@@ -745,6 +745,7 @@ class ParsedD1Query:
     terminal_method: str = ""  # all | first | run | raw | batch | exec | ""
     in_batch: bool = False
     sql_text: str = ""  # SQL text with dynamic interpolations replaced by ${0}, ${1}, ...
+    sql_resolved: bool = True  # False when SQL text could not be statically resolved (never counted as safe)
     operation: str = "other"  # select | insert | update | delete | other
     tables_read: list[str] = field(default_factory=list)
     tables_written: list[str] = field(default_factory=list)

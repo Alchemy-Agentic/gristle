@@ -1838,6 +1838,7 @@ async def gristle_d1_queries(
     operation: str | None = None,
     table: str | None = None,
     injectable: bool | None = None,
+    unresolved: bool | None = None,
     in_loop: bool | None = None,
     has_limit: bool | None = None,
     repo_id: str | None = None,
@@ -1847,17 +1848,22 @@ async def gristle_d1_queries(
     Reports each D1 ``.prepare()`` / ``.exec()`` / ``.batch()`` query (including through
     destructured bindings, local aliases like ``const db = env.DB``, and ``D1Database``-typed
     parameters) with its normalized ``sql_text`` (interpolations marked ``${0}``, ``${1}``, ...),
+    ``sql_resolved`` (``false`` when SQL cannot be statically resolved — never counted as safe),
     per-interpolation classification (``identifier_helper``, ``fixed_column_list``, ``constant``,
-    ``raw_variable``), ``is_injectable`` (true ONLY when a raw variable/parameter reaches the SQL
-    text), ``.bind()`` count against ``?`` placeholders, ``operation``, ``tables_read`` /
-    ``tables_written`` (``unknown`` when interpolated), ``has_limit``, and ``in_loop``.
+    ``unverified_helper``, ``raw_variable``), ``is_injectable`` (true when a raw variable or
+    unverified helper reaches the SQL text), ``.bind()`` count against ``?``/``?NNN``
+    placeholders, ``operation``, ``tables_read`` / ``tables_written`` (``unknown`` when
+    interpolated), ``has_limit``, and ``in_loop``.
 
     Args:
         scope: Optional folder scope filter (e.g. ".", "apps/worker").
         binding_name: Optional D1 binding name filter (e.g. "DB").
         operation: Optional SQL operation filter ("select", "insert", "update", "delete", "other").
         table: Optional table name filter (matches either ``tables_read`` or ``tables_written``).
-        injectable: Optional boolean filter for queries with raw-variable interpolation.
+        injectable: Optional boolean filter for queries with raw-variable or unverified-helper
+            interpolation (``False`` returns only resolved safe queries).
+        unresolved: Optional boolean filter for queries whose SQL text could not be resolved
+            (``True`` returns ``sql_resolved = false`` queries).
         in_loop: Optional boolean filter for queries executing inside a loop.
         has_limit: Optional boolean filter for queries carrying a SQL ``LIMIT`` clause.
         repo_id: Repository identifier (optional, uses most recent if omitted).
@@ -1872,6 +1878,7 @@ async def gristle_d1_queries(
         operation=operation,
         table=table,
         injectable=injectable,
+        unresolved=unresolved,
         in_loop=in_loop,
         has_limit=has_limit,
     )

@@ -5,14 +5,19 @@ Extracts D1 queries from production JS/TS ASTs (``env.<BINDING>.prepare(...)``,
 destructured bindings, local aliases such as ``const db = env.DB``, and ``D1Database``-typed
 parameters/fields). Never runs on test files.
 
-Precision is the primary goal:
+Soundness and precision principles:
+- Anything the extractor cannot prove safe is ``unverified_helper`` or ``sql_resolved = False``
+  and is NEVER counted as safe.
 - Interpolated expressions are replaced with indexed placeholders (``${0}``, ``${1}``, ...)
   in ``sql_text`` and classified individually as ``identifier_helper``, ``fixed_column_list``,
-  ``constant``, or ``raw_variable``.
-- ``is_injectable`` is ``True`` ONLY when at least one interpolated part is ``raw_variable``.
-- Safe identifier helpers (``quoteIdent(table)`` or local regex/allowlist/quote helpers),
-  fixed column lists, ``?`` placeholder builders, safe ``WHERE``/``SET`` clause builders,
-  and static constants/allowlist map lookups are NEVER marked injectable.
+  ``constant``, ``unverified_helper``, or ``raw_variable``.
+- Local helpers are classified ONLY from their AST body (never by function name). Imported or
+  member helpers receive ``unverified_helper`` and set ``is_injectable = True``.
+- ``is_injectable`` is ``True`` when any interpolated part is ``raw_variable`` or
+  ``unverified_helper``.
+- ``sql_resolved`` is ``False`` when the SQL text cannot be statically resolved (e.g., a
+  function parameter ``sql`` or an opaque imported builder call). Unresolved queries are never
+  counted as safe and are surfaced via the ``unresolved`` filter and ``unresolved_queries``.
 """
 
 from __future__ import annotations
@@ -26,6 +31,8 @@ from gristle.parsers.binding_uses import resolve_worker_scope
 from gristle.parsers.platforms import normalize_path
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tree_sitter import Node
 
     from gristle.models import ParsedClass, ParsedFile, ParsedFunction
@@ -73,22 +80,57 @@ _ARRAY_LOOP_METHODS: frozenset[str] = frozenset(
 _NON_WORKER_ENV_OWNERS: frozenset[str] = frozenset({"process", "Deno", "Bun"})
 _D1_TERMINAL_METHODS: frozenset[str] = frozenset({"all", "first", "run", "raw"})
 
-# Identifier quoting / validation helper function names.
-_IDENT_HELPER_NAME_RE = re.compile(
-    r"^(?:"
-    r"(?:quote|escape|safe|validate|assert(?:Valid)?|sanitize|format|check)(?:Sql)?(?:Ident(?:ifier)?|Col(?:umn)?s?|Table(?:Name)?|Order(?:By)?|Sort(?:Column|Dir(?:ection)?)?|Field(?:Name)?)"
-    r"|sqlIdent|ident"
-    r")$",
-    re.IGNORECASE,
+# Interpolation kinds that mark a resolved query injectable (never safe).
+_UNSAFE_INTERP_KINDS: frozenset[str] = frozenset({"raw_variable", "unverified_helper"})
+
+# Read-only collection methods that do NOT mutate an array/Set/Map.
+# Note: `.concat()` is intentionally excluded — any `.concat()` on a tracked array makes it raw.
+_SAFE_READONLY_COLLECTION_METHODS: frozenset[str] = frozenset(
+    {
+        "join",
+        "map",
+        "filter",
+        "includes",
+        "has",
+        "get",
+        "indexOf",
+        "lastIndexOf",
+        "some",
+        "every",
+        "find",
+        "findIndex",
+        "slice",
+        "flatMap",
+        "reduce",
+        "reduceRight",
+        "forEach",
+        "entries",
+        "keys",
+        "values",
+        "at",
+    }
 )
 
-# Placeholder-only helper function names (`placeholders(n)`, `makePlaceholders(ids)`).
-_PLACEHOLDER_HELPER_NAME_RE = re.compile(
-    r"^(?:make|build|create|sql|in|bind)?Placeholders?$",
-    re.IGNORECASE,
+# Built-in functions that inspect a collection without mutating it.
+_SAFE_READONLY_CALLEES: frozenset[str] = frozenset(
+    {
+        "Array.isArray",
+        "Array.from",
+        "Object.keys",
+        "Object.values",
+        "Object.entries",
+        "Object.freeze",
+        "Object.hasOwn",
+        "console.log",
+        "console.debug",
+        "console.info",
+        "console.warn",
+        "console.error",
+    }
 )
 
-# Constant names / shapes indicating a fixed SQL column/clause list.
+# Constant names / shapes indicating a fixed SQL column/clause list (only applied to
+# ALREADY-PROVEN scalar string literals — never used to mark dynamic expressions safe).
 _COL_LIST_NAME_RE = re.compile(
     r"(?:^|_)(?:COLS?|COLUMNS?|FIELDS?|SELECT(?:_COLS)?|CLAUSES?|CONDITIONS?|FILTERS?|SET(?:S|_CLAUSE)?|WHERE(?:_CLAUSE)?|ORDER(?:_BY)?|SORT|PLACEHOLDERS?)(?:$|_)",
     re.IGNORECASE,
@@ -98,6 +140,22 @@ _COMMA_IDENT_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 _PURE_PLACEHOLDERS_RE = re.compile(r"^\s*\?(?:\s*,\s*\?)*\s*$")
+
+# SQLite aggregate functions (for excluding aggregate-only SELECTs from `unbounded_selects`).
+_SQLITE_AGG_NAMES: frozenset[str] = frozenset(
+    {
+        "count",
+        "sum",
+        "avg",
+        "min",
+        "max",
+        "total",
+        "group_concat",
+        "json_group_array",
+        "json_group_object",
+    }
+)
+_AGG_WRAPPER_NAMES: frozenset[str] = frozenset({"coalesce", "ifnull", "cast"})
 
 # SQL keywords that can never be physical table names.
 _SQL_KEYWORDS: frozenset[str] = frozenset(
@@ -154,6 +212,7 @@ _SQL_KEYWORDS: frozenset[str] = frozenset(
 
 _MAX_SQL_LEN = 1000
 _MAX_EXPR_LEN = 120
+_MAX_INDIRECTION_DEPTH = 6
 
 
 @dataclass(slots=True)
@@ -173,6 +232,7 @@ class ReconciledD1Query:
     terminal_method: str  # all | first | run | raw | batch | exec | ""
     in_batch: bool
     sql_text: str
+    sql_resolved: bool
     operation: str  # select | insert | update | delete | other
     tables_read: list[str]
     tables_written: list[str]
@@ -196,7 +256,7 @@ class ReconciledWorkerD1Queries:
 
 
 # ------------------------------------------------------------------
-# SQL analysis (operation, tables read/written, `?` count, LIMIT)
+# SQL analysis (operation, tables read/written, `?`/`?NNN` count, LIMIT, aggregates)
 # ------------------------------------------------------------------
 
 
@@ -324,6 +384,17 @@ def _clean_table_token(raw: str) -> str | None:
     return tok
 
 
+_NUMBERED_PH_RE = re.compile(r"\?(\d+)")
+_BARE_PH_RE = re.compile(r"\?(?!\d)")
+
+
+def _count_sql_placeholders(masked: str) -> int:
+    """Count distinct SQLite numbered ``?NNN`` placeholders plus bare ``?`` placeholders."""
+    numbered = {int(m.group(1)) for m in _NUMBERED_PH_RE.finditer(masked)}
+    bare = len(_BARE_PH_RE.findall(masked))
+    return len(numbered) + bare
+
+
 _TABLE_TOKEN_PAT = r"""(?:\$\{\d+\}|["`\[]?[A-Za-z_][\w.]*["`\]]?)"""
 _INSERT_RE = re.compile(
     rf"\b(?:INSERT(?:\s+OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK))?|REPLACE)\s+INTO\s+({_TABLE_TOKEN_PAT})",
@@ -356,7 +427,7 @@ def analyze_d1_sql(sql_text: str) -> tuple[str, list[str], list[str], int, bool]
         return "other", [], [], 0, False
 
     masked = _mask_sql_strings_and_comments(sql_text)
-    placeholder_count = masked.count("?")
+    placeholder_count = _count_sql_placeholders(masked)
     has_limit = bool(_LIMIT_RE.search(masked))
 
     main_sql, cte_names = _strip_ctes_and_extract_names(masked)
@@ -416,6 +487,132 @@ def analyze_d1_sql(sql_text: str) -> tuple[str, list[str], list[str], int, bool]
     return operation, sorted(reads), sorted(writes), placeholder_count, has_limit
 
 
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split *text* on single-character *sep* outside parentheses."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _find_top_level_keyword(sql: str, keyword: str) -> int:
+    """Return start index of top-level (paren depth 0) word *keyword* in *sql*, or ``-1``."""
+    kw_len = len(keyword)
+    lower = sql.lower()
+    target = keyword.lower()
+    depth = 0
+    n = len(sql)
+    for i, ch in enumerate(sql):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and lower.startswith(target, i):
+            before_ok = i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")
+            after_idx = i + kw_len
+            after_ok = after_idx >= n or not (sql[after_idx].isalnum() or sql[after_idx] == "_")
+            if before_ok and after_ok:
+                return i
+    return -1
+
+
+def _strip_select_item_alias(expr: str) -> str:
+    """Remove a trailing ``AS alias`` or bare identifier alias after a closing ``)``."""
+    s = expr.strip()
+    # Strip trailing `AS <ident>` at top-level paren depth 0
+    depth = 0
+    last_close = -1
+    for i, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                last_close = i
+    if last_close >= 0:
+        tail = s[last_close + 1 :].strip()
+        if tail and re.match(r"""^(?:AS\s+)?["`\[]?[A-Za-z_]\w*["`\]]?$""", tail, re.IGNORECASE):
+            return s[: last_close + 1].strip()
+    return s
+
+
+def _is_aggregate_expr(expr: str) -> bool:
+    """True when *expr* (already masked) is a non-window SQLite aggregate call (optionally wrapped
+    in ``COALESCE`` / ``IFNULL`` / ``CAST``)."""
+    s = _strip_select_item_alias(expr)
+    if not s or re.search(r"\bOVER\s*\(", s, re.IGNORECASE):
+        return False
+    m = re.match(r"^([A-Za-z_]\w*)\s*\((.*)\)$", s, re.DOTALL)
+    if not m:
+        return False
+    fname = m.group(1).lower()
+    inner = m.group(2).strip()
+    if fname in _SQLITE_AGG_NAMES:
+        return True
+    if fname == "cast":
+        as_idx = _find_top_level_keyword(inner, "as")
+        if as_idx > 0:
+            return _is_aggregate_expr(inner[:as_idx])
+        return False
+    if fname in _AGG_WRAPPER_NAMES:
+        args = _split_top_level(inner, ",")
+        if not args:
+            return False
+        has_agg = False
+        for a in args:
+            at = a.strip()
+            if _is_aggregate_expr(at):
+                has_agg = True
+            elif re.match(r"""^(?:-?\d+(?:\.\d+)?|'[^']*'|NULL|\?|\?\d+)$""", at, re.IGNORECASE):
+                continue
+            else:
+                return False
+        return has_agg
+    return False
+
+
+def is_aggregate_only_select(sql_text: str) -> bool:
+    """True when *sql_text* is a single-row aggregate-only ``SELECT`` (e.g. ``SELECT count(*) FROM tasks``)
+    without ``GROUP BY``, set operations (``UNION``/``INTERSECT``/``EXCEPT``), or window functions."""
+    if not sql_text.strip():
+        return False
+    masked = _mask_sql_strings_and_comments(sql_text)
+    # Multi-branch merged SQL separated by `;` -> aggregate-only only if EVERY branch is!
+    if ";" in masked:
+        branches = [b.strip() for b in masked.split(";") if b.strip()]
+        return bool(branches) and all(is_aggregate_only_select(b) for b in branches)
+
+    main_sql, _ = _strip_ctes_and_extract_names(masked)
+    sel_m = re.match(r"^\s*SELECT\b(?:\s+(?:DISTINCT|ALL)\b)?", main_sql, re.IGNORECASE)
+    if not sel_m:
+        return False
+    rest = main_sql[sel_m.end() :]
+
+    # Set operations or GROUP BY can produce multiple rows.
+    for kw in ("union", "intersect", "except"):
+        if _find_top_level_keyword(rest, kw) >= 0:
+            return False
+    group_idx = _find_top_level_keyword(rest, "group")
+    if group_idx >= 0 and re.match(r"^group\s+by\b", rest[group_idx:], re.IGNORECASE):
+        return False
+
+    from_idx = _find_top_level_keyword(rest, "from")
+    select_list = rest[:from_idx] if from_idx >= 0 else rest
+    items = [it.strip() for it in _split_top_level(select_list, ",") if it.strip()]
+    if not items:
+        return False
+    return all(_is_aggregate_expr(item) for item in items)
+
+
 # ------------------------------------------------------------------
 # AST helpers for JS/TS D1 query extraction
 # ------------------------------------------------------------------
@@ -440,21 +637,48 @@ def _strip_wrappers(node: Node | None) -> Node | None:
     return cur
 
 
+def _unescape_js_string(raw: str) -> str:
+    """Decode common JS backslash escapes inside string/template fragments."""
+    if "\\" not in raw:
+        return raw
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "t":
+                out.append("\t")
+            else:
+                out.append(nxt)
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    return "".join(out)
+
+
 def _string_literal_value(node: Node, src: bytes) -> str | None:
     """Return unquoted string content if *node* is a static string or expression-less template literal."""
     node = _strip_wrappers(node) or node
     if node.type == "string":
         raw = _text(node, src)
         if len(raw) >= 2 and raw[0] in ("'", '"') and raw[-1] == raw[0]:
-            return raw[1:-1]
-        return raw
+            return _unescape_js_string(raw[1:-1])
+        return _unescape_js_string(raw)
     if node.type == "template_string":
         parts: list[str] = []
         for ch in node.children:
             if ch.type == "template_substitution":
                 return None
-            if ch.type in ("string_fragment", "escape_sequence"):
+            if ch.type == "string_fragment":
                 parts.append(_text(ch, src))
+            elif ch.type == "escape_sequence":
+                parts.append(_unescape_js_string(_text(ch, src)))
         return "".join(parts)
     return None
 
@@ -561,22 +785,141 @@ def _extract_binding_from_expr(
     return None
 
 
+def _collect_plus_operands(node: Node, src: bytes) -> list[Node]:
+    """Iteratively collect all operands of a nested ``+`` binary expression tree left-to-right.
+
+    Handles arbitrarily long ``'a' + 'b' + ...`` chains without recursion or hitting a depth cap.
+    """
+    operands: list[Node] = []
+    stack: list[Node] = [node]
+    while stack:
+        cur = _strip_wrappers(stack.pop())
+        if cur is None:
+            continue
+        if cur.type == "binary_expression" and _text(cur.child_by_field_name("operator"), src) == "+":
+            right = cur.child_by_field_name("right")
+            left = cur.child_by_field_name("left")
+            if right is not None:
+                stack.append(right)
+            if left is not None:
+                stack.append(left)
+        else:
+            operands.append(cur)
+    return operands
+
+
+def _collect_concat_chain(node: Node, src: bytes) -> tuple[Node, list[Node]] | None:
+    """Iteratively unwind ``base.concat(a, b).concat(c)`` into ``(base, [a, b, c])``."""
+    cur = _strip_wrappers(node)
+    if cur is None or cur.type != "call_expression":
+        return None
+    arg_groups: list[list[Node]] = []
+    base: Node | None = None
+    while cur is not None and cur.type == "call_expression":
+        fn = _strip_wrappers(cur.child_by_field_name("function"))
+        args = cur.child_by_field_name("arguments")
+        if fn is None or fn.type != "member_expression" or args is None:
+            break
+        prop = fn.child_by_field_name("property")
+        if prop is None or _text(prop, src) != "concat":
+            break
+        arg_nodes = [c for c in args.named_children if c.type != "comment"]
+        arg_groups.append(arg_nodes)
+        base = _strip_wrappers(fn.child_by_field_name("object"))
+        cur = base
+    if not arg_groups or base is None:
+        return None
+    all_args: list[Node] = []
+    for grp in reversed(arg_groups):
+        all_args.extend(grp)
+    return base, all_args
+
+
+def _extract_param_names(func_node: Node, src: bytes) -> list[str]:
+    """Return simple identifier parameter names of a JS/TS function/method/arrow node."""
+    names: list[str] = []
+    params = func_node.child_by_field_name("parameters")
+    if params is not None:
+        param_nodes = list(params.named_children)
+    else:
+        single = func_node.child_by_field_name("parameter")
+        param_nodes = [single] if single is not None else []
+    for p in param_nodes:
+        if p.type in ("required_parameter", "optional_parameter"):
+            pat = p.child_by_field_name("pattern") or p.child_by_field_name("name")
+            if pat is not None and pat.type == "identifier":
+                names.append(_text(pat, src))
+        elif p.type == "identifier":
+            names.append(_text(p, src))
+    return names
+
+
 @dataclass(slots=True)
 class _ScopeContext:
-    """Lexical bindings collected for one file + enclosing function scope."""
+    """Lexical bindings, mutations, and position-aware guards for one enclosing function scope."""
 
     module_consts: dict[str, Node]
     module_func_nodes: dict[str, Node]
+    module_tainted_collections: frozenset[str] = frozenset()
+    param_names: set[str] = field(default_factory=set)
     local_consts: dict[str, Node] = field(default_factory=dict)
+    local_func_nodes: dict[str, Node] = field(default_factory=dict)
     var_assignments: dict[str, list[Node]] = field(default_factory=dict)
+    var_reassign_bytes: dict[str, list[int]] = field(default_factory=dict)
     string_appends: dict[str, list[Node]] = field(default_factory=dict)
     array_pushes: dict[str, list[Node]] = field(default_factory=dict)
-    allowlisted_vars: set[str] = field(default_factory=set)
+    tainted_collections: set[str] = field(default_factory=set)
+    allowlist_guards: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    param_subst: dict[str, tuple[Node, _ScopeContext, int]] = field(default_factory=dict)
 
     def lookup_const(self, name: str) -> Node | None:
+        if name in self.param_names:
+            return None
         if name in self.local_consts:
             return self.local_consts[name]
+        if name in self.var_assignments:
+            return None
         return self.module_consts.get(name)
+
+    def lookup_func(self, name: str) -> Node | None:
+        if name in self.param_names:
+            return None
+        if name in self.local_func_nodes:
+            # Never trust a local function variable if it was reassigned.
+            if len(self.var_assignments.get(name, [])) > 1:
+                return None
+            return self.local_func_nodes[name]
+        if name in self.local_consts or name in self.var_assignments:
+            return None
+        return self.module_func_nodes.get(name)
+
+    def is_collection_tainted(self, name: str) -> bool:
+        return name in self.tainted_collections or name in self.module_tainted_collections
+
+    def is_allowlisted_at(self, name: str, use_byte: int) -> bool:
+        """True iff *name* is covered by a dominating allowlist/regex guard strictly before *use_byte*
+        with no intervening reassignment."""
+        ranges = self.allowlist_guards.get(name)
+        if not ranges:
+            return False
+        reassigns = self.var_reassign_bytes.get(name, ())
+        for g_start, g_end in ranges:
+            if g_start <= use_byte <= g_end and not any(g_start <= rb < use_byte for rb in reassigns):
+                return True
+        return False
+
+
+def _merge_kinds(kinds: list[str]) -> str:
+    """Combine multiple interpolation kinds using strictest-severity precedence."""
+    if "raw_variable" in kinds:
+        return "raw_variable"
+    if "unverified_helper" in kinds:
+        return "unverified_helper"
+    if "fixed_column_list" in kinds:
+        return "fixed_column_list"
+    if "identifier_helper" in kinds:
+        return "identifier_helper"
+    return "constant"
 
 
 def _is_literal_collection(node: Node | None, src: bytes) -> bool:
@@ -618,54 +961,594 @@ def _is_literal_collection(node: Node | None, src: bytes) -> bool:
     return False
 
 
-def _is_safe_helper_body(func_node: Node, src: bytes, ctx: _ScopeContext) -> str | None:
-    """Inspect a local helper function's AST body to check if it safely validates/quotes identifiers
-    or builds ``?`` placeholders. Returns ``'identifier_helper'``, ``'fixed_column_list'``, or ``None``."""
-    body_text = _text(func_node, src)
-    # 1. Pure `?` placeholder generator (e.g. `arr.map(() => '?').join(', ')` or `Array(n).fill('?').join(',')`)
-    if re.search(r"""(?:\.fill\s*\(\s*['"]\?['"]\s*\)|=>\s*['"]\?['"])\s*\.join\s*\(""", body_text):
-        return "fixed_column_list"
-    # 2. Identifier quoting/escaping (`replace(/"/g, '""')` or regex validation `test(...)` + throw)
-    if re.search(r"""\.replace\s*\(\s*/["`]/g""", body_text):
-        return "identifier_helper"
-    if re.search(r"""\^\[A-Za-z0-9_.*+\-\\w]+\$""", body_text) and "throw" in body_text:
-        return "identifier_helper"
-    if re.search(r"""\.test\s*\(""", body_text) and "throw" in body_text:
-        return "identifier_helper"
-    # 3. Allowlist Set/Array/Record lookup inside the helper (with throw or literal fallback)
-    for cname, cnode in ctx.module_consts.items():
-        if (
-            _is_literal_collection(cnode, src)
-            and re.search(rf"\b{re.escape(cname)}\b", body_text)
-            and ("throw" in body_text or re.search(rf"\b{re.escape(cname)}\s*\[", body_text))
-        ):
-            return "identifier_helper"
+# ------------------------------------------------------------------
+# AST-based guard and helper-safety verification (Items 1, 2, 10)
+# ------------------------------------------------------------------
+
+
+def _extract_regex_parts(regex_node: Node, src: bytes) -> tuple[str, str] | None:
+    """Return ``(pattern, flags)`` for a tree-sitter ``regex`` node."""
+    if regex_node.type != "regex":
+        return None
+    pat = ""
+    flags = ""
+    for ch in regex_node.children:
+        if ch.type == "regex_pattern":
+            pat = _text(ch, src)
+        elif ch.type == "regex_flags":
+            flags = _text(ch, src)
+    return pat, flags
+
+
+def _is_safe_anchored_regex(node: Node | None, src: bytes, ctx: _ScopeContext) -> bool:
+    """True when *node* is a static regex literal (or const binding to one) that is strictly
+    anchored at both ends (``^...$``), has no ``m`` flag, has no ungrouped top-level ``|``,
+    and permits only safe SQL identifier characters (no wildcards, negated classes, quotes,
+    semicolons, or whitespace)."""
+    n = _strip_wrappers(node)
+    if n is None:
+        return False
+    if n.type == "identifier":
+        n = _strip_wrappers(ctx.lookup_const(_text(n, src)))
+        if n is None:
+            return False
+    parts = _extract_regex_parts(n, src)
+    if parts is None:
+        return False
+    pat, flags = parts
+    if "m" in flags:
+        return False
+    if len(pat) < 3 or not pat.startswith("^") or not pat.endswith("$"):
+        return False
+    # Trailing `$` must not be escaped (even number of preceding backslashes).
+    bs_count = 0
+    j = len(pat) - 2
+    while j >= 0 and pat[j] == "\\":
+        bs_count += 1
+        j -= 1
+    if bs_count % 2 == 1:
+        return False
+
+    body = pat[1:-1]
+    if not body:
+        return False
+
+    in_class = False
+    paren_depth = 0
+    i = 0
+    n_len = len(body)
+    while i < n_len:
+        ch = body[i]
+        if ch == "\\":
+            if i + 1 >= n_len:
+                return False
+            esc = body[i + 1]
+            # `\s`, `\S`, `\W`, `\D` allow spaces or SQL metacharacters.
+            if esc in ("s", "S", "W", "D"):
+                return False
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            elif ch in ("'", '"', "`", ";", " ", "\t", "\n", "\r"):
+                return False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            # Negated class `[^...]` allows arbitrary metacharacters.
+            if i + 1 < n_len and body[i + 1] == "^":
+                return False
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
+                return False
+        elif ch == "|" and paren_depth == 0:
+            # Top-level ungrouped `^a|b$` is not anchored on both branches.
+            return False
+        elif ch == ".":
+            # Unescaped `.` matches quotes, spaces, and semicolons.
+            return False
+        elif ch in ("'", '"', "`", ";", " ", "\t", "\n", "\r"):
+            return False
+        i += 1
+
+    return not in_class and paren_depth == 0
+
+
+def _extract_valid_ident_var(expr: Node | None, src: bytes, ctx: _ScopeContext) -> str | None:
+    """If *expr* is a sound allowlist or anchored-regex check on a single identifier ``v``,
+    return ``v``; otherwise ``None``."""
+    n = _strip_wrappers(expr)
+    if n is None or n.type != "call_expression":
+        return None
+    fn = _strip_wrappers(n.child_by_field_name("function"))
+    args = n.child_by_field_name("arguments")
+    if fn is None or fn.type != "member_expression" or args is None:
+        return None
+    obj = _strip_wrappers(fn.child_by_field_name("object"))
+    prop = fn.child_by_field_name("property")
+    if obj is None or prop is None:
+        return None
+    mname = _text(prop, src)
+    arg_nodes = [c for c in args.named_children if c.type != "comment"]
+
+    # 1. `ALLOWED.has(x)` / `ALLOWED.includes(x)`
+    if mname in ("has", "includes") and len(arg_nodes) == 1 and obj.type == "identifier":
+        coll_name = _text(obj, src)
+        if not ctx.is_collection_tainted(coll_name):
+            cnode = ctx.lookup_const(coll_name)
+            if cnode is not None and _is_literal_collection(cnode, src):
+                a0 = _strip_wrappers(arg_nodes[0])
+                if a0 is not None and a0.type == "identifier":
+                    return _text(a0, src)
+
+    # 2. `Object.hasOwn(ALLOWED, x)`
+    if mname == "hasOwn" and len(arg_nodes) == 2 and obj.type == "identifier" and _text(obj, src) == "Object":
+        a0 = _strip_wrappers(arg_nodes[0])
+        a1 = _strip_wrappers(arg_nodes[1])
+        if a0 is not None and a0.type == "identifier" and a1 is not None and a1.type == "identifier":
+            coll_name = _text(a0, src)
+            if not ctx.is_collection_tainted(coll_name):
+                cnode = ctx.lookup_const(coll_name)
+                if cnode is not None and _is_literal_collection(cnode, src):
+                    return _text(a1, src)
+
+    # 3. `/^[a-z_]+$/.test(x)` or `IDENT_RE.test(x)`
+    if mname == "test" and len(arg_nodes) == 1 and _is_safe_anchored_regex(obj, src, ctx):
+        a0 = _strip_wrappers(arg_nodes[0])
+        if a0 is not None and a0.type == "identifier":
+            return _text(a0, src)
+
     return None
 
 
-def _collect_allowlisted_vars(body: Node, src: bytes, ctx: _ScopeContext) -> set[str]:
-    """Find variables guarded by ``if (!ALLOWED.has(x)) throw/return`` or ``if (!ALLOWED.includes(x)) throw/return``."""
-    guarded: set[str] = set()
+def _extract_positive_guarded_vars(cond: Node | None, src: bytes, ctx: _ScopeContext) -> set[str]:
+    """Variables guaranteed valid when *cond* evaluates truthy."""
+    n = _strip_wrappers(cond)
+    if n is None:
+        return set()
+    if n.type == "binary_expression" and _text(n.child_by_field_name("operator"), src) == "&&":
+        return _extract_positive_guarded_vars(n.child_by_field_name("left"), src, ctx) | _extract_positive_guarded_vars(
+            n.child_by_field_name("right"), src, ctx
+        )
+    v = _extract_valid_ident_var(n, src, ctx)
+    return {v} if v is not None else set()
+
+
+def _extract_negative_guarded_vars(cond: Node | None, src: bytes, ctx: _ScopeContext) -> set[str]:
+    """Variables guaranteed valid AFTER ``if (cond) { throw/return }`` does NOT branch."""
+    n = _strip_wrappers(cond)
+    if n is None:
+        return set()
+    if n.type == "binary_expression" and _text(n.child_by_field_name("operator"), src) == "||":
+        return _extract_negative_guarded_vars(n.child_by_field_name("left"), src, ctx) | _extract_negative_guarded_vars(
+            n.child_by_field_name("right"), src, ctx
+        )
+    if n.type == "unary_expression" and _text(n.child_by_field_name("operator"), src) == "!":
+        return _extract_positive_guarded_vars(n.child_by_field_name("argument"), src, ctx)
+    return set()
+
+
+def _block_always_exits(node: Node | None) -> bool:
+    """True when control flow cannot fall through *node* (unconditional ``throw`` or ``return``)."""
+    if node is None:
+        return False
+    if node.type in ("throw_statement", "return_statement"):
+        return True
+    if node.type == "statement_block":
+        return any(_block_always_exits(ch) for ch in node.named_children if ch.type != "comment")
+    if node.type == "if_statement":
+        conseq = node.child_by_field_name("consequence")
+        alt = node.child_by_field_name("alternative")
+        if alt is None:
+            return False
+        alt_body: Node | None = alt
+        if alt.type == "else_clause":
+            named = [c for c in alt.named_children if c.type != "comment"]
+            alt_body = named[0] if named else None
+        return _block_always_exits(conseq) and _block_always_exits(alt_body)
+    return False
+
+
+def _collect_allowlist_guards(body: Node, src: bytes, ctx: _ScopeContext) -> dict[str, list[tuple[int, int]]]:
+    """Collect position-aware ``(start_byte, end_byte)`` byte ranges where a variable is guarded
+    by an allowlist ``.has``/``.includes`` or anchored-regex ``.test`` check."""
+    guards: dict[str, list[tuple[int, int]]] = {}
+
+    def walk_block(block: Node) -> None:
+        for ch in block.named_children:
+            if ch.type in _FUNC_SCOPE_NODES or ch.type == "comment":
+                continue
+            if ch.type == "if_statement":
+                cond = ch.child_by_field_name("condition")
+                conseq = ch.child_by_field_name("consequence")
+                if cond is not None and conseq is not None:
+                    for v in _extract_positive_guarded_vars(cond, src, ctx):
+                        guards.setdefault(v, []).append((conseq.start_byte, conseq.end_byte))
+                    if _block_always_exits(conseq):
+                        for v in _extract_negative_guarded_vars(cond, src, ctx):
+                            guards.setdefault(v, []).append((ch.end_byte, block.end_byte))
+            walk_children(ch)
+
+    def walk_children(node: Node) -> None:
+        for ch in node.named_children:
+            if ch.type in _FUNC_SCOPE_NODES or ch.type == "comment":
+                continue
+            if ch.type == "statement_block":
+                walk_block(ch)
+            else:
+                walk_children(ch)
+
+    if body.type == "statement_block":
+        walk_block(body)
+    else:
+        walk_children(body)
+    return guards
+
+
+def _is_double_quote_doubled_expr(
+    expr: Node | None,
+    safe_params: set[str],
+    src: bytes,
+    escaped_vars: set[str],
+) -> bool:
+    """True when *expr* doubles every internal double quote in a safe parameter:
+    ``p.replace(/"/g, '""')`` or ``p.replaceAll('"', '""')`` (or a single-const alias of one)."""
+    n = _strip_wrappers(expr)
+    if n is None:
+        return False
+    if n.type == "identifier":
+        return _text(n, src) in escaped_vars
+    if n.type != "call_expression":
+        return False
+    fn = _strip_wrappers(n.child_by_field_name("function"))
+    args = n.child_by_field_name("arguments")
+    if fn is None or fn.type != "member_expression" or args is None:
+        return False
+    obj = _strip_wrappers(fn.child_by_field_name("object"))
+    prop = fn.child_by_field_name("property")
+    if obj is None or prop is None:
+        return False
+    mname = _text(prop, src)
+    arg_nodes = [c for c in args.named_children if c.type != "comment"]
+    if len(arg_nodes) != 2:
+        return False
+
+    # Receiver must be an un-reassigned parameter `p` (or `String(p)`).
+    param_ok = False
+    if obj.type == "identifier" and _text(obj, src) in safe_params:
+        param_ok = True
+    elif obj.type == "call_expression":
+        s_fn = _strip_wrappers(obj.child_by_field_name("function"))
+        s_args = obj.child_by_field_name("arguments")
+        if s_fn is not None and _text(s_fn, src) == "String" and s_args is not None:
+            s_named = [c for c in s_args.named_children if c.type != "comment"]
+            if len(s_named) == 1:
+                a = _strip_wrappers(s_named[0])
+                if a is not None and a.type == "identifier" and _text(a, src) in safe_params:
+                    param_ok = True
+    if not param_ok:
+        return False
+
+    # Replacement argument MUST be exact `'""'` (two double-quote characters) — NOT `''` (stripping!).
+    repl = _string_literal_value(arg_nodes[1], src)
+    if repl != '""':
+        return False
+
+    needle = _strip_wrappers(arg_nodes[0])
+    if needle is None:
+        return False
+    if mname == "replace":
+        parts = _extract_regex_parts(needle, src)
+        if parts is None:
+            return False
+        pat, flags = parts
+        return pat in ('"', r"\"") and "g" in flags
+    if mname == "replaceAll":
+        if _string_literal_value(needle, src) == '"':
+            return True
+        parts = _extract_regex_parts(needle, src)
+        if parts is not None:
+            pat, flags = parts
+            return pat in ('"', r"\"") and "g" in flags
+    return False
+
+
+def _is_wrapped_in_double_quotes(expr: Node | None, inner_check: Callable[[Node], bool], src: bytes) -> bool:
+    """True when *expr* wraps an expression satisfying *inner_check* in literal double quotes:
+    `` `"${x}"` `` or `` '"' + x + '"' ``."""
+    n = _strip_wrappers(expr)
+    if n is None:
+        return False
+    if n.type == "template_string":
+        prefix_parts: list[str] = []
+        suffix_parts: list[str] = []
+        subs: list[Node] = []
+        for ch in n.children:
+            if ch.type == "template_substitution":
+                inner = [c for c in ch.named_children if c.type != "comment"]
+                if len(inner) != 1:
+                    return False
+                subs.append(inner[0])
+            elif ch.type == "string_fragment":
+                (suffix_parts if subs else prefix_parts).append(_text(ch, src))
+            elif ch.type == "escape_sequence":
+                (suffix_parts if subs else prefix_parts).append(_unescape_js_string(_text(ch, src)))
+        return len(subs) == 1 and "".join(prefix_parts) == '"' and "".join(suffix_parts) == '"' and inner_check(subs[0])
+
+    if n.type == "binary_expression" and _text(n.child_by_field_name("operator"), src) == "+":
+        ops = _collect_plus_operands(n, src)
+        if len(ops) == 3:
+            return (
+                _string_literal_value(ops[0], src) == '"'
+                and _string_literal_value(ops[2], src) == '"'
+                and inner_check(ops[1])
+            )
+    return False
+
+
+def _is_pure_placeholder_expr(expr: Node | None, src: bytes) -> bool:
+    """AST check for a pure ``?`` placeholder builder such as ``Array(n).fill('?').join(', ')``,
+    ``items.map(() => '?').join(', ')``, or ``Array.from(..., () => '?').join(', ')``."""
+    n = _strip_wrappers(expr)
+    if n is None or n.type != "call_expression":
+        return False
+    fn = _strip_wrappers(n.child_by_field_name("function"))
+    args = n.child_by_field_name("arguments")
+    if fn is None or fn.type != "member_expression":
+        return False
+    prop = fn.child_by_field_name("property")
+    if prop is None or _text(prop, src) != "join":
+        return False
+    if args is not None:
+        arg_nodes = [c for c in args.named_children if c.type != "comment"]
+        if arg_nodes and _string_literal_value(arg_nodes[0], src) is None:
+            return False
+    arr_expr = _strip_wrappers(fn.child_by_field_name("object"))
+    if arr_expr is None or arr_expr.type != "call_expression":
+        return False
+    a_fn = _strip_wrappers(arr_expr.child_by_field_name("function"))
+    a_args = arr_expr.child_by_field_name("arguments")
+    if a_fn is None or a_fn.type != "member_expression" or a_args is None:
+        return False
+    a_prop = a_fn.child_by_field_name("property")
+    mname = _text(a_prop, src) if a_prop is not None else ""
+    a_named = [c for c in a_args.named_children if c.type != "comment"]
+
+    if mname == "fill" and a_named:
+        val = _string_literal_value(a_named[0], src)
+        return val is not None and bool(_PURE_PLACEHOLDERS_RE.match(val))
+    if mname == "map" and a_named:
+        return _callback_returns_pure_placeholder(a_named[0], src)
+    if mname == "from" and len(a_named) >= 2:
+        return _callback_returns_pure_placeholder(a_named[1], src)
+    return False
+
+
+def _callback_returns_pure_placeholder(cb_node: Node | None, src: bytes) -> bool:
+    cb = _strip_wrappers(cb_node)
+    if cb is None or cb.type not in ("arrow_function", "function_expression", "function"):
+        return False
+    body = cb.child_by_field_name("body")
+    if body is None:
+        return False
+    if body.type != "statement_block":
+        val = _string_literal_value(body, src)
+        return val is not None and bool(_PURE_PLACEHOLDERS_RE.match(val))
+    rets = _collect_return_statements(body)
+    if not rets:
+        return False
+    for r_expr, _ in rets:
+        if r_expr is None:
+            return False
+        val = _string_literal_value(r_expr, src)
+        if val is None or not _PURE_PLACEHOLDERS_RE.match(val):
+            return False
+    return True
+
+
+def _collect_return_statements(body: Node) -> list[tuple[Node | None, int]]:
+    """Collect every ``return_statement`` in *body* (not descending into nested functions)
+    as ``(returned_expr_or_none, return_stmt_start_byte)``."""
+    returns: list[tuple[Node | None, int]] = []
 
     def walk(node: Node) -> None:
-        if node.type == "if_statement":
-            cond = node.child_by_field_name("condition")
-            conseq = node.child_by_field_name("consequence")
-            if cond is not None and conseq is not None:
-                ctext = _text(conseq, src)
-                if "throw" in ctext or "return" in ctext:
-                    cond_text = _text(cond, src)
-                    for m in re.finditer(r"!\s*([A-Za-z_]\w*)\.(?:has|includes)\(\s*([A-Za-z_]\w*)\s*\)", cond_text):
-                        coll_name, var_name = m.group(1), m.group(2)
-                        cnode = ctx.lookup_const(coll_name)
-                        if cnode is not None and _is_literal_collection(cnode, src):
-                            guarded.add(var_name)
+        if node.type == "return_statement":
+            expr: Node | None = None
+            for ch in node.named_children:
+                if ch.type != "comment":
+                    expr = ch
+                    break
+            returns.append((expr, node.start_byte))
+            return
         for ch in node.children:
             if ch.type not in _FUNC_SCOPE_NODES:
                 walk(ch)
 
     walk(body)
-    return guarded
+    return returns
+
+
+def _is_safe_helper_body(func_node: Node, src: bytes, ctx: _ScopeContext) -> str | None:
+    """Prove from the AST whether a local helper function safely validates/quotes identifiers
+    or builds pure ``?`` placeholders.
+
+    A helper is safe ONLY if EVERY return statement returns one of:
+    1. A pure ``?`` placeholder generator (``Array(n).fill('?').join(', ')``, ``.map(() => '?').join(', ')``);
+    2. A parameter wrapped in double quotes with internal ``"`` doubled (`` `"${p.replace(/"/g, '""')}"` ``);
+    3. A parameter (bare or double-quoted) dominated by an earlier guard on THAT SAME parameter
+       that unconditionally throws or returns early (allowlist ``.has``/``.includes`` or anchored regex ``.test``);
+    4. A static string literal (e.g., an early-return fallback).
+
+    Returns ``'identifier_helper'``, ``'fixed_column_list'``, ``'constant'``, or ``None`` if not proven safe.
+    """
+    body = func_node.child_by_field_name("body")
+    if body is None:
+        return None
+
+    helper_ctx = _collect_function_scope_bindings(
+        func_node, src, ctx.module_consts, ctx.module_func_nodes, ctx.module_tainted_collections
+    )
+    un_reassigned_params = {p for p in helper_ctx.param_names if not helper_ctx.var_reassign_bytes.get(p)}
+
+    # Collect single-const double-quote-doubled aliases (`const escaped = p.replace(/"/g, '""')`).
+    escaped_vars: set[str] = set()
+    for cname, cnode in helper_ctx.local_consts.items():
+        if not helper_ctx.var_reassign_bytes.get(cname) and _is_double_quote_doubled_expr(
+            cnode, un_reassigned_params, src, set()
+        ):
+            escaped_vars.add(cname)
+
+    if body.type != "statement_block":
+        returns: list[tuple[Node | None, int]] = [(body, body.start_byte)]
+    else:
+        returns = _collect_return_statements(body)
+        if not returns:
+            return None
+
+    ret_kinds: list[str] = []
+    for ret_expr, ret_byte in returns:
+        if ret_expr is None:
+            return None
+        r = _strip_wrappers(ret_expr)
+        if r is None:
+            return None
+
+        # 1. Pure `?` placeholder builder
+        if _is_pure_placeholder_expr(r, src):
+            ret_kinds.append("fixed_column_list")
+            continue
+
+        # 2. Parameter wrapped in double quotes with internal `"` doubled
+        if _is_wrapped_in_double_quotes(
+            r,
+            lambda inner: _is_double_quote_doubled_expr(inner, un_reassigned_params, src, escaped_vars),
+            src,
+        ):
+            ret_kinds.append("identifier_helper")
+            continue
+
+        # 3. Guarded parameter (bare `p` or double-quoted `"${p}"` / `'"' + p + '"'`)
+        def _is_guarded_param(node: Node, _rb: int = ret_byte) -> bool:
+            n_inner = _strip_wrappers(node)
+            if n_inner is None or n_inner.type != "identifier":
+                return False
+            pname = _text(n_inner, src)
+            return pname in un_reassigned_params and helper_ctx.is_allowlisted_at(pname, _rb)
+
+        if _is_guarded_param(r) or _is_wrapped_in_double_quotes(r, _is_guarded_param, src):
+            ret_kinds.append("identifier_helper")
+            continue
+
+        # 4. Static string literal (e.g. fallback return `'created_at'` or `'id, title'`)
+        lit = _string_literal_value(r, src)
+        if lit is not None:
+            if _PURE_PLACEHOLDERS_RE.match(lit) or _COMMA_IDENT_LIST_RE.match(lit):
+                ret_kinds.append("fixed_column_list")
+            else:
+                ret_kinds.append("constant")
+            continue
+
+        # Anything else cannot be proven safe.
+        return None
+
+    if "identifier_helper" in ret_kinds:
+        return "identifier_helper"
+    if "fixed_column_list" in ret_kinds:
+        return "fixed_column_list"
+    return "constant"
+
+
+# ------------------------------------------------------------------
+# Scope binding & mutation collector (Items 4, 5, 10)
+# ------------------------------------------------------------------
+
+
+def _record_collection_mutations(
+    node: Node,
+    src: bytes,
+    tainted_collections: set[str],
+    array_pushes: dict[str, list[Node]] | None = None,
+) -> None:
+    """Inspect a single AST node for mutations or escaping calls on collection identifiers.
+
+    Any mutation other than ``.push(<expr>)`` (no spread) taints the identifier:
+    ``unshift``, ``splice``, ``concat``, ``fill``, ``set``, ``add``, index/property assignment,
+    ``delete``, update expression, or passing the collection as an argument to a non-readonly call.
+    """
+    if node.type in ("assignment_expression", "augmented_assignment_expression"):
+        left = _strip_wrappers(node.child_by_field_name("left"))
+        if left is not None and left.type in ("subscript_expression", "member_expression"):
+            obj = _strip_wrappers(left.child_by_field_name("object"))
+            if obj is not None and obj.type == "identifier":
+                tainted_collections.add(_text(obj, src))
+        return
+
+    if node.type == "update_expression":
+        arg = _strip_wrappers(node.child_by_field_name("argument"))
+        if arg is not None and arg.type in ("subscript_expression", "member_expression"):
+            obj = _strip_wrappers(arg.child_by_field_name("object"))
+            if obj is not None and obj.type == "identifier":
+                tainted_collections.add(_text(obj, src))
+        return
+
+    if node.type == "unary_expression" and _text(node.child_by_field_name("operator"), src) == "delete":
+        arg = _strip_wrappers(node.child_by_field_name("argument"))
+        if arg is not None and arg.type in ("subscript_expression", "member_expression"):
+            obj = _strip_wrappers(arg.child_by_field_name("object"))
+            if obj is not None and obj.type == "identifier":
+                tainted_collections.add(_text(obj, src))
+        return
+
+    if node.type == "call_expression":
+        fn = _strip_wrappers(node.child_by_field_name("function"))
+        args = node.child_by_field_name("arguments")
+        callee_text = _text(fn, src) if fn is not None else ""
+
+        # Receiver method call: `arr.push(...)`, `arr.unshift(...)`, `arr.splice(...)`, `arr.concat(...)`, etc.
+        if fn is not None and fn.type == "member_expression":
+            obj = _strip_wrappers(fn.child_by_field_name("object"))
+            prop = fn.child_by_field_name("property")
+            if obj is not None and obj.type == "identifier" and prop is not None:
+                arr_name = _text(obj, src)
+                mname = _text(prop, src)
+                if mname == "push":
+                    if args is not None:
+                        for arg in args.named_children:
+                            if arg.type == "comment":
+                                continue
+                            if arg.type == "spread_element":
+                                tainted_collections.add(arr_name)
+                            elif array_pushes is not None:
+                                array_pushes.setdefault(arr_name, []).append(arg)
+                elif mname not in _SAFE_READONLY_COLLECTION_METHODS:
+                    tainted_collections.add(arr_name)
+
+        # Passing an identifier as an argument to any non-readonly function taints it as a collection.
+        if args is not None and callee_text not in _SAFE_READONLY_CALLEES:
+            for arg in args.named_children:
+                if arg.type == "comment":
+                    continue
+                a = _strip_wrappers(arg)
+                if a is not None and a.type == "identifier":
+                    tainted_collections.add(_text(a, src))
+        return
+
+    if node.type == "new_expression":
+        args = node.child_by_field_name("arguments")
+        if args is not None:
+            for arg in args.named_children:
+                if arg.type == "comment":
+                    continue
+                a = _strip_wrappers(arg)
+                if a is not None and a.type == "identifier":
+                    tainted_collections.add(_text(a, src))
 
 
 def _collect_function_scope_bindings(
@@ -673,12 +1556,27 @@ def _collect_function_scope_bindings(
     src: bytes,
     module_consts: dict[str, Node],
     module_func_nodes: dict[str, Node],
+    module_tainted_collections: frozenset[str] = frozenset(),
 ) -> _ScopeContext:
-    """Collect local ``const``/``let`` bindings, ``+=`` appends, array ``.push()`` calls, and allowlist guards."""
-    ctx = _ScopeContext(module_consts=module_consts, module_func_nodes=module_func_nodes)
+    """Collect local bindings, reassignments, ``+=`` appends, array ``.push()`` calls,
+    collection mutations, and position-aware allowlist guards."""
+    param_names = set(_extract_param_names(func_node, src)) if func_node.type in _FUNC_SCOPE_NODES else set()
+    ctx = _ScopeContext(
+        module_consts=module_consts,
+        module_func_nodes=module_func_nodes,
+        module_tainted_collections=module_tainted_collections,
+        param_names=param_names,
+        tainted_collections=set(module_tainted_collections),
+    )
     body = func_node.child_by_field_name("body") or func_node
 
     def walk(node: Node) -> None:
+        if node.type in ("function_declaration", "generator_function_declaration") and node != func_node:
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                ctx.local_func_nodes[_text(name_node, src)] = node
+            return
+
         if node.type == "lexical_declaration":
             is_const = bool(node.children) and _text(node.children[0], src) == "const"
             for ch in node.named_children:
@@ -691,6 +1589,9 @@ def _collect_function_scope_bindings(
                     if is_const:
                         ctx.local_consts[vname] = v_node
                     ctx.var_assignments.setdefault(vname, []).append(v_node)
+                    vn = _strip_wrappers(v_node)
+                    if vn is not None and vn.type in ("arrow_function", "function_expression", "function"):
+                        ctx.local_func_nodes[vname] = vn
                 if v_node is not None:
                     walk(v_node)
             return
@@ -702,26 +1603,36 @@ def _collect_function_scope_bindings(
                 n_node = ch.child_by_field_name("name")
                 v_node = ch.child_by_field_name("value")
                 if n_node is not None and n_node.type == "identifier" and v_node is not None:
-                    ctx.var_assignments.setdefault(_text(n_node, src), []).append(v_node)
+                    vname = _text(n_node, src)
+                    ctx.var_assignments.setdefault(vname, []).append(v_node)
+                    vn = _strip_wrappers(v_node)
+                    if vn is not None and vn.type in ("arrow_function", "function_expression", "function"):
+                        ctx.local_func_nodes[vname] = vn
                 if v_node is not None:
                     walk(v_node)
             return
 
         if node.type == "augmented_assignment_expression":
+            _record_collection_mutations(node, src, ctx.tainted_collections, ctx.array_pushes)
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
             op = _text(node.child_by_field_name("operator"), src)
-            if left is not None and left.type == "identifier" and right is not None and op == "+=":
-                ctx.string_appends.setdefault(_text(left, src), []).append(right)
+            if left is not None and left.type == "identifier" and right is not None:
+                vname = _text(left, src)
+                ctx.var_reassign_bytes.setdefault(vname, []).append(node.start_byte)
+                if op == "+=":
+                    ctx.string_appends.setdefault(vname, []).append(right)
             if right is not None:
                 walk(right)
             return
 
         if node.type == "assignment_expression":
+            _record_collection_mutations(node, src, ctx.tainted_collections, ctx.array_pushes)
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
             if left is not None and left.type == "identifier" and right is not None:
                 vname = _text(left, src)
+                ctx.var_reassign_bytes.setdefault(vname, []).append(node.start_byte)
                 # Handle `sql = sql + ...`
                 rhs = _strip_wrappers(right)
                 if rhs is not None and rhs.type == "binary_expression":
@@ -744,25 +1655,21 @@ def _collect_function_scope_bindings(
                 walk(right)
             return
 
-        if node.type == "call_expression":
-            fn = _strip_wrappers(node.child_by_field_name("function"))
-            args = node.child_by_field_name("arguments")
-            if fn is not None and fn.type == "member_expression" and args is not None:
-                obj = _strip_wrappers(fn.child_by_field_name("object"))
-                prop = fn.child_by_field_name("property")
-                if obj is not None and obj.type == "identifier" and prop is not None and _text(prop, src) == "push":
-                    arr_name = _text(obj, src)
-                    for arg in args.named_children:
-                        if arg.type != "comment":
-                            ctx.array_pushes.setdefault(arr_name, []).append(arg)
+        if node.type in ("call_expression", "new_expression", "update_expression", "unary_expression"):
+            _record_collection_mutations(node, src, ctx.tainted_collections, ctx.array_pushes)
 
         for ch in node.children:
             if ch.type not in _FUNC_SCOPE_NODES:
                 walk(ch)
 
     walk(body)
-    ctx.allowlisted_vars = _collect_allowlisted_vars(body, src, ctx)
+    ctx.allowlist_guards = _collect_allowlist_guards(body, src, ctx)
     return ctx
+
+
+# ------------------------------------------------------------------
+# Interpolation expression classifier (Items 1, 2, 5, 6, 10)
+# ------------------------------------------------------------------
 
 
 def _classify_expr(
@@ -770,6 +1677,7 @@ def _classify_expr(
     src: bytes,
     ctx: _ScopeContext,
     *,
+    use_byte: int | None = None,
     var_name_hint: str = "",
     depth: int = 0,
     visiting: frozenset[str] = frozenset(),
@@ -777,13 +1685,14 @@ def _classify_expr(
     """Classify one expression interpolated into a D1 SQL string.
 
     Returns one of: ``'identifier_helper'``, ``'fixed_column_list'``, ``'constant'``,
-    or ``'raw_variable'``.
+    ``'unverified_helper'``, or ``'raw_variable'``.
     """
-    if depth > 6:
+    if depth > _MAX_INDIRECTION_DEPTH:
         return "raw_variable"
     n = _strip_wrappers(expr)
     if n is None:
         return "raw_variable"
+    cur_use_byte = n.start_byte if use_byte is None else use_byte
 
     # 1. Scalar literals
     if _is_scalar_literal(n, src):
@@ -804,138 +1713,175 @@ def _classify_expr(
                 inner = [c for c in ch.named_children if c.type != "comment"]
                 if not inner:
                     return "raw_variable"
-                sub_kinds.append(_classify_expr(inner[0], src, ctx, depth=depth + 1, visiting=visiting))
-        if not sub_kinds:
-            return "constant"
-        if "raw_variable" in sub_kinds:
-            return "raw_variable"
-        if "fixed_column_list" in sub_kinds:
-            return "fixed_column_list"
-        if "identifier_helper" in sub_kinds:
-            return "identifier_helper"
-        return "constant"
+                sub_kinds.append(
+                    _classify_expr(inner[0], src, ctx, use_byte=inner[0].start_byte, depth=depth, visiting=visiting)
+                )
+        return _merge_kinds(sub_kinds) if sub_kinds else "constant"
 
-    # 3. Binary expression (`a + b`, `a ?? b`, `a || b`)
+    # 3. Binary expression (`a + b + ...`, `a ?? b`, `a || b`)
     if n.type == "binary_expression":
         op = _text(n.child_by_field_name("operator"), src)
-        left = n.child_by_field_name("left")
-        right = n.child_by_field_name("right")
-        if op in ("+", "??", "||"):
-            lk = _classify_expr(left, src, ctx, depth=depth + 1, visiting=visiting)
-            rk = _classify_expr(right, src, ctx, depth=depth + 1, visiting=visiting)
-            if "raw_variable" in (lk, rk):
-                return "raw_variable"
-            if "fixed_column_list" in (lk, rk):
-                return "fixed_column_list"
-            if "identifier_helper" in (lk, rk):
-                return "identifier_helper"
-            return "constant"
+        if op == "+":
+            # Flatten `+` iteratively; never consume indirection depth on static `+` spines (Item 6).
+            operands = _collect_plus_operands(n, src)
+            kinds = [
+                _classify_expr(o, src, ctx, use_byte=cur_use_byte, depth=depth, visiting=visiting) for o in operands
+            ]
+            return _merge_kinds(kinds)
+        if op in ("??", "||"):
+            left = n.child_by_field_name("left")
+            right = n.child_by_field_name("right")
+            lk = _classify_expr(left, src, ctx, use_byte=cur_use_byte, depth=depth, visiting=visiting)
+            rk = _classify_expr(right, src, ctx, use_byte=cur_use_byte, depth=depth, visiting=visiting)
+            return _merge_kinds([lk, rk])
         return "raw_variable"
 
     # 4. Ternary expression (`cond ? 'DESC' : 'ASC'` or `clauses.length ? \`WHERE ...\` : ''`)
     if n.type == "ternary_expression":
         conseq = n.child_by_field_name("consequence")
         alt = n.child_by_field_name("alternative")
-        ck = _classify_expr(conseq, src, ctx, depth=depth + 1, visiting=visiting)
-        ak = _classify_expr(alt, src, ctx, depth=depth + 1, visiting=visiting)
-        if "raw_variable" in (ck, ak):
-            return "raw_variable"
-        if "fixed_column_list" in (ck, ak):
-            return "fixed_column_list"
-        if "identifier_helper" in (ck, ak):
-            return "identifier_helper"
-        return "constant"
+        ck = _classify_expr(conseq, src, ctx, use_byte=cur_use_byte, depth=depth, visiting=visiting)
+        ak = _classify_expr(alt, src, ctx, use_byte=cur_use_byte, depth=depth, visiting=visiting)
+        return _merge_kinds([ck, ak])
 
-    # 5. Call expressions (identifier helpers, `.join()`, `.fill('?')`, `Map.get()`)
+    # 5. Call expressions (local helpers proved from AST body, `.join()`, `CONST_MAP.get()`, unverified helpers)
     if n.type == "call_expression":
         fn = _strip_wrappers(n.child_by_field_name("function"))
         args = n.child_by_field_name("arguments")
         if fn is None:
             return "raw_variable"
 
-        # 5a. Direct identifier/placeholder helper call: `quoteIdent(table)`, `placeholders(n)`
-        callee_name = ""
-        if fn.type == "identifier":
-            callee_name = _text(fn, src)
-        elif fn.type == "member_expression":
-            prop = fn.child_by_field_name("property")
-            if prop is not None:
-                callee_name = _text(prop, src)
-
-        if callee_name and _IDENT_HELPER_NAME_RE.match(callee_name):
-            return "identifier_helper"
-        if callee_name and _PLACEHOLDER_HELPER_NAME_RE.match(callee_name):
-            return "fixed_column_list"
-
-        # Local same-file helper function AST check
-        if callee_name and callee_name in ctx.module_func_nodes:
-            helper_kind = _is_safe_helper_body(ctx.module_func_nodes[callee_name], src, ctx)
-            if helper_kind is not None:
-                return helper_kind
-
-        # 5b. Method calls: `.join(...)`, `.get(...)` on const Map
+        # 5a. Proven built-in member operations: `.join(...)`, `CONST_MAP.get(...)`, pure string `.concat(...)`
         if fn.type == "member_expression":
             obj = _strip_wrappers(fn.child_by_field_name("object"))
             prop = fn.child_by_field_name("property")
             mname = _text(prop, src) if prop is not None else ""
 
             if mname == "join" and obj is not None:
-                # Separator must be absent or a static string literal.
                 if args is not None:
                     arg_nodes = [c for c in args.named_children if c.type != "comment"]
                     if arg_nodes and _string_literal_value(arg_nodes[0], src) is None:
                         return "raw_variable"
-                return _classify_joined_array(obj, src, ctx, depth=depth + 1, visiting=visiting)
+                return _classify_joined_array(obj, src, ctx, use_byte=cur_use_byte, depth=depth, visiting=visiting)
 
             if mname == "get" and obj is not None and obj.type == "identifier":
-                cnode = ctx.lookup_const(_text(obj, src))
-                if cnode is not None and _is_literal_collection(cnode, src):
-                    return "constant"
+                coll_name = _text(obj, src)
+                if not ctx.is_collection_tainted(coll_name):
+                    cnode = ctx.lookup_const(coll_name)
+                    if cnode is not None and _is_literal_collection(cnode, src):
+                        return "constant"
+
+            if mname == "concat":
+                chain = _collect_concat_chain(n, src)
+                if chain is not None:
+                    base_node, concat_args = chain
+                    # Only classify string-literal/template `.concat(...)`; array `.concat()` stays raw (Item 5).
+                    if _string_literal_value(base_node, src) is not None or base_node.type == "template_string":
+                        parts_to_check = [base_node, *concat_args]
+                        kinds = [
+                            _classify_expr(p, src, ctx, use_byte=cur_use_byte, depth=depth, visiting=visiting)
+                            for p in parts_to_check
+                        ]
+                        return _merge_kinds(kinds)
+                return "raw_variable"
+
+            # Any other member call (e.g. `u.formatField(c)`) cannot be verified -> `unverified_helper` (Item 1).
+            return "unverified_helper"
+
+        # 5b. Direct identifier call: local helpers are decided ONLY from their AST body;
+        # imported or non-local helpers receive `unverified_helper` (Items 1 & 2).
+        if fn.type == "identifier":
+            callee_name = _text(fn, src)
+            local_fn = ctx.lookup_func(callee_name)
+            if local_fn is not None:
+                helper_kind = _is_safe_helper_body(local_fn, src, ctx)
+                if helper_kind is not None:
+                    return helper_kind
+                return "raw_variable"
+            return "unverified_helper"
 
         return "raw_variable"
 
-    # 6. Subscript or property lookup into a `const` literal map/object/array (`SORT_MAP[key]`, `COLS.id`)
+    # 6. Subscript or property lookup into a non-tainted `const` literal map/object/array (`SORT_MAP[key]`)
     if n.type in ("subscript_expression", "member_expression"):
         obj = _strip_wrappers(n.child_by_field_name("object"))
         if obj is not None and obj.type == "identifier":
-            cnode = ctx.lookup_const(_text(obj, src))
-            if cnode is not None and _is_literal_collection(cnode, src):
-                return "constant"
+            coll_name = _text(obj, src)
+            if not ctx.is_collection_tainted(coll_name):
+                cnode = ctx.lookup_const(coll_name)
+                if cnode is not None and _is_literal_collection(cnode, src):
+                    return "constant"
         return "raw_variable"
 
-    # 7. Identifier reference (`COLS`, `whereClause`, `orderDir`, `statusFilter`)
+    # 7. Identifier reference (`COLS`, `whereClause`, `orderDir`, `table`)
     if n.type == "identifier":
         name = _text(n, src)
         if name in visiting:
             return "raw_variable"
-        if name in ctx.allowlisted_vars:
+
+        # Position-aware allowlist/regex guard check (Item 10)
+        if ctx.is_allowlisted_at(name, cur_use_byte):
             return "constant"
 
+        # When classifying inside an inlined same-file builder function, substitute formal param -> call arg.
+        if name in ctx.param_subst:
+            arg_node, caller_ctx, caller_use_byte = ctx.param_subst[name]
+            return _classify_expr(
+                arg_node,
+                src,
+                caller_ctx,
+                use_byte=caller_use_byte,
+                depth=depth + 1,
+                visiting=visiting | {name},
+            )
+
+        # Un-guarded function parameter is ALWAYS raw even if conditionally reassigned later.
+        if name in ctx.param_names:
+            return "raw_variable"
+
         next_visiting = visiting | {name}
-        # Check local `const` or `let` assignments in the enclosing function first.
+        # Local `const` or `let` assignments + `+=` appends
         assigns = ctx.var_assignments.get(name)
         appends = ctx.string_appends.get(name, [])
         if assigns:
             kinds = [
-                _classify_expr(a, src, ctx, var_name_hint=name, depth=depth + 1, visiting=next_visiting)
+                _classify_expr(
+                    a,
+                    src,
+                    ctx,
+                    use_byte=a.start_byte,
+                    var_name_hint=name,
+                    depth=depth + 1,
+                    visiting=next_visiting,
+                )
                 for a in assigns
             ]
             kinds.extend(
-                _classify_expr(ap, src, ctx, var_name_hint=name, depth=depth + 1, visiting=next_visiting)
+                _classify_expr(
+                    ap,
+                    src,
+                    ctx,
+                    use_byte=ap.start_byte,
+                    var_name_hint=name,
+                    depth=depth + 1,
+                    visiting=next_visiting,
+                )
                 for ap in appends
             )
-            if "raw_variable" in kinds:
-                return "raw_variable"
-            if "fixed_column_list" in kinds:
-                return "fixed_column_list"
-            if "identifier_helper" in kinds:
-                return "identifier_helper"
-            return "constant"
+            return _merge_kinds(kinds)
 
         # Module-level `const`
         mod_init = ctx.module_consts.get(name)
         if mod_init is not None:
-            return _classify_expr(mod_init, src, ctx, var_name_hint=name, depth=depth + 1, visiting=next_visiting)
+            return _classify_expr(
+                mod_init,
+                src,
+                ctx,
+                use_byte=mod_init.start_byte,
+                var_name_hint=name,
+                depth=depth + 1,
+                visiting=next_visiting,
+            )
 
         return "raw_variable"
 
@@ -947,10 +1893,14 @@ def _classify_joined_array(
     src: bytes,
     ctx: _ScopeContext,
     *,
+    use_byte: int,
     depth: int,
     visiting: frozenset[str],
 ) -> str:
-    """Classify ``<arr_node>.join(sep)`` as ``fixed_column_list`` if every element is provably safe."""
+    """Classify ``<arr_node>.join(sep)`` as ``fixed_column_list`` ONLY if every element is proven safe
+    and the array has no mutations other than ``.push()`` of safe elements (Item 5)."""
+    if depth > _MAX_INDIRECTION_DEPTH:
+        return "raw_variable"
     n = _strip_wrappers(arr_node)
     if n is None:
         return "raw_variable"
@@ -958,15 +1908,18 @@ def _classify_joined_array(
     # Inline array literal: `['id', 'title'].join(', ')`
     if n.type == "array":
         elems = [c for c in n.named_children if c.type != "comment"]
+        if any(e.type == "spread_element" for e in elems):
+            return "raw_variable"
         if not elems:
             return "fixed_column_list"
-        kinds = [_classify_expr(e, src, ctx, depth=depth + 1, visiting=visiting) for e in elems]
-        return "raw_variable" if "raw_variable" in kinds else "fixed_column_list"
+        kinds = [_classify_expr(e, src, ctx, use_byte=e.start_byte, depth=depth, visiting=visiting) for e in elems]
+        merged = _merge_kinds(kinds)
+        return merged if merged in _UNSAFE_INTERP_KINDS else "fixed_column_list"
 
     # Local or module array variable (`const clauses = []; clauses.push('status = ?'); clauses.join(' AND ')`)
     if n.type == "identifier":
         name = _text(n, src)
-        if name in visiting:
+        if name in visiting or name in ctx.param_names or ctx.is_collection_tainted(name):
             return "raw_variable"
         init = ctx.lookup_const(name)
         if init is None and name in ctx.var_assignments and len(ctx.var_assignments[name]) == 1:
@@ -975,17 +1928,25 @@ def _classify_joined_array(
             return "raw_variable"
         init_n = _strip_wrappers(init)
         if init_n is None or init_n.type != "array":
-            # Could be `const placeholders = ids.map(() => '?')` -> recurse!
-            return _classify_joined_array(init, src, ctx, depth=depth + 1, visiting=visiting | {name})
+            return _classify_joined_array(
+                init, src, ctx, use_byte=init.start_byte, depth=depth + 1, visiting=visiting | {name}
+            )
         elems = [c for c in init_n.named_children if c.type != "comment"]
+        if any(e.type == "spread_element" for e in elems):
+            return "raw_variable"
         pushes = ctx.array_pushes.get(name, [])
         all_items = elems + pushes
         if not all_items:
             return "fixed_column_list"
-        kinds = [_classify_expr(e, src, ctx, depth=depth + 1, visiting=visiting | {name}) for e in all_items]
-        return "raw_variable" if "raw_variable" in kinds else "fixed_column_list"
+        kinds = [
+            _classify_expr(e, src, ctx, use_byte=e.start_byte, depth=depth + 1, visiting=visiting | {name})
+            for e in all_items
+        ]
+        merged = _merge_kinds(kinds)
+        return merged if merged in _UNSAFE_INTERP_KINDS else "fixed_column_list"
 
-    # Chain methods on arrays: `.fill('?')`, `.map(cb)`, `Array.from(..., () => '?')`, `Object.keys(CONST)`
+    # Chain methods on arrays: `.fill('?')`, `.map(cb)`, `Array.from(..., () => '?')`, `.filter(...)`
+    # Note: `.concat(...)` is NOT allowed and falls through to `raw_variable` (Item 5).
     if n.type == "call_expression":
         fn = _strip_wrappers(n.child_by_field_name("function"))
         args = n.child_by_field_name("arguments")
@@ -995,35 +1956,33 @@ def _classify_joined_array(
             arg_nodes = [c for c in args.named_children if c.type != "comment"]
 
             if mname == "fill" and arg_nodes:
-                return (
-                    "fixed_column_list"
-                    if _classify_expr(arg_nodes[0], src, ctx, depth=depth + 1, visiting=visiting) != "raw_variable"
-                    else "raw_variable"
+                fk = _classify_expr(
+                    arg_nodes[0], src, ctx, use_byte=arg_nodes[0].start_byte, depth=depth, visiting=visiting
                 )
+                return fk if fk in _UNSAFE_INTERP_KINDS else "fixed_column_list"
 
             if mname == "map" and arg_nodes:
                 cb = _strip_wrappers(arg_nodes[0])
                 if cb is not None and cb.type in ("arrow_function", "function_expression", "function"):
-                    return _classify_map_callback(cb, src, ctx, depth=depth + 1, visiting=visiting)
-                # `cols.map(quoteIdent).join(', ')`
+                    return _classify_map_callback(cb, src, ctx, depth=depth, visiting=visiting)
                 if cb is not None and cb.type == "identifier":
                     cb_name = _text(cb, src)
-                    if _IDENT_HELPER_NAME_RE.match(cb_name):
-                        return "fixed_column_list"
-                    if cb_name in ctx.module_func_nodes and _is_safe_helper_body(
-                        ctx.module_func_nodes[cb_name], src, ctx
-                    ):
-                        return "fixed_column_list"
+                    local_fn = ctx.lookup_func(cb_name)
+                    if local_fn is not None:
+                        return "fixed_column_list" if _is_safe_helper_body(local_fn, src, ctx) else "raw_variable"
+                    return "unverified_helper"
+                if cb is not None and cb.type == "member_expression":
+                    return "unverified_helper"
 
             if mname == "from" and len(arg_nodes) >= 2:
                 cb = _strip_wrappers(arg_nodes[1])
                 if cb is not None and cb.type in ("arrow_function", "function_expression", "function"):
-                    return _classify_map_callback(cb, src, ctx, depth=depth + 1, visiting=visiting)
+                    return _classify_map_callback(cb, src, ctx, depth=depth, visiting=visiting)
 
             if mname == "filter":
                 obj = fn.child_by_field_name("object")
                 if obj is not None:
-                    return _classify_joined_array(obj, src, ctx, depth=depth + 1, visiting=visiting)
+                    return _classify_joined_array(obj, src, ctx, use_byte=use_byte, depth=depth, visiting=visiting)
 
     return "raw_variable"
 
@@ -1036,166 +1995,446 @@ def _classify_map_callback(
     depth: int,
     visiting: frozenset[str],
 ) -> str:
-    """Return ``fixed_column_list`` if a ``.map(cb)`` callback returns only static literals or safe helpers."""
+    """Return ``fixed_column_list`` if a ``.map(cb)`` callback returns only proven-safe parts."""
     body = cb.child_by_field_name("body")
     if body is None:
         return "raw_variable"
+    cb_params = set(_extract_param_names(cb, src))
+    cb_ctx = _ScopeContext(
+        module_consts=ctx.module_consts,
+        module_func_nodes=ctx.module_func_nodes,
+        module_tainted_collections=ctx.module_tainted_collections,
+        param_names=ctx.param_names | cb_params,
+        local_consts=dict(ctx.local_consts),
+        local_func_nodes=dict(ctx.local_func_nodes),
+        var_assignments=dict(ctx.var_assignments),
+        var_reassign_bytes=dict(ctx.var_reassign_bytes),
+        string_appends=dict(ctx.string_appends),
+        array_pushes=dict(ctx.array_pushes),
+        tainted_collections=set(ctx.tainted_collections),
+        allowlist_guards=dict(ctx.allowlist_guards),
+    )
     if body.type != "statement_block":
-        return (
-            "fixed_column_list"
-            if _classify_expr(body, src, ctx, depth=depth + 1, visiting=visiting) != "raw_variable"
-            else "raw_variable"
-        )
-    returns: list[Node] = []
-
-    def find_returns(node: Node) -> None:
-        if node.type == "return_statement":
-            for ch in node.named_children:
-                if ch.type != "comment":
-                    returns.append(ch)
-                    break
-            return
-        for ch in node.children:
-            if ch.type not in _FUNC_SCOPE_NODES:
-                find_returns(ch)
-
-    find_returns(body)
+        bk = _classify_expr(body, src, cb_ctx, use_byte=body.start_byte, depth=depth, visiting=visiting)
+        return bk if bk in _UNSAFE_INTERP_KINDS else "fixed_column_list"
+    returns = _collect_return_statements(body)
     if not returns:
         return "raw_variable"
-    kinds = [_classify_expr(r, src, ctx, depth=depth + 1, visiting=visiting) for r in returns]
-    return "raw_variable" if "raw_variable" in kinds else "fixed_column_list"
+    kinds: list[str] = []
+    for r_expr, r_byte in returns:
+        if r_expr is None:
+            return "raw_variable"
+        kinds.append(_classify_expr(r_expr, src, cb_ctx, use_byte=r_byte, depth=depth, visiting=visiting))
+    merged = _merge_kinds(kinds)
+    return merged if merged in _UNSAFE_INTERP_KINDS else "fixed_column_list"
 
 
 # ------------------------------------------------------------------
-# SQL expression flattener (`sql_text` + interpolation list)
+# SQL expression flattener (Items 3, 4, 6)
 # ------------------------------------------------------------------
 
+_SqlPart = str | tuple["Node", _ScopeContext, int]
 
-def _flatten_sql_expr(
+
+def _flatten_sql_branches(
     node: Node | None,
     src: bytes,
     ctx: _ScopeContext,
     *,
+    use_byte: int,
     resolve_var: bool = True,
+    in_loop: bool = False,
     depth: int = 0,
     visiting: frozenset[str] = frozenset(),
-) -> list[str | Node]:
-    """Flatten a SQL argument expression into static text chunks and dynamic expression AST nodes.
+) -> tuple[list[list[_SqlPart]], bool]:
+    """Flatten a SQL argument expression into ``(resolved_branches, any_unresolved)``.
 
-    When ``resolve_var=True`` (top-level ``db.prepare(sql)``), resolves a local SQL variable
-    and its ``+=`` appends into segments. Inside ``+`` concatenation (``resolve_var=False``),
-    non-literal operands (including ``const`` column lists or raw variables) stay as dynamic
-    expression nodes so they are recorded as explicit placeholders and classified individually.
+    - Every branch is a list of static text strings and ``(expr_node, expr_ctx, use_byte)`` tuples.
+    - ``any_unresolved`` is ``True`` if the expression (or any assignment/return branch feeding it)
+      cannot be statically resolved (e.g., a function parameter or opaque imported builder call).
+    - ``+`` and ``.concat(...)`` chains are flattened iteratively without consuming ``depth`` (Item 6).
+    - Multiple assignments to a SQL variable are ALL flattened as separate branches (Item 4).
+    - Same-file function calls follow their return expressions with parameter substitution (Item 3).
     """
-    if depth > 6:
-        return []
+    if depth > _MAX_INDIRECTION_DEPTH:
+        return [], True
     n = _strip_wrappers(node)
     if n is None:
-        return []
+        return [], True
 
-    # Plain string literal
+    # 1. Plain string literal (or substitution-free template string)
     lit = _string_literal_value(n, src)
     if lit is not None:
-        return [lit]
+        return [[lit]], False
 
-    # Template literal with `${expr}` substitutions
+    # 2. Template literal with `${expr}` substitutions
     if n.type == "template_string":
-        parts: list[str | Node] = []
+        parts: list[_SqlPart] = []
         for ch in n.children:
-            if ch.type in ("string_fragment", "escape_sequence"):
+            if ch.type == "string_fragment":
                 parts.append(_text(ch, src))
+            elif ch.type == "escape_sequence":
+                parts.append(_unescape_js_string(_text(ch, src)))
             elif ch.type == "template_substitution":
                 inner = [c for c in ch.named_children if c.type != "comment"]
                 if inner:
-                    parts.append(inner[0])
-        return parts
+                    parts.append((inner[0], ctx, inner[0].start_byte))
+        return [parts], False
 
-    # String concatenation: `a + b`
+    # 3. String concatenation (`a + b + c + ...`) — iterative spine walk (Item 6)
     if n.type == "binary_expression" and _text(n.child_by_field_name("operator"), src) == "+":
-        left = n.child_by_field_name("left")
-        right = n.child_by_field_name("right")
-        l_parts = _flatten_sql_expr(left, src, ctx, resolve_var=False, depth=depth + 1, visiting=visiting)
-        r_parts = _flatten_sql_expr(right, src, ctx, resolve_var=False, depth=depth + 1, visiting=visiting)
-        if not l_parts and left is not None:
-            l_parts = [left]
-        if not r_parts and right is not None:
-            r_parts = [right]
-        return l_parts + r_parts
+        operands = _collect_plus_operands(n, src)
+        parts = []
+        for op_node in operands:
+            sub_branches, sub_unres = _flatten_sql_branches(
+                op_node,
+                src,
+                ctx,
+                use_byte=op_node.start_byte,
+                resolve_var=False,
+                in_loop=in_loop,
+                depth=depth,
+                visiting=visiting,
+            )
+            if not sub_unres and len(sub_branches) == 1:
+                parts.extend(sub_branches[0])
+            else:
+                parts.append((op_node, ctx, op_node.start_byte))
+        return [parts], False
 
-    # Static array join: `['SELECT id', 'FROM tasks', 'WHERE id = ?'].join(' ')`
-    if resolve_var and n.type == "call_expression":
-        fn = _strip_wrappers(n.child_by_field_name("function"))
-        args = n.child_by_field_name("arguments")
-        if fn is not None and fn.type == "member_expression":
-            obj = _strip_wrappers(fn.child_by_field_name("object"))
-            prop = fn.child_by_field_name("property")
-            if obj is not None and obj.type == "array" and prop is not None and _text(prop, src) == "join":
-                sep = ","
-                if args is not None:
-                    arg_nodes = [c for c in args.named_children if c.type != "comment"]
-                    if arg_nodes:
-                        maybe_sep = _string_literal_value(arg_nodes[0], src)
-                        if maybe_sep is None:
-                            return []
-                        sep = maybe_sep
-                out: list[str | Node] = []
-                elems = [c for c in obj.named_children if c.type != "comment"]
-                for idx, elem in enumerate(elems):
-                    if idx > 0:
-                        out.append(sep)
-                    ep = _flatten_sql_expr(elem, src, ctx, resolve_var=False, depth=depth + 1, visiting=visiting)
-                    out.extend(ep if ep else [elem])
-                return out
+    # 4. Call expressions: `.concat(...)`, static `[...].join(sep)`, same-file builder calls
+    if n.type == "call_expression":
+        # 4a. String `.concat(...)` chain (Item 3)
+        chain = _collect_concat_chain(n, src)
+        if chain is not None:
+            base_node, concat_args = chain
+            base_branches, base_unres = _flatten_sql_branches(
+                base_node,
+                src,
+                ctx,
+                use_byte=base_node.start_byte,
+                resolve_var=resolve_var,
+                in_loop=in_loop,
+                depth=depth,
+                visiting=visiting,
+            )
+            if base_unres or not base_branches:
+                return [], True
+            arg_parts: list[_SqlPart] = []
+            for a_node in concat_args:
+                a_branches, a_unres = _flatten_sql_branches(
+                    a_node,
+                    src,
+                    ctx,
+                    use_byte=a_node.start_byte,
+                    resolve_var=False,
+                    in_loop=in_loop,
+                    depth=depth,
+                    visiting=visiting,
+                )
+                if not a_unres and len(a_branches) == 1:
+                    arg_parts.extend(a_branches[0])
+                else:
+                    arg_parts.append((a_node, ctx, a_node.start_byte))
+            return [b + arg_parts for b in base_branches], False
 
-    # Local SQL variable (`const sql = ...; db.prepare(sql)` or `let sql = '...'; sql += '...'`)
+        if resolve_var:
+            fn = _strip_wrappers(n.child_by_field_name("function"))
+            args = n.child_by_field_name("arguments")
+
+            # 4b. Static array join: `['SELECT id', 'FROM tasks', 'WHERE id = ?'].join(' ')`
+            if fn is not None and fn.type == "member_expression":
+                obj = _strip_wrappers(fn.child_by_field_name("object"))
+                prop = fn.child_by_field_name("property")
+                if obj is not None and obj.type == "array" and prop is not None and _text(prop, src) == "join":
+                    sep = ","
+                    if args is not None:
+                        arg_nodes = [c for c in args.named_children if c.type != "comment"]
+                        if arg_nodes:
+                            maybe_sep = _string_literal_value(arg_nodes[0], src)
+                            if maybe_sep is None:
+                                return [], True
+                            sep = maybe_sep
+                    out: list[_SqlPart] = []
+                    elems = [c for c in obj.named_children if c.type != "comment"]
+                    if any(e.type == "spread_element" for e in elems):
+                        return [], True
+                    for idx, elem in enumerate(elems):
+                        if idx > 0:
+                            out.append(sep)
+                        eb, e_unres = _flatten_sql_branches(
+                            elem,
+                            src,
+                            ctx,
+                            use_byte=elem.start_byte,
+                            resolve_var=False,
+                            in_loop=in_loop,
+                            depth=depth,
+                            visiting=visiting,
+                        )
+                        if not e_unres and len(eb) == 1:
+                            out.extend(eb[0])
+                        else:
+                            out.append((elem, ctx, elem.start_byte))
+                    return [out], False
+
+            # 4c. Same-file SQL builder function return following (Item 3)
+            if fn is not None and fn.type == "identifier":
+                callee_name = _text(fn, src)
+                vkey = f"fn::{callee_name}"
+                local_fn = ctx.lookup_func(callee_name)
+                if local_fn is not None and vkey not in visiting:
+                    return _flatten_same_file_call(local_fn, args, src, ctx, use_byte, depth, visiting | {vkey})
+
+        return [], True
+
+    # 5. Ternary SQL expression (`cond ? 'SELECT ...' : 'SELECT ...'`)
+    if resolve_var and n.type == "ternary_expression":
+        c_branches, c_unres = _flatten_sql_branches(
+            n.child_by_field_name("consequence"),
+            src,
+            ctx,
+            use_byte=use_byte,
+            resolve_var=True,
+            in_loop=in_loop,
+            depth=depth,
+            visiting=visiting,
+        )
+        a_branches, a_unres = _flatten_sql_branches(
+            n.child_by_field_name("alternative"),
+            src,
+            ctx,
+            use_byte=use_byte,
+            resolve_var=True,
+            in_loop=in_loop,
+            depth=depth,
+            visiting=visiting,
+        )
+        return c_branches + a_branches, (c_unres or a_unres)
+
+    # 6. Local or module SQL variable (`const sql = ...`, `let sql = ...; if (q) sql = ...;`, `sql += ...`)
     if resolve_var and n.type == "identifier":
         vname = _text(n, src)
         if vname in visiting:
-            return []
+            return [], True
+
+        # Parameter SQL variable (`function run(db, sql) { db.prepare(sql) }`) is unresolved (Item 3).
+        if vname in ctx.param_subst:
+            arg_node, caller_ctx, caller_use_byte = ctx.param_subst[vname]
+            return _flatten_sql_branches(
+                arg_node,
+                src,
+                caller_ctx,
+                use_byte=caller_use_byte,
+                resolve_var=True,
+                in_loop=in_loop,
+                depth=depth + 1,
+                visiting=visiting | {vname},
+            )
+        if vname in ctx.param_names:
+            return [], True
+
         next_v = visiting | {vname}
-        init = ctx.lookup_const(vname)
-        if init is None and vname in ctx.var_assignments and ctx.var_assignments[vname]:
-            init = ctx.var_assignments[vname][0]
-        if init is None:
-            return []  # Function parameter or external opaque SQL string
-        parts = _flatten_sql_expr(init, src, ctx, resolve_var=True, depth=depth + 1, visiting=next_v)
-        for append_rhs in ctx.string_appends.get(vname, []):
-            ap = _flatten_sql_expr(append_rhs, src, ctx, resolve_var=False, depth=depth + 1, visiting=next_v)
-            parts.extend(ap if ap else [append_rhs])
-        return parts
+        all_assigns = ctx.var_assignments.get(vname, [])
+        if all_assigns:
+            # Include all assignments occurring before the call (or all in scope if inside a loop) (Item 4).
+            assigns = all_assigns if in_loop else [a for a in all_assigns if a.start_byte < use_byte]
+            if not assigns:
+                return [], True
+        else:
+            mod_init = ctx.module_consts.get(vname)
+            if mod_init is None:
+                return [], True
+            assigns = [mod_init]
 
-    return []
+        all_appends = ctx.string_appends.get(vname, [])
+        appends = all_appends if in_loop else [ap for ap in all_appends if ap.start_byte < use_byte]
+
+        append_parts: list[_SqlPart] = []
+        for ap in appends:
+            ab, a_unres = _flatten_sql_branches(
+                ap,
+                src,
+                ctx,
+                use_byte=ap.start_byte,
+                resolve_var=False,
+                in_loop=in_loop,
+                depth=depth + 1,
+                visiting=next_v,
+            )
+            if not a_unres and len(ab) == 1:
+                append_parts.extend(ab[0])
+            else:
+                append_parts.append((ap, ctx, ap.start_byte))
+
+        branches: list[list[_SqlPart]] = []
+        any_unres = False
+        for a in assigns:
+            ab, a_unres = _flatten_sql_branches(
+                a,
+                src,
+                ctx,
+                use_byte=a.start_byte,
+                resolve_var=True,
+                in_loop=in_loop,
+                depth=depth + 1,
+                visiting=next_v,
+            )
+            if a_unres or not ab:
+                any_unres = True
+            for br in ab:
+                branches.append(br + append_parts if append_parts else br)
+        return branches, any_unres
+
+    return [], True
 
 
-def _build_sql_and_interpolations(
+def _flatten_same_file_call(
+    callee_fn: Node,
+    call_args: Node | None,
+    src: bytes,
+    caller_ctx: _ScopeContext,
+    caller_use_byte: int,
+    depth: int,
+    visiting: frozenset[str],
+) -> tuple[list[list[_SqlPart]], bool]:
+    """Follow return expression(s) of a same-file SQL builder function (Item 3)."""
+    body = callee_fn.child_by_field_name("body")
+    if body is None:
+        return [], True
+
+    callee_ctx = _collect_function_scope_bindings(
+        callee_fn,
+        src,
+        caller_ctx.module_consts,
+        caller_ctx.module_func_nodes,
+        caller_ctx.module_tainted_collections,
+    )
+    formal_params = _extract_param_names(callee_fn, src)
+    arg_nodes = [c for c in call_args.named_children if c.type != "comment"] if call_args is not None else []
+    for idx, pname in enumerate(formal_params):
+        if idx < len(arg_nodes) and not callee_ctx.var_reassign_bytes.get(pname):
+            callee_ctx.param_subst[pname] = (arg_nodes[idx], caller_ctx, caller_use_byte)
+
+    if body.type != "statement_block":
+        return _flatten_sql_branches(
+            body,
+            src,
+            callee_ctx,
+            use_byte=body.start_byte,
+            resolve_var=True,
+            depth=depth + 1,
+            visiting=visiting,
+        )
+
+    returns = _collect_return_statements(body)
+    if not returns:
+        return [], True
+
+    all_branches: list[list[_SqlPart]] = []
+    any_unres = False
+    for r_expr, r_byte in returns:
+        if r_expr is None:
+            any_unres = True
+            continue
+        rb, r_unres = _flatten_sql_branches(
+            r_expr,
+            src,
+            callee_ctx,
+            use_byte=r_byte,
+            resolve_var=True,
+            depth=depth + 1,
+            visiting=visiting,
+        )
+        if r_unres or not rb:
+            any_unres = True
+        all_branches.extend(rb)
+    return all_branches, any_unres
+
+
+def _build_sql_and_analysis(
     sql_arg: Node | None,
     src: bytes,
     ctx: _ScopeContext,
-) -> tuple[str, bool, list[str], list[str], bool]:
-    """Build normalized ``sql_text`` with ``${0}`` placeholders and classify each interpolated expression."""
-    raw_parts = _flatten_sql_expr(sql_arg, src, ctx)
-    if not raw_parts:
-        return "", False, [], [], False
+    *,
+    use_byte: int,
+    in_loop: bool,
+) -> tuple[str, bool, bool, list[str], list[str], bool, str, list[str], list[str], int, bool]:
+    """Resolve *sql_arg*, classify all interpolations, and run SQL analysis across all branches.
 
-    text_chunks: list[str] = []
+    Returns ``(sql_text, sql_resolved, interpolates, interp_kinds, interp_exprs, is_injectable,
+    operation, tables_read, tables_written, placeholder_count, has_limit)``.
+    """
+    branches, any_unres = _flatten_sql_branches(sql_arg, src, ctx, use_byte=use_byte, in_loop=in_loop)
+    if not branches:
+        return "", False, False, [], [], False, "other", [], [], 0, False
+
     interp_kinds: list[str] = []
     interp_exprs: list[str] = []
+    branch_sqls: list[str] = []
 
-    for part in raw_parts:
-        if isinstance(part, str):
-            text_chunks.append(part)
-        else:
-            idx = len(interp_kinds)
-            kind = _classify_expr(part, src, ctx)
-            expr_text = " ".join(_text(part, src).split())[:_MAX_EXPR_LEN]
-            interp_kinds.append(kind)
-            interp_exprs.append(expr_text)
-            text_chunks.append(f"${{{idx}}}")
+    for br in branches:
+        chunks: list[str] = []
+        for part in br:
+            if isinstance(part, str):
+                chunks.append(part)
+            else:
+                expr_node, expr_ctx, expr_use_byte = part
+                idx = len(interp_kinds)
+                kind = _classify_expr(expr_node, src, expr_ctx, use_byte=expr_use_byte)
+                expr_text = " ".join(_text(expr_node, src).split())[:_MAX_EXPR_LEN]
+                interp_kinds.append(kind)
+                interp_exprs.append(expr_text)
+                chunks.append(f"${{{idx}}}")
+        branch_sql = " ".join("".join(chunks).split())
+        if branch_sql:
+            branch_sqls.append(branch_sql)
 
-    sql_text = " ".join("".join(text_chunks).split())[:_MAX_SQL_LEN]
+    sql_resolved = not any_unres and bool(branch_sqls)
     interpolates = bool(interp_kinds)
-    is_injectable = "raw_variable" in interp_kinds
-    return sql_text, interpolates, interp_kinds, interp_exprs, is_injectable
+    is_injectable = any(k in _UNSAFE_INTERP_KINDS for k in interp_kinds)
+
+    if not branch_sqls:
+        return "", False, interpolates, interp_kinds, interp_exprs, is_injectable, "other", [], [], 0, False
+
+    # Analyze each branch individually so multi-assignment branches merge accurately (Item 4).
+    ops: list[str] = []
+    reads: set[str] = set()
+    writes: set[str] = set()
+    ph_counts: list[int] = []
+    limits: list[bool] = []
+    for b_sql in branch_sqls:
+        b_op, b_reads, b_writes, b_ph, b_lim = analyze_d1_sql(b_sql)
+        ops.append(b_op)
+        reads.update(b_reads)
+        writes.update(b_writes)
+        ph_counts.append(b_ph)
+        limits.append(b_lim)
+
+    unique_ops = set(ops)
+    if len(unique_ops) == 1:
+        operation = ops[0]
+    else:
+        non_other = unique_ops - {"other"}
+        operation = next(iter(non_other)) if len(non_other) == 1 else "other"
+
+    placeholder_count = ph_counts[0] if len(set(ph_counts)) == 1 else -1
+    has_limit = all(limits) if sql_resolved else False
+    sql_text = ("; ".join(branch_sqls))[:_MAX_SQL_LEN] if sql_resolved else ""
+
+    return (
+        sql_text,
+        sql_resolved,
+        interpolates,
+        interp_kinds,
+        interp_exprs,
+        is_injectable,
+        operation if sql_resolved else "other",
+        sorted(reads) if sql_resolved else [],
+        sorted(writes) if sql_resolved else [],
+        placeholder_count if sql_resolved else 0,
+        has_limit,
+    )
 
 
 # ------------------------------------------------------------------
@@ -1226,6 +2465,7 @@ def _count_bind_args(bind_call: Node, src: bytes, ctx: _ScopeContext) -> int:
                     init = ctx.lookup_const(arr_name)
                     if (
                         init is not None
+                        and not ctx.is_collection_tainted(arr_name)
                         and (_strip_wrappers(init) or init).type == "array"
                         and not ctx.array_pushes.get(arr_name)
                     ):
@@ -1294,7 +2534,6 @@ def _is_inside_loop(node: Node, stop_node: Node | None, src: bytes) -> bool:
         if cur.type in _LOOP_STATEMENT_NODES:
             return True
         if cur.type in ("arrow_function", "function_expression", "function"):
-            # Check whether this callback is passed to `.map`/`.forEach`/etc.
             arg_parent = cur.parent
             while arg_parent is not None and arg_parent.type in _TYPE_WRAPPER_NODES:
                 arg_parent = arg_parent.parent
@@ -1336,9 +2575,16 @@ def _enclosing_batch_call(
 # ------------------------------------------------------------------
 
 
-def _collect_module_consts_and_funcs(root: Node, src: bytes) -> tuple[dict[str, Node], dict[str, Node]]:
+def _collect_module_consts_and_funcs(root: Node, src: bytes) -> tuple[dict[str, Node], dict[str, Node], frozenset[str]]:
     consts: dict[str, Node] = {}
     funcs: dict[str, Node] = {}
+    tainted: set[str] = set()
+
+    def scan_mutations(node: Node) -> None:
+        _record_collection_mutations(node, src, tainted)
+        for ch in node.children:
+            if ch.type not in _FUNC_SCOPE_NODES:
+                scan_mutations(ch)
 
     def record_decl(node: Node) -> None:
         if node.type == "lexical_declaration":
@@ -1360,6 +2606,8 @@ def _collect_module_consts_and_funcs(root: Node, src: bytes) -> tuple[dict[str, 
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 funcs[_text(name_node, src)] = node
+        else:
+            scan_mutations(node)
 
     for child in root.children:
         if child.type == "export_statement":
@@ -1369,7 +2617,7 @@ def _collect_module_consts_and_funcs(root: Node, src: bytes) -> tuple[dict[str, 
         else:
             record_decl(child)
 
-    return consts, funcs
+    return consts, funcs, frozenset(tainted)
 
 
 def _extract_class_d1_props(cls_node: Node, src: bytes) -> dict[str, str | None]:
@@ -1398,7 +2646,7 @@ def _extract_class_d1_props(cls_node: Node, src: bytes) -> dict[str, str | None]
                             props[_text(pat, src)] = None
             mbody = member.child_by_field_name("body")
             if mbody is not None:
-                # Look for `this.db = env.DB;`
+
                 def walk_ctor(n: Node) -> None:
                     if n.type == "assignment_expression":
                         left = _strip_wrappers(n.child_by_field_name("left"))
@@ -1519,11 +2767,9 @@ def extract_d1_queries_from_ast(
     classes: list[ParsedClass],
 ) -> list[ParsedD1Query]:
     """Extract all Cloudflare D1 queries from one production JS/TS AST."""
-    module_consts, module_func_nodes = _collect_module_consts_and_funcs(root, src)
+    module_consts, module_func_nodes, module_tainted = _collect_module_consts_and_funcs(root, src)
     results: list[ParsedD1Query] = []
 
-    # Map (start_line, end_line) of each ParsedFunction so nested route handlers get
-    # their own scope boundary for `in_loop` and local variable tracking.
     parsed_func_lines: dict[tuple[int, int], str] = {}
     for fn in functions:
         parsed_func_lines[(fn.start_line, fn.end_line)] = fn.qualified_name
@@ -1540,7 +2786,7 @@ def extract_d1_queries_from_ast(
         d1_typed_vars: set[str],
         d1_this_props: dict[str, str | None],
     ) -> None:
-        ctx = _collect_function_scope_bindings(scope_node, src, module_consts, module_func_nodes)
+        ctx = _collect_function_scope_bindings(scope_node, src, module_consts, module_func_nodes, module_tainted)
         stmt_vars: dict[str, ParsedD1Query] = {}
         batch_array_vars: dict[str, list[ParsedD1Query]] = {}
 
@@ -1552,7 +2798,6 @@ def extract_d1_queries_from_ast(
             cur_d1: set[str],
             cur_this: dict[str, str | None],
         ) -> None:
-            # Enter class declarations to capture `this.db` fields
             if node.type in ("class_declaration", "abstract_class_declaration", "class"):
                 cls_props = _extract_class_d1_props(node, src)
                 body = node.child_by_field_name("body")
@@ -1561,13 +2806,10 @@ def extract_d1_queries_from_ast(
                         walk(ch, cur_env, cur_shadow, cur_bind, cur_d1, cls_props)
                 return
 
-            # Nested function scope
             if node != scope_node and node.type in _FUNC_SCOPE_NODES:
                 n_env, n_shadow, n_bind, n_d1 = _apply_params(node, src, cur_env, cur_shadow, cur_bind, cur_d1)
                 span_key = (node.start_point[0] + 1, node.end_point[0] + 1)
                 if span_key in parsed_func_lines:
-                    # Independent ParsedFunction (named function, class method, inline route handler):
-                    # analyze with its own ScopeContext and loop boundary.
                     extract_in_scope(node, parsed_func_lines[span_key], n_env, n_shadow, n_bind, n_d1, cur_this)
                     return
                 body = node.child_by_field_name("body")
@@ -1583,8 +2825,6 @@ def extract_d1_queries_from_ast(
                     walk(ch, b_env, cur_shadow, b_bind, b_d1, cur_this)
                 return
 
-            # Track `const db = env.DB`, `const { DB } = c.env`, `const stmt = db.prepare(...)`,
-            # `const stmts = items.map(x => db.prepare(...))`
             if node.type == "variable_declarator":
                 name_node = node.child_by_field_name("name")
                 val_node = node.child_by_field_name("value")
@@ -1622,19 +2862,15 @@ def extract_d1_queries_from_ast(
                             elif _type_annotation_is_d1(type_node, src):
                                 cur_d1.add(vname)
 
-                        # Track prepared statement or statement-array variable
                         if len(added) == 1:
                             vn = _strip_wrappers(val_node)
                             if vn is not None and vn.type == "call_expression":
                                 stmt_vars[vname] = added[0]
-                            elif vn is not None and vn.type == "array":
-                                batch_array_vars[vname] = list(added)
                             else:
                                 batch_array_vars[vname] = list(added)
                         elif len(added) > 1:
                             batch_array_vars[vname] = list(added)
-                        elif val_node is not None:
-                            # Handle `const bound = stmt.bind(x)`
+                        else:
                             vn = _strip_wrappers(val_node)
                             if vn is not None and vn.type == "call_expression":
                                 fn = _strip_wrappers(vn.child_by_field_name("function"))
@@ -1667,18 +2903,12 @@ def extract_d1_queries_from_ast(
                         )
                         if resolved_b is not None:
                             bname, is_d1_typed = resolved_b
-                            sql_text, interps, kinds, exprs, is_inj = _build_sql_and_interpolations(
-                                arg_nodes[0], src, ctx
-                            )
-                            op, reads, writes, ph_count, has_limit = analyze_d1_sql(sql_text)
                             if mname == "prepare":
                                 has_bind, bind_count, terminal, chain_node = _inspect_prepare_chain(node, src, ctx)
                                 batch_call = _enclosing_batch_call(chain_node, scope_node, src)
                                 in_batch = batch_call is not None
                                 if in_batch and not terminal:
                                     terminal = "batch"
-                                # A `.prepare()` inside `db.batch(items.map(...))` executes in ONE batch call;
-                                # only mark `in_loop=True` if the `.batch(...)` call itself sits inside a loop.
                                 in_loop = (
                                     _is_inside_loop(batch_call, scope_node, src)
                                     if batch_call is not None
@@ -1687,6 +2917,26 @@ def extract_d1_queries_from_ast(
                             else:
                                 has_bind, bind_count, terminal, in_batch = False, 0, "exec", False
                                 in_loop = _is_inside_loop(node, scope_node, src)
+
+                            (
+                                sql_text,
+                                sql_resolved,
+                                interps,
+                                kinds,
+                                exprs,
+                                is_inj,
+                                op,
+                                reads,
+                                writes,
+                                ph_count,
+                                has_limit,
+                            ) = _build_sql_and_analysis(
+                                arg_nodes[0],
+                                src,
+                                ctx,
+                                use_byte=node.start_byte,
+                                in_loop=in_loop,
+                            )
 
                             line_num = node.start_point[0] + 1
                             caller = scope_qname or _find_enclosing_function_qname(line_num, functions, classes)
@@ -1702,6 +2952,7 @@ def extract_d1_queries_from_ast(
                                     terminal_method=terminal,
                                     in_batch=in_batch,
                                     sql_text=sql_text,
+                                    sql_resolved=sql_resolved,
                                     operation=op,
                                     tables_read=reads,
                                     tables_written=writes,
@@ -1733,7 +2984,7 @@ def extract_d1_queries_from_ast(
                                 batch_array_vars.setdefault(arr_name, []).append(q)
                             return
 
-                    # 3. `db.batch([s1, s2])` or `db.batch(stmts)` — link tracked stmt vars / arrays
+                    # 3. `db.batch([s1, s2])` or `db.batch(stmts)`
                     if mname == "batch" and arg_nodes:
                         resolved_b = _extract_binding_from_expr(
                             obj, src, cur_env, cur_shadow, cur_bind, cur_d1, cur_this
@@ -1760,12 +3011,11 @@ def extract_d1_queries_from_ast(
                                         if not q.terminal_method:
                                             q.terminal_method = "batch"
                                         q.in_loop = batch_in_loop
-                            # Still walk children so inline `db.prepare(...)` inside `db.batch([...])` are visited!
                             for ch in args.children:
                                 walk(ch, cur_env, cur_shadow, cur_bind, cur_d1, cur_this)
                             return
 
-                    # 4. Separate `stmt.bind(...)` / `stmt.bind(...).all()` / `stmt.all()` / `.first()` / `.run()` / `.raw()`
+                    # 4. Separate `stmt.bind(...)` / `stmt.all()` / `.first()` / `.run()` / `.raw()`
                     if obj is not None:
                         obj_s = _strip_wrappers(obj)
                         if obj_s is not None and obj_s.type == "identifier" and _text(obj_s, src) in stmt_vars:
@@ -1831,7 +3081,6 @@ def reconcile_d1_queries(
             bundles.append(ReconciledWorkerD1Queries(worker_config_id=wc_id))
             continue
 
-        # Map binding name -> Binding node (prefer top-level env="" over named envs).
         bindings_by_name: dict[str, ReconciledBinding] = {}
         d1_bindings: dict[str, ReconciledBinding] = {}
         for b in item.bindings:
@@ -1858,7 +3107,6 @@ def reconcile_d1_queries(
                 if binding_name:
                     cand = bindings_by_name.get(binding_name)
                     if cand is not None:
-                        # Skip non-D1 wrangler bindings (e.g. a KV/R2/DO/Queue binding that happens to have .exec/.batch)
                         if cand.in_wrangler and cand.kind != "d1":
                             continue
                         resolved_binding = cand
@@ -1866,8 +3114,6 @@ def reconcile_d1_queries(
                     resolved_binding = single_d1
                     binding_name = single_d1.name
 
-                # Re-check innermost enclosing function in case WorkerEntryPoint synthesized inline handlers
-                # after `parse_file` ran.
                 caller_qname = q.caller_qualified_name
                 if not caller_qname:
                     caller_qname = _find_enclosing_function_qname(q.line, pf.functions, pf.classes)
@@ -1896,6 +3142,7 @@ def reconcile_d1_queries(
                         terminal_method=q.terminal_method,
                         in_batch=q.in_batch,
                         sql_text=q.sql_text,
+                        sql_resolved=q.sql_resolved,
                         operation=q.operation,
                         tables_read=list(q.tables_read),
                         tables_written=list(q.tables_written),
