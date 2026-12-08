@@ -4799,6 +4799,9 @@ class QueryEngine:
                    coalesce(q.operation, 'other') AS operation,
                    coalesce(q.tables_read, []) AS tables_read,
                    coalesce(q.tables_written, []) AS tables_written,
+                   coalesce(q.missing_tables_read, []) AS missing_tables_read,
+                   coalesce(q.missing_tables_written, []) AS missing_tables_written,
+                   coalesce(q.has_unknown_table, false) AS has_unknown_table,
                    coalesce(q.interpolates, false) AS interpolates,
                    coalesce(q.interpolation_kinds, []) AS interpolation_kinds,
                    coalesce(q.interpolation_exprs, []) AS interpolation_exprs,
@@ -4821,10 +4824,14 @@ class QueryEngine:
         loop_queries: list[dict[str, Any]] = []
         unbounded_selects: list[dict[str, Any]] = []
         bind_mismatches: list[dict[str, Any]] = []
+        missing_table_queries: list[dict[str, Any]] = []
 
         for row in rows:
             reads = list(row.get("tables_read") or [])
             writes = list(row.get("tables_written") or [])
+            missing_reads = list(row.get("missing_tables_read") or [])
+            missing_writes = list(row.get("missing_tables_written") or [])
+            has_unknown_table = bool(row.get("has_unknown_table"))
             if table_filter is not None and not any(t.lower() == table_filter for t in reads + writes):
                 continue
 
@@ -4869,6 +4876,9 @@ class QueryEngine:
                 "operation": row["operation"],
                 "tables_read": reads,
                 "tables_written": writes,
+                "missing_tables_read": missing_reads,
+                "missing_tables_written": missing_writes,
+                "has_unknown_table": has_unknown_table,
                 "interpolates": interpolates,
                 "interpolations": interpolations,
                 "is_injectable": bool(row.get("is_injectable")),
@@ -4899,6 +4909,8 @@ class QueryEngine:
                 unbounded_selects.append(entry)
             if bind_mismatch:
                 bind_mismatches.append(entry)
+            if missing_reads or missing_writes:
+                missing_table_queries.append(entry)
 
         return {
             "total": len(queries),
@@ -4909,6 +4921,346 @@ class QueryEngine:
             "loop_queries": loop_queries,
             "unbounded_selects": unbounded_selects,
             "bind_mismatches": bind_mismatches,
+            "missing_table_queries": missing_table_queries,
+        }
+
+    def get_d1_tables(
+        self,
+        scope: str | None = None,
+        binding_name: str | None = None,
+        table: str | None = None,
+        unresolved: bool | None = None,
+    ) -> dict[str, Any]:
+        """Return Cloudflare D1 tables, columns, indexes, and query-to-table facts replayed from migrations.
+
+        Supports filtering by ``scope``, ``binding_name``, ``table`` (case-insensitive table name),
+        and ``unresolved`` (``True`` returns tables with ``sql_resolved = false`` or unresolved
+        migrations; missing ``sql_resolved`` / ``migrations_resolved`` flags default to ``false``).
+
+        Returns ``tables`` (with ordered ``columns``, ``indexes``, ``readers``, ``writers``),
+        ``bindings``, ``dropped_tables``, ``unresolved_migrations``, ``missing_tables``, and
+        ``unknown_table_queries``.
+        """
+        clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if scope is not None:
+            clauses.append("t.scope = $scope")
+            params["scope"] = scope
+        if binding_name is not None:
+            clauses.append("t.binding_name = $binding_name")
+            params["binding_name"] = binding_name
+        if unresolved is not None:
+            clauses.append("coalesce(t.sql_resolved, false) = $sql_resolved")
+            params["sql_resolved"] = not bool(unresolved)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        table_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:HAS_D1_TABLE]->(t:D1Table)
+            {where_sql}
+            OPTIONAL MATCH (b:Binding)-[:DEFINES_D1_TABLE]->(t)
+            RETURN t.id AS id,
+                   t.scope AS scope,
+                   t.config_file_path AS config_file_path,
+                   coalesce(w.name, '') AS worker_name,
+                   coalesce(b.name, t.binding_name, '') AS binding_name,
+                   coalesce(b.resource, t.database_name, '') AS database_name,
+                   coalesce(t.migrations_dir, b.migrations_dir, '') AS migrations_dir,
+                   t.name AS name,
+                   coalesce(t.created_in, t.file_path, '') AS created_in,
+                   coalesce(t.last_modified_in, t.file_path, '') AS last_modified_in,
+                   coalesce(t.migration_files, []) AS migration_files,
+                   coalesce(t.primary_key, []) AS primary_key,
+                   coalesce(t.indexes, []) AS indexes,
+                   coalesce(t.index_names, []) AS index_names,
+                   coalesce(t.without_rowid, false) AS without_rowid,
+                   coalesce(t.strict, false) AS strict,
+                   coalesce(t.sql_resolved, false) AS sql_resolved
+            ORDER BY t.scope, t.binding_name, t.name
+            """,
+            params or None,
+        ).records
+
+        table_filter = table.strip().lower() if table is not None else None
+        filtered_rows = [
+            r for r in table_rows if table_filter is None or str(r.get("name") or "").lower() == table_filter
+        ]
+        table_ids = [str(r["id"]) for r in filtered_rows if r.get("id")]
+
+        cols_by_table: dict[str, list[dict[str, Any]]] = {}
+        readers_by_table: dict[str, list[dict[str, Any]]] = {}
+        writers_by_table: dict[str, list[dict[str, Any]]] = {}
+
+        if table_ids:
+            col_rows = self.graph.execute(
+                """
+                UNWIND $tids AS tid
+                MATCH (t:D1Table {id: tid})-[:HAS_D1_COLUMN]->(c:D1Column)
+                RETURN t.id AS tid,
+                       c.name AS name,
+                       coalesce(c.type, '') AS type,
+                       coalesce(c.nullable, true) AS nullable,
+                       coalesce(c.primary_key, false) AS primary_key,
+                       coalesce(c.unique, false) AS unique,
+                       coalesce(c.indexed, false) AS indexed,
+                       coalesce(c.has_default, false) AS has_default,
+                       coalesce(c.default_value, '') AS default_value,
+                       coalesce(c.references, '') AS references,
+                       coalesce(c.ordinal, 0) AS ordinal,
+                       coalesce(c.renamed_from, '') AS renamed_from
+                ORDER BY c.ordinal, c.name
+                """,
+                {"tids": table_ids},
+            ).records
+            for cr in col_rows:
+                tid = str(cr["tid"])
+                cols_by_table.setdefault(tid, []).append(
+                    {
+                        "name": cr["name"],
+                        "type": cr["type"],
+                        "nullable": bool(cr.get("nullable")),
+                        "primary_key": bool(cr.get("primary_key")),
+                        "unique": bool(cr.get("unique")),
+                        "indexed": bool(cr.get("indexed")),
+                        "has_default": bool(cr.get("has_default")),
+                        "default_value": cr["default_value"],
+                        "references": cr["references"],
+                        "ordinal": int(cr.get("ordinal") or 0),
+                        "renamed_from": cr["renamed_from"],
+                    }
+                )
+
+            access_rows = self.graph.execute(
+                """
+                UNWIND $tids AS tid
+                MATCH (q:D1Query)-[r]->(t:D1Table {id: tid})
+                WHERE type(r) IN ['READS_D1_TABLE', 'WRITES_D1_TABLE']
+                OPTIONAL MATCH (u)-[:EXECUTES_D1_QUERY]->(q)
+                RETURN t.id AS tid,
+                       type(r) AS rel_type,
+                       coalesce(u.qualified_name, u.path, q.caller_qualified_name, '') AS caller,
+                       coalesce(q.file_path, '') AS file_path,
+                       coalesce(q.line, 0) AS line
+                ORDER BY q.file_path, q.line, caller
+                """,
+                {"tids": table_ids},
+            ).records
+            for ar in access_rows:
+                tid = str(ar["tid"])
+                rec = {
+                    "caller": ar["caller"],
+                    "file_path": ar["file_path"],
+                    "line": int(ar.get("line") or 0),
+                }
+                if ar.get("rel_type") == "READS_D1_TABLE":
+                    readers_by_table.setdefault(tid, []).append(rec)
+                else:
+                    writers_by_table.setdefault(tid, []).append(rec)
+
+        tables: list[dict[str, Any]] = []
+        table_count_by_binding: dict[tuple[str, str], int] = {}
+        for row in filtered_rows:
+            tid = str(row["id"])
+            cols = cols_by_table.get(tid, [])
+            readers = readers_by_table.get(tid, [])
+            writers = writers_by_table.get(tid, [])
+            bkey = (str(row["scope"]), str(row["binding_name"]))
+            table_count_by_binding[bkey] = table_count_by_binding.get(bkey, 0) + 1
+            tables.append(
+                {
+                    "scope": row["scope"],
+                    "config_file_path": row["config_file_path"],
+                    "worker_name": row["worker_name"],
+                    "binding_name": row["binding_name"],
+                    "database_name": row["database_name"],
+                    "migrations_dir": row["migrations_dir"],
+                    "name": row["name"],
+                    "created_in": row["created_in"],
+                    "last_modified_in": row["last_modified_in"],
+                    "migration_files": list(row.get("migration_files") or []),
+                    "primary_key": list(row.get("primary_key") or []),
+                    "indexes": list(row.get("indexes") or []),
+                    "index_names": list(row.get("index_names") or []),
+                    "without_rowid": bool(row.get("without_rowid")),
+                    "strict": bool(row.get("strict")),
+                    "sql_resolved": bool(row.get("sql_resolved", False)),
+                    "columns": cols,
+                    "readers": readers,
+                    "writers": writers,
+                }
+            )
+
+        # Collect per-D1-binding migration status (dropped tables & unresolved DDL).
+        b_clauses = ["b.kind = 'd1'"]
+        b_params: dict[str, Any] = {}
+        if scope is not None:
+            b_clauses.append("b.scope = $scope")
+            b_params["scope"] = scope
+        if binding_name is not None:
+            b_clauses.append("b.name = $binding_name")
+            b_params["binding_name"] = binding_name
+        b_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:DECLARES_BINDING]->(b:Binding)
+            WHERE {" AND ".join(b_clauses)}
+            RETURN b.scope AS scope,
+                   b.name AS binding_name,
+                   coalesce(b.resource, '') AS database_name,
+                   coalesce(b.env, '') AS env,
+                   coalesce(b.migrations_dir, '') AS migrations_dir,
+                   coalesce(b.migration_files, []) AS migration_files,
+                   coalesce(b.dropped_d1_tables, []) AS dropped_d1_tables,
+                   coalesce(b.unresolved_migrations, []) AS unresolved_migrations,
+                   coalesce(b.migrations_resolved, false) AS migrations_resolved
+            ORDER BY b.scope, b.name, b.env
+            """,
+            b_params or None,
+        ).records
+
+        bindings_out: list[dict[str, Any]] = []
+        dropped_tables: list[dict[str, Any]] = []
+        unresolved_migrations: list[dict[str, Any]] = []
+        seen_binding_keys: set[tuple[str, str]] = set()
+        for br in b_rows:
+            bkey = (str(br["scope"]), str(br["binding_name"]))
+            if bkey in seen_binding_keys:
+                continue
+            seen_binding_keys.add(bkey)
+            unres_list = list(br.get("unresolved_migrations") or [])
+            dropped_list = list(br.get("dropped_d1_tables") or [])
+            m_resolved = bool(br.get("migrations_resolved", False))
+            bindings_out.append(
+                {
+                    "scope": br["scope"],
+                    "binding_name": br["binding_name"],
+                    "database_name": br["database_name"],
+                    "migrations_dir": br["migrations_dir"],
+                    "migration_files": list(br.get("migration_files") or []),
+                    "table_count": table_count_by_binding.get(bkey, 0),
+                    "dropped_tables": dropped_list,
+                    "migrations_resolved": m_resolved,
+                    "unresolved_migrations": unres_list,
+                }
+            )
+            for dt in dropped_list:
+                if table_filter is None or str(dt).lower() == table_filter:
+                    dropped_tables.append(
+                        {
+                            "scope": br["scope"],
+                            "binding_name": br["binding_name"],
+                            "database_name": br["database_name"],
+                            "table_name": dt,
+                        }
+                    )
+            for detail in unres_list:
+                unresolved_migrations.append(
+                    {
+                        "scope": br["scope"],
+                        "binding_name": br["binding_name"],
+                        "database_name": br["database_name"],
+                        "migrations_dir": br["migrations_dir"],
+                        "detail": detail,
+                    }
+                )
+
+        # Collect missing-table and unknown-table facts from D1Query nodes.
+        q_clauses = [
+            "(size(coalesce(q.missing_tables_read, [])) > 0 "
+            "OR size(coalesce(q.missing_tables_written, [])) > 0 "
+            "OR coalesce(q.has_unknown_table, false) = true)"
+        ]
+        q_params: dict[str, Any] = {}
+        if scope is not None:
+            q_clauses.append("q.scope = $scope")
+            q_params["scope"] = scope
+        if binding_name is not None:
+            q_clauses.append("q.binding_name = $binding_name")
+            q_params["binding_name"] = binding_name
+        q_rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:HAS_D1_QUERY]->(q:D1Query)
+            WHERE {" AND ".join(q_clauses)}
+            OPTIONAL MATCH (u)-[:EXECUTES_D1_QUERY]->(q)
+            OPTIONAL MATCH (q)-[:RUNS_ON_BINDING]->(b:Binding)
+            RETURN q.scope AS scope,
+                   coalesce(b.name, q.binding_name, '') AS binding_name,
+                   coalesce(b.resource, '') AS database_name,
+                   coalesce(u.qualified_name, u.path, q.caller_qualified_name, '') AS caller,
+                   coalesce(q.file_path, '') AS file_path,
+                   coalesce(q.line, 0) AS line,
+                   coalesce(q.operation, 'other') AS operation,
+                   coalesce(q.sql_text, '') AS sql_text,
+                   coalesce(q.missing_tables_read, []) AS missing_tables_read,
+                   coalesce(q.missing_tables_written, []) AS missing_tables_written,
+                   coalesce(q.has_unknown_table, false) AS has_unknown_table
+            ORDER BY q.scope, q.file_path, q.line
+            """,
+            q_params or None,
+        ).records
+
+        missing_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+        unknown_table_queries: list[dict[str, Any]] = []
+        for qr in q_rows:
+            loc = {
+                "caller": qr["caller"],
+                "file_path": qr["file_path"],
+                "line": int(qr.get("line") or 0),
+            }
+            for mt in list(qr.get("missing_tables_read") or []):
+                if table_filter is not None and str(mt).lower() != table_filter:
+                    continue
+                mkey = (str(qr["scope"]), str(qr["binding_name"]), str(mt))
+                entry = missing_by_key.setdefault(
+                    mkey,
+                    {
+                        "scope": qr["scope"],
+                        "binding_name": qr["binding_name"],
+                        "database_name": qr["database_name"],
+                        "table_name": mt,
+                        "read_by": [],
+                        "written_by": [],
+                    },
+                )
+                entry["read_by"].append(loc)
+            for mt in list(qr.get("missing_tables_written") or []):
+                if table_filter is not None and str(mt).lower() != table_filter:
+                    continue
+                mkey = (str(qr["scope"]), str(qr["binding_name"]), str(mt))
+                entry = missing_by_key.setdefault(
+                    mkey,
+                    {
+                        "scope": qr["scope"],
+                        "binding_name": qr["binding_name"],
+                        "database_name": qr["database_name"],
+                        "table_name": mt,
+                        "read_by": [],
+                        "written_by": [],
+                    },
+                )
+                entry["written_by"].append(loc)
+            if bool(qr.get("has_unknown_table")) and (table_filter is None or table_filter == "unknown"):
+                unknown_table_queries.append(
+                    {
+                        "scope": qr["scope"],
+                        "binding_name": qr["binding_name"],
+                        "caller": qr["caller"],
+                        "file_path": qr["file_path"],
+                        "line": int(qr.get("line") or 0),
+                        "operation": qr["operation"],
+                        "sql_text": qr["sql_text"],
+                    }
+                )
+
+        missing_tables = [missing_by_key[k] for k in sorted(missing_by_key)]
+
+        return {
+            "total": len(tables),
+            "tables": tables,
+            "bindings": bindings_out,
+            "dropped_tables": dropped_tables,
+            "unresolved_migrations": unresolved_migrations,
+            "missing_tables": missing_tables,
+            "unknown_table_queries": unknown_table_queries,
         }
 
     # ------------------------------------------------------------------

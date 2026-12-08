@@ -151,6 +151,9 @@ expected = [{ scope = "apps/worker", class_name = "TaskRoom", is_external = fals
 
 [d1_queries]                           # exact D1Query facts with caller, binding, sql_resolved, interpolation, bind, limit, and loop flags
 expected = [{ scope = "apps/worker", caller = "apps/worker/src/routes/tasks.ts::GET /:id", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = false }]
+
+[d1_tables]                            # exact D1Table & D1Column schema replayed from migrations with indexes and query counts
+expected = [{ scope = "apps/worker", binding = "DB", database = "task-board-db", name = "tasks", columns = ["id:TEXT", "title:TEXT", "status:TEXT", "created_at:TEXT", "archived:INTEGER"], renamed_columns = ["task_title->title"], primary_key = ["id"], indexes = ["idx_tasks_archived(archived)", "idx_tasks_status(status)"], sql_resolved = true, readers = 25, writers = 5 }]
 ```
 
 A section name the harness does not know is an error, so a misspelling cannot pass by

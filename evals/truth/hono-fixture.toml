@@ -257,3 +257,6 @@ expected = []
 
 [d1_queries]
 expected = []
+
+[d1_tables]
+expected = []

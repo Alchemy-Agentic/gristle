@@ -529,6 +529,9 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
         "coalesce(q.operation, 'other') AS operation, "
         "coalesce(q.tables_read, []) AS tables_read, "
         "coalesce(q.tables_written, []) AS tables_written, "
+        "coalesce(q.missing_tables_read, []) AS missing_tables_read, "
+        "coalesce(q.missing_tables_written, []) AS missing_tables_written, "
+        "coalesce(q.has_unknown_table, false) AS has_unknown_table, "
         "coalesce(q.interpolates, false) AS interpolates, "
         "coalesce(q.interpolation_kinds, []) AS interpolation_kinds, "
         "coalesce(q.is_injectable, false) AS is_injectable, "
@@ -542,12 +545,21 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
     def label(item: dict[str, Any]) -> str:
         reads = ",".join(sorted(item.get("tables_read") or [])) or "-"
         writes = ",".join(sorted(item.get("tables_written") or [])) or "-"
+        miss_r = ",".join(sorted(item.get("missing_tables_read") or [])) or "-"
+        miss_w = ",".join(sorted(item.get("missing_tables_written") or [])) or "-"
+        unk_tbl = bool(
+            item.get(
+                "has_unknown_table",
+                "unknown" in (item.get("tables_read") or []) or "unknown" in (item.get("tables_written") or []),
+            )
+        )
         ikinds = ",".join(item.get("interpolation_kinds") or []) or "-"
         return (
             f"{item['scope']} {item['caller']} -> {item.get('binding') or '-'} "
             f"{item.get('method', 'prepare')}(batch={bool(item.get('in_batch'))}) "
             f"resolved={bool(item.get('sql_resolved', True))} "
             f"{item['operation']} read=[{reads}] write=[{writes}] "
+            f"miss_r=[{miss_r}] miss_w=[{miss_w}] unk_tbl={unk_tbl} "
             f"interp={bool(item.get('interpolates'))}[{ikinds}] "
             f"injectable={bool(item.get('is_injectable'))} "
             f"bind={bool(item.get('has_bind'))}({int(item.get('bind_count', 0))}/{int(item.get('placeholder_count', 0))}) "
@@ -557,6 +569,86 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
     expected = [label(i) for i in entry["expected"]]
     got = [label(r) for r in rows]
     return [compare("d1 queries", "repository", expected, got, entry.get("known_gap"))]
+
+
+def check_d1_tables(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(WorkerConfig)-[:HAS_D1_TABLE]->(D1Table)`` facts with columns, indexes,
+    D1 binding links, and ``READS_D1_TABLE``/``WRITES_D1_TABLE`` counts."""
+    t_rows = _rows(
+        graph,
+        "MATCH (w:WorkerConfig)-[:HAS_D1_TABLE]->(t:D1Table) "
+        "OPTIONAL MATCH (b:Binding)-[:DEFINES_D1_TABLE]->(t) "
+        "RETURN t.id AS id, t.scope AS scope, "
+        "coalesce(b.name, t.binding_name, '') AS binding, "
+        "coalesce(b.resource, t.database_name, '') AS database, "
+        "t.name AS name, "
+        "coalesce(t.primary_key, []) AS primary_key, "
+        "coalesce(t.indexes, []) AS indexes, "
+        "coalesce(t.sql_resolved, false) AS sql_resolved",
+    )
+    col_rows = _rows(
+        graph,
+        "MATCH (t:D1Table)-[:HAS_D1_COLUMN]->(c:D1Column) "
+        "RETURN t.id AS tid, c.name AS name, coalesce(c.type, '') AS col_type, "
+        "coalesce(c.ordinal, 0) AS ordinal, coalesce(c.renamed_from, '') AS renamed_from "
+        "ORDER BY c.ordinal, c.name",
+    )
+    access_rows = _rows(
+        graph,
+        "MATCH (q:D1Query)-[r]->(t:D1Table) "
+        "WHERE type(r) IN ['READS_D1_TABLE', 'WRITES_D1_TABLE'] "
+        "RETURN t.id AS tid, type(r) AS rel_type, count(q) AS n",
+    )
+
+    cols_by_tid: dict[str, list[str]] = {}
+    renamed_by_tid: dict[str, list[str]] = {}
+    for cr in col_rows:
+        tid = cr["tid"]
+        col_sig = f"{cr['name']}:{cr['col_type']}" if cr["col_type"] else cr["name"]
+        cols_by_tid.setdefault(tid, []).append(col_sig)
+        if cr["renamed_from"]:
+            renamed_by_tid.setdefault(tid, []).append(f"{cr['renamed_from']}->{cr['name']}")
+
+    readers_by_tid: dict[str, int] = {}
+    writers_by_tid: dict[str, int] = {}
+    for ar in access_rows:
+        tid = ar["tid"]
+        if ar["rel_type"] == "READS_D1_TABLE":
+            readers_by_tid[tid] = int(ar["n"])
+        else:
+            writers_by_tid[tid] = int(ar["n"])
+
+    def label(item: dict[str, Any]) -> str:
+        cols = ",".join(item.get("columns") or []) or "-"
+        renamed = ",".join(sorted(item.get("renamed_columns") or [])) or "-"
+        pk = ",".join(item.get("primary_key") or []) or "-"
+        idxs = ",".join(sorted(item.get("indexes") or [])) or "-"
+        return (
+            f"{item['scope']} {item.get('binding') or '-'}({item.get('database') or '-'}) "
+            f"{item['name']} cols=[{cols}] renamed=[{renamed}] pk=[{pk}] "
+            f"idx=[{idxs}] resolved={bool(item.get('sql_resolved', True))} "
+            f"reads={int(item.get('readers', 0))} writes={int(item.get('writers', 0))}"
+        )
+
+    got_items = [
+        {
+            "scope": r["scope"],
+            "binding": r["binding"],
+            "database": r["database"],
+            "name": r["name"],
+            "columns": cols_by_tid.get(r["id"], []),
+            "renamed_columns": renamed_by_tid.get(r["id"], []),
+            "primary_key": list(r.get("primary_key") or []),
+            "indexes": list(r.get("indexes") or []),
+            "sql_resolved": bool(r.get("sql_resolved", False)),
+            "readers": readers_by_tid.get(r["id"], 0),
+            "writers": writers_by_tid.get(r["id"], 0),
+        }
+        for r in t_rows
+    ]
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(i) for i in got_items]
+    return [compare("d1 tables", "repository", expected, got, entry.get("known_gap"))]
 
 
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
@@ -581,6 +673,7 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "durable_objects": check_durable_objects,
     "do_migrations": check_do_migrations,
     "d1_queries": check_d1_queries,
+    "d1_tables": check_d1_tables,
 }
 
 

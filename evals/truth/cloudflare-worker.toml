@@ -266,4 +266,17 @@ expected = [
     { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::arrayAliasObjectLiteralQuery", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = true, interpolation_kinds = ["raw_variable"], is_injectable = true, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = true, in_loop = false },
     { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::arrayAliasArrayLiteralQuery", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = true, interpolation_kinds = ["raw_variable"], is_injectable = true, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = true, in_loop = false },
     { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::arrayAliasReturnedQuery", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = true, interpolation_kinds = ["raw_variable"], is_injectable = true, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = true, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::readMissingTable", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["missing_metrics"], tables_written = [], missing_tables_read = ["missing_metrics"], has_unknown_table = false, interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = true, in_loop = false },
+]
+
+# ---------------------------------------------------------------- D1 tables (from migrations)
+# Hand-verified from apps/worker/migrations/0001_initial.sql and 0002_evolve_tasks.sql
+# (default migrations_dir = "migrations" on DB -> task-board-db).
+# task_title was renamed to title, archived was added, legacy_flag was dropped,
+# and legacy_notes was dropped by 0002_evolve_tasks.sql.
+
+[d1_tables]
+expected = [
+    { scope = "apps/worker", binding = "DB", database = "task-board-db", name = "audit_log", columns = ["id:INTEGER", "action:TEXT", "actor:TEXT", "created_at:TEXT"], renamed_columns = [], primary_key = ["id"], indexes = ["idx_audit_log_actor(actor)"], sql_resolved = true, readers = 0, writers = 1 },
+    { scope = "apps/worker", binding = "DB", database = "task-board-db", name = "tasks", columns = ["id:TEXT", "title:TEXT", "status:TEXT", "created_at:TEXT", "archived:INTEGER"], renamed_columns = ["task_title->title"], primary_key = ["id"], indexes = ["idx_tasks_archived(archived)", "idx_tasks_status(status)"], sql_resolved = true, readers = 25, writers = 5 },
 ]
