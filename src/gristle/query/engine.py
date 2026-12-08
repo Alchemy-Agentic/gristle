@@ -4580,18 +4580,22 @@ class QueryEngine:
         self,
         scope: str | None = None,
         class_name: str | None = None,
+        env: str | None = None,
     ) -> dict[str, Any]:
         """Audit Cloudflare Durable Object classes against wrangler ``[[migrations]]`` and ``main`` exports.
 
-        Returns every reconciled ``DurableObject`` class, the ordered ``[[migrations]]`` list,
+        Returns every reconciled ``DurableObject`` class (per environment when ``[env.<name>]``
+        defines Durable Object migrations or bindings), the ordered ``[[migrations]]`` list,
         and structured mismatch buckets:
 
         - ``unmigrated_classes``: local DO classes (in code or bound) missing from ``[[migrations]]``.
-        - ``missing_classes``: active migrated or bound local DO classes missing from production code.
+        - ``missing_classes``: active migrated or bound local DO classes missing from production code
+          (excluding ``export_unresolved`` package re-exports).
         - ``not_exported_from_main``: local DO classes present in code but not exported from wrangler ``main``.
         - ``deleted_still_referenced``: classes deleted in ``[[migrations]]`` that are still bound or present in code.
         - ``renamed_still_referenced``: old class names renamed away in ``[[migrations]]`` still bound or in code.
-        - ``unbound_classes``: active, migrated, exported DO classes with no ``[durable_objects]`` binding.
+        - ``unbound_classes``: active, migrated, exported DO classes with no local ``[durable_objects]``
+          binding and no cross-Worker ``script_name`` binding (``bound_by_scripts``).
         - ``migration_issues``: invalid ``[[migrations]]`` sequence entries (duplicate/missing tags, bad renames/deletes).
         """
         from gristle.parsers.worker_durable_objects import validate_do_migration_rows
@@ -4599,17 +4603,23 @@ class QueryEngine:
         do_clauses: list[str] = []
         mig_clauses: list[str] = []
         params: dict[str, Any] = {}
+        mig_params: dict[str, Any] = {}
         if scope is not None:
             do_clauses.append("d.scope = $scope")
             mig_clauses.append("m.scope = $scope")
             params["scope"] = scope
+            mig_params["scope"] = scope
         if class_name is not None:
             do_clauses.append("d.class_name = $class_name")
             params["class_name"] = class_name
+        if env is not None:
+            do_clauses.append("coalesce(d.env, '') = $env")
+            mig_clauses.append("coalesce(m.env, '') = $env")
+            params["env"] = env
+            mig_params["env"] = env
 
         do_where = f"WHERE {' AND '.join(do_clauses)}" if do_clauses else ""
         mig_where = f"WHERE {' AND '.join(mig_clauses)}" if mig_clauses else ""
-        mig_params = {"scope": scope} if scope is not None else None
 
         do_rows = self.graph.execute(
             f"""
@@ -4618,14 +4628,17 @@ class QueryEngine:
             RETURN d.scope AS scope,
                    d.config_file_path AS config_file_path,
                    coalesce(w.name, '') AS worker_name,
+                   coalesce(d.env, '') AS env,
                    d.class_name AS class_name,
                    coalesce(d.is_external, false) AS is_external,
                    coalesce(d.script_name, '') AS script_name,
                    coalesce(d.binding_names, []) AS binding_names,
+                   coalesce(d.bound_by_scripts, []) AS bound_by_scripts,
                    coalesce(d.in_code, false) AS in_code,
                    coalesce(d.class_file_path, '') AS class_file_path,
                    coalesce(d.class_qualified_name, '') AS class_qualified_name,
                    coalesce(d.exported_from_main, false) AS exported_from_main,
+                   coalesce(d.export_unresolved, false) AS export_unresolved,
                    coalesce(d.extends_durable_object, false) AS extends_durable_object,
                    coalesce(d.migration_status, 'unmigrated') AS migration_status,
                    coalesce(d.storage_backend, '') AS storage_backend,
@@ -4633,7 +4646,7 @@ class QueryEngine:
                    coalesce(d.latest_migration_tag, '') AS latest_migration_tag,
                    coalesce(d.renamed_from, '') AS renamed_from,
                    coalesce(d.renamed_to, '') AS renamed_to
-            ORDER BY d.scope, d.config_file_path, d.is_external, d.class_name
+            ORDER BY d.scope, d.config_file_path, coalesce(d.env, ''), d.is_external, d.class_name
             """,
             params or None,
         ).records
@@ -4655,7 +4668,7 @@ class QueryEngine:
                    coalesce(m.transferred_classes, []) AS transferred_classes
             ORDER BY m.scope, m.config_file_path, m.env, m.order
             """,
-            mig_params,
+            mig_params or None,
         ).records
 
         unmigrated_classes: list[dict[str, Any]] = []
@@ -4671,20 +4684,21 @@ class QueryEngine:
             status = row["migration_status"]
             in_code = bool(row.get("in_code"))
             exported = bool(row.get("exported_from_main"))
-            has_binding = bool(row.get("binding_names"))
+            export_unresolved = bool(row.get("export_unresolved"))
+            has_binding = bool(row.get("binding_names")) or bool(row.get("bound_by_scripts"))
 
             if status == "unmigrated":
                 unmigrated_classes.append(row)
-                if not in_code:
+                if not in_code and not export_unresolved:
                     missing_classes.append(row)
-                elif not exported:
+                elif in_code and not exported and not export_unresolved:
                     not_exported_from_main.append(row)
             elif status == "migrated":
-                if not in_code:
+                if not in_code and not export_unresolved:
                     missing_classes.append(row)
-                elif not exported:
+                elif in_code and not exported and not export_unresolved:
                     not_exported_from_main.append(row)
-                elif not has_binding:
+                elif (exported or export_unresolved) and not has_binding:
                     unbound_classes.append(row)
             elif status == "deleted" and (has_binding or in_code):
                 deleted_still_referenced.append(row)

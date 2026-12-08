@@ -767,21 +767,49 @@ class TypeScriptParser(LanguageParser):
 
     def _extract_classes(self, root: Node, src: bytes, file_path: str) -> list[ParsedClass]:
         classes: list[ParsedClass] = []
+        default_exported_names: set[str] = set()
         for node in root.children:
             if node.type in ("class_declaration", "abstract_class_declaration"):
                 classes.append(self._parse_class(node, src, file_path))
             elif node.type in ("interface_declaration", "type_alias_declaration", "enum_declaration"):
                 classes.append(self._parse_interface(node, src, file_path))
             elif node.type == "export_statement":
+                is_default = any(c.type == "default" for c in node.children)
                 decl = node.child_by_field_name("declaration")
                 if decl and decl.type in ("class_declaration", "abstract_class_declaration"):
                     cls = self._parse_class(decl, src, file_path)
                     cls.is_exported = True
+                    cls.is_default_export = is_default
                     classes.append(cls)
                 elif decl and decl.type in ("interface_declaration", "type_alias_declaration", "enum_declaration"):
                     cls = self._parse_interface(decl, src, file_path)
                     cls.is_exported = True
+                    cls.is_default_export = is_default
                     classes.append(cls)
+                elif is_default:
+                    val = node.child_by_field_name("value")
+                    if val is not None and val.type == "identifier":
+                        default_exported_names.add(self._text(val, src).strip())
+                elif node.child_by_field_name("source") is None:
+                    for child in node.children:
+                        if child.type != "export_clause":
+                            continue
+                        for spec in child.children:
+                            if spec.type != "export_specifier":
+                                continue
+                            name_node = spec.child_by_field_name("name")
+                            alias_node = spec.child_by_field_name("alias")
+                            if (
+                                name_node is not None
+                                and alias_node is not None
+                                and self._text(alias_node, src).strip() == "default"
+                            ):
+                                default_exported_names.add(self._text(name_node, src).strip())
+        if default_exported_names:
+            for cls in classes:
+                if cls.kind == "class" and cls.name in default_exported_names:
+                    cls.is_exported = True
+                    cls.is_default_export = True
         return classes
 
     def _extract_decorators(self, node: Node, src: bytes) -> list[str]:

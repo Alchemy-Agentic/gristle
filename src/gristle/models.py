@@ -219,6 +219,7 @@ class ParsedClass:
     decorators: list[str] = field(default_factory=list)
     is_abstract: bool = False
     is_exported: bool = False
+    is_default_export: bool = False
     visibility: str = "public"
     bases: list[str] = field(default_factory=list)
     methods: list[ParsedFunction] = field(default_factory=list)
@@ -675,6 +676,7 @@ class ParsedWorkerConfig:
     assets_binding: str = ""
     var_names: list[str] = field(default_factory=list)
     environments: list[str] = field(default_factory=list)
+    env_names: dict[str, str] = field(default_factory=dict)  # env -> deployed script name (explicit or "<name>-<env>")
     has_committed_dev_vars: bool = False
     parse_error: bool = False
     bindings: list[ParsedBinding] = field(default_factory=list)

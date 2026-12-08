@@ -467,6 +467,7 @@ def parse_wrangler_config(
     )
 
     environments: list[str] = []
+    env_names: dict[str, str] = {}
     envs = data.get("env")
     if isinstance(envs, dict):
         for raw_env_name in sorted(envs):
@@ -477,6 +478,11 @@ def parse_wrangler_config(
             if not env_name:
                 continue
             environments.append(env_name)
+            explicit_env_name = _str_field(env_table, "name")
+            if explicit_env_name:
+                env_names[env_name] = explicit_env_name
+            elif name:
+                env_names[env_name] = f"{name}-{env_name}"
             _collect_routes_from_table(env_table, routes, custom_domains)
             _collect_crons_from_table(env_table, crons)
             _collect_migrations_from_table(env_table, env=env_name, migrations=migrations)
@@ -513,6 +519,7 @@ def parse_wrangler_config(
         assets_binding=assets_binding,
         var_names=sorted(var_names),
         environments=environments,
+        env_names=env_names,
         has_committed_dev_vars=has_committed_dev_vars,
         parse_error=False,
         bindings=sorted_bindings,

@@ -491,6 +491,7 @@ class IngestionPipeline:
                 wrangler_result = WranglerExtractor(self.graph, repo_path).extract(
                     parsed_files,
                     configs=wrangler_configs,
+                    import_resolver=self._resolve_import_to_file_id,
                 )
                 result.worker_configs_found = wrangler_result.worker_configs_found
                 result.bindings_found = wrangler_result.bindings_found

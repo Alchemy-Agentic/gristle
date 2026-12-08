@@ -24,11 +24,25 @@ wrangler `main` including `scheduled`, `queue`, `email`, and `tail` handlers; 19
 - **Cloudflare Durable Object classes against `[[migrations]]` (`(WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject)`, `(WorkerConfig)-[:HAS_DO_MIGRATION]->(DurableObjectMigration)`, `(DurableObject)-[:IMPLEMENTED_BY]->(Class)`, `(Binding)-[:BINDS_DURABLE_OBJECT]->(DurableObject)`).**
   Gristle now parses ordered `[[migrations]]` entries (`new_classes`, `new_sqlite_classes`,
   `renamed_classes`, `deleted_classes`, `transferred_classes`) from `wrangler.toml`/`.json`/`.jsonc`,
-  replays migration history per Worker config, and reconciles against concrete Durable Object
-  classes in production code, named exports/re-exports from wrangler `main`, and `[durable_objects]`
-  bindings (excluding external `script_name` bindings and abstract base classes from local mismatch
-  checks). `WorkerConfig` gains `migration_tags`. Exposed via `QueryEngine.get_durable_objects()`,
-  MCP tool `gristle_durable_objects`, and the `[durable_objects]` / `[do_migrations]` precision checks.
+  replays migration history per environment (using `[env.<name>]` migrations when present, else
+  falling back to top-level migrations without merging environments), and reconciles against
+  concrete Durable Object classes in production code, named exports/re-exports from wrangler `main`
+  (including workspace `package.json` packages and tsconfig path aliases, flagging unresolvable
+  non-relative package re-exports as `export_unresolved`), and `[durable_objects]` bindings
+  (recognizing `<name>-<env>` self-bindings, cross-Worker `bound_by_scripts` references, and
+  excluding external `script_name` bindings and abstract base classes from local mismatch checks).
+  `WorkerConfig` gains `migration_tags`. Exposed via `QueryEngine.get_durable_objects()`, MCP tool
+  `gristle_durable_objects`, and the `[durable_objects]` / `[do_migrations]` precision checks.
+- **TypeScript/JavaScript parser precision (`src/gristle/parsers/typescript.py`):**
+  - Type-only re-exports (`export type { Foo } from './x'` and `export { type Foo } from './x'`)
+    now set `ParsedImport.is_type_only = True`, so `IMPORTS` edges formed solely of type-only
+    re-exports carry `type_only: true` and drop runtime import-cycle / test-coverage edges.
+  - JavaScript `class_heritage` (`class Child extends Base` / `extends ns.Base`) and TypeScript
+    `member_expression` bases are now extracted into `Class.bases`, adding missing `INHERITS_FROM`
+    edges for JavaScript class inheritance.
+  - `ParsedClass` gains `is_default_export` (covering `export default class`, `export default Name`,
+    and `export { Name as default }`), and `ParsedFile` gains `local_exports` for non-type-only
+    local `export { A, B as C }` statements.
 - **Cloudflare Worker secrets declared against referenced (`(WorkerConfig)-[:HAS_SECRET]->(WorkerSecret)`, `(Function|File)-[:USES_SECRET]->(WorkerSecret)`).**
   Gristle now reconciles Worker secret **names** (never values) per `WorkerConfig` scope across
   TypeScript `Env` interfaces (string-typed fields absent from `wrangler.*`),

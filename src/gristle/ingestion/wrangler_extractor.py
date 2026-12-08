@@ -36,8 +36,10 @@ from gristle.parsers.wrangler import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from gristle.graph.client import GraphClient
-    from gristle.models import ParsedFile
+    from gristle.models import ParsedFile, ParsedImport
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +121,7 @@ class WranglerExtractor:
         self,
         parsed_files: list[ParsedFile] | None = None,
         configs: list[ParsedWorkerConfig] | None = None,
+        import_resolver: Callable[[ParsedImport, ParsedFile], str | None] | None = None,
     ) -> WranglerExtractionResult:
         resolved_configs = configs if configs is not None else collect_wrangler_configs(self._repo_path)
         if not resolved_configs:
@@ -133,7 +136,15 @@ class WranglerExtractor:
         entry_by_wc = {ep.worker_config_id: ep for ep in reconcile_worker_entry_points(resolved_configs, files_list)}
         dev_vars_templates = collect_dev_vars_templates(self._repo_path)
         secrets_by_wc = {sec.worker_config_id: sec for sec in reconcile_worker_secrets(reconciled, dev_vars_templates)}
-        do_by_wc = {do.worker_config_id: do for do in reconcile_worker_durable_objects(reconciled, files_list)}
+        do_by_wc = {
+            do.worker_config_id: do
+            for do in reconcile_worker_durable_objects(
+                reconciled,
+                files_list,
+                repo_path=self._repo_path,
+                import_resolver=import_resolver,
+            )
+        }
 
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         repo_node_id = f"repo::{self.graph.repo_id}"
@@ -279,13 +290,16 @@ class WranglerExtractor:
                             "class_name": do.class_name,
                             "scope": do.scope,
                             "config_file_path": do.config_file_path,
+                            "env": do.env,
                             "is_external": do.is_external,
                             "script_name": do.script_name,
                             "binding_names": do.binding_names,
+                            "bound_by_scripts": do.bound_by_scripts,
                             "in_code": do.in_code,
                             "class_file_path": do.class_file_path,
                             "class_qualified_name": do.class_qualified_name,
                             "exported_from_main": do.exported_from_main,
+                            "export_unresolved": do.export_unresolved,
                             "extends_durable_object": do.extends_durable_object,
                             "migration_status": do.migration_status,
                             "storage_backend": do.storage_backend,

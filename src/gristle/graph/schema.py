@@ -97,12 +97,13 @@ logger = logging.getLogger(__name__)
 # production code reads via (WorkerConfig)-[:HAS_SECRET]->(WorkerSecret) and
 # (Function|File)-[:USES_SECRET]->(WorkerSecret); WorkerConfig gains dev_vars_template_files.
 # 20 = Cloudflare Durable Object classes against wrangler [[migrations]]: DurableObject
-# nodes ({id, class_name, scope, config_file_path, is_external, script_name, binding_names,
-# in_code, class_file_path, class_qualified_name, exported_from_main, extends_durable_object,
-# migration_status, storage_backend, introduced_tag, latest_migration_tag, renamed_from,
-# renamed_to}) and DurableObjectMigration nodes ({id, tag, order, scope, config_file_path,
-# env, new_classes, new_sqlite_classes, renamed_classes, deleted_classes,
-# transferred_classes}), linked via (WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject),
+# nodes ({id, class_name, scope, config_file_path, env, is_external, script_name,
+# binding_names, bound_by_scripts, in_code, class_file_path, class_qualified_name,
+# exported_from_main, export_unresolved, extends_durable_object, migration_status,
+# storage_backend, introduced_tag, latest_migration_tag, renamed_from, renamed_to}) and
+# DurableObjectMigration nodes ({id, tag, order, scope, config_file_path, env, new_classes,
+# new_sqlite_classes, renamed_classes, deleted_classes, transferred_classes}), linked via
+# (WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject),
 # (WorkerConfig)-[:HAS_DO_MIGRATION]->(DurableObjectMigration),
 # (DurableObject)-[:IMPLEMENTED_BY]->(Class), and (Binding)-[:BINDS_DURABLE_OBJECT]->(DurableObject);
 # WorkerConfig gains migration_tags.
