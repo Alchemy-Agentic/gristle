@@ -4763,10 +4763,10 @@ class QueryEngine:
             clauses.append("coalesce(q.is_injectable, false) = $injectable")
             params["injectable"] = bool(injectable)
             if not injectable:
-                # Unresolved SQL is never counted as safe.
-                clauses.append("coalesce(q.sql_resolved, true) = true")
+                # Unresolved SQL (or a missing sql_resolved flag) is never counted as safe.
+                clauses.append("coalesce(q.sql_resolved, false) = true")
         if unresolved is not None:
-            clauses.append("coalesce(q.sql_resolved, true) = $sql_resolved")
+            clauses.append("coalesce(q.sql_resolved, false) = $sql_resolved")
             params["sql_resolved"] = not bool(unresolved)
         if in_loop is not None:
             clauses.append("coalesce(q.in_loop, false) = $in_loop")
@@ -4795,7 +4795,7 @@ class QueryEngine:
                    coalesce(q.terminal_method, '') AS terminal_method,
                    coalesce(q.in_batch, false) AS in_batch,
                    coalesce(q.sql_text, '') AS sql_text,
-                   coalesce(q.sql_resolved, true) AS sql_resolved,
+                   coalesce(q.sql_resolved, false) AS sql_resolved,
                    coalesce(q.operation, 'other') AS operation,
                    coalesce(q.tables_read, []) AS tables_read,
                    coalesce(q.tables_written, []) AS tables_written,
@@ -4839,7 +4839,7 @@ class QueryEngine:
                 for i in range(len(kinds))
             ]
 
-            sql_resolved = bool(row.get("sql_resolved", True))
+            sql_resolved = bool(row.get("sql_resolved", False))
             interpolates = bool(row.get("interpolates"))
             has_bind = bool(row.get("has_bind"))
             bind_count = int(row.get("bind_count") or 0)

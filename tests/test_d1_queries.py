@@ -536,12 +536,51 @@ export async function flowCases(env: Env, db: D1Database, u: string, sqlParam: s
   // 14. Allowlist guard placed AFTER use -> raw_variable & injectable
   await env.DB.prepare(`SELECT id FROM ${u} LIMIT 1`).all();
   if (!ALLOWED_TABLES.has(u)) throw new Error('forbidden');
+
+  // 15. Array aliased via declarator (`const alias = cols; alias.push(u)`) -> raw_variable & injectable
+  const cols6 = ['id'];
+  const alias6 = cols6;
+  alias6.push(u);
+  await env.DB.prepare(`SELECT ${cols6.join(', ')} FROM tasks LIMIT 10`).all();
+
+  // 16. Array aliased via property assignment (`box.x = cols`) -> raw_variable & injectable
+  const cols7 = ['id'];
+  const box: { x?: string[] } = {};
+  box.x = cols7;
+  box.x.push(u);
+  await env.DB.prepare(`SELECT ${cols7.join(', ')} FROM tasks LIMIT 10`).all();
+
+  // 17. Array escaped into object literal (`{ cols }`) -> raw_variable & injectable
+  const cols8 = ['id'];
+  const holder = { cols8 };
+  holder.cols8.push(u);
+  await env.DB.prepare(`SELECT ${cols8.join(', ')} FROM tasks LIMIT 10`).all();
+
+  // 18. Array escaped into array literal (`[cols]`) -> raw_variable & injectable
+  const cols9 = ['id'];
+  const nested = [cols9];
+  nested[0].push(u);
+  await env.DB.prepare(`SELECT ${cols9.join(', ')} FROM tasks LIMIT 10`).all();
+
+  // 19. Array escaped via return (`function leak() { return cols; }`) -> raw_variable & injectable
+  const cols10 = ['id'];
+  function leakCols() {
+    return cols10;
+  }
+  leakCols().push(u);
+  await env.DB.prepare(`SELECT ${cols10.join(', ')} FROM tasks LIMIT 10`).all();
+
+  // 20. Array escaped via arrow expression body (`const expose = () => cols`) -> raw_variable & injectable
+  const cols11 = ['id'];
+  const exposeCols = () => cols11;
+  exposeCols().push(u);
+  await env.DB.prepare(`SELECT ${cols11.join(', ')} FROM tasks LIMIT 10`).all();
 }
 """,
         )
 
         qs = pf.d1_queries
-        assert len(qs) == 14
+        assert len(qs) == 20
 
         # 1, 2, 6: unresolved (never safe)
         for idx in (0, 1, 5):
@@ -549,8 +588,8 @@ export async function flowCases(env: Env, db: D1Database, u: string, sqlParam: s
             assert qs[idx].sql_text == ""
             assert qs[idx].is_injectable is False
 
-        # 3, 4, 5, 7, 8, 9, 10, 11, 12, 14: resolved & injectable
-        for idx in (2, 3, 4, 6, 7, 8, 9, 10, 11, 13):
+        # 3, 4, 5, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20: resolved & injectable
+        for idx in (2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19):
             assert qs[idx].sql_resolved is True, f"Expected resolved at {idx}"
             assert qs[idx].is_injectable is True, f"Expected injectable at {idx}: {qs[idx].sql_text}"
             assert qs[idx].interpolation_kinds == ["raw_variable"]
@@ -752,35 +791,66 @@ export async function getTask(env: Env, id: string) {
                     "has_limit": False,
                     "in_loop": False,
                 },
+                {
+                    "id": "d1_query::apps/worker/src/tasks.ts::60:4",
+                    "scope": "apps/worker",
+                    "config_file_path": "apps/worker/wrangler.toml",
+                    "worker_name": "w",
+                    "file_path": "apps/worker/src/tasks.ts",
+                    "line": 60,
+                    "caller": "apps/worker/src/tasks.ts::missingFlagLegacy",
+                    "binding_name": "DB",
+                    "database_name": "tasks-db",
+                    "method": "prepare",
+                    "terminal_method": "all",
+                    "in_batch": False,
+                    "sql_text": "SELECT 1",
+                    # Omit `sql_resolved` to confirm missing flag defaults to False (never safe).
+                    "operation": "select",
+                    "tables_read": [],
+                    "tables_written": [],
+                    "interpolates": False,
+                    "interpolation_kinds": [],
+                    "interpolation_exprs": [],
+                    "is_injectable": False,
+                    "has_bind": False,
+                    "bind_count": 0,
+                    "placeholder_count": 0,
+                    "has_limit": False,
+                    "in_loop": False,
+                },
             ],
             summary={},
         )
 
         engine = QueryEngine(graph)
         rep = engine.get_d1_queries(scope="apps/worker")
-        assert rep["total"] == 5
-        assert rep["by_operation"] == {"select": 3, "update": 1, "other": 1}
+        assert rep["total"] == 6
+        assert rep["by_operation"] == {"select": 4, "update": 1, "other": 1}
         assert len(rep["injectable_queries"]) == 1
         assert rep["injectable_queries"][0]["interpolations"] == [
             {"placeholder": "${0}", "kind": "raw_variable", "expr": "status"}
         ]
-        assert len(rep["unresolved_queries"]) == 1
-        assert rep["unresolved_queries"][0]["caller"] == "apps/worker/src/tasks.ts::runDynamic"
+        assert [q["caller"] for q in rep["unresolved_queries"]] == [
+            "apps/worker/src/tasks.ts::runDynamic",
+            "apps/worker/src/tasks.ts::missingFlagLegacy",
+        ]
         assert rep["unresolved_queries"][0]["bind_mismatch"] is False  # skipped when unresolved
+        assert rep["unresolved_queries"][1]["sql_resolved"] is False
         assert len(rep["loop_queries"]) == 1
-        # `.first()` and `SELECT count(*)` are excluded from `unbounded_selects` (only unsafeSearch remains).
+        # `.first()`, `SELECT count(*)`, and unresolved queries are excluded from `unbounded_selects`.
         assert [q["caller"] for q in rep["unbounded_selects"]] == ["apps/worker/src/tasks.ts::unsafeSearch"]
         assert len(rep["bind_mismatches"]) == 1
 
-        # Verify `injectable=False` Cypher clause explicitly requires `sql_resolved = true` (never counts unresolved as safe)
+        # Verify `injectable=False` Cypher clause defaults missing `sql_resolved` to false (never counts unresolved/missing as safe)
         engine.get_d1_queries(injectable=False)
         last_cypher = graph.execute.call_args_list[-1].args[0]
-        assert "coalesce(q.sql_resolved, true) = true" in last_cypher
+        assert "coalesce(q.sql_resolved, false) = true" in last_cypher
 
-        # Verify `unresolved=True` Cypher clause filters on `sql_resolved = false`
+        # Verify `unresolved=True` Cypher clause filters on `coalesce(q.sql_resolved, false) = $sql_resolved`
         engine.get_d1_queries(unresolved=True)
         last_cypher, last_params = graph.execute.call_args_list[-1].args
-        assert "coalesce(q.sql_resolved, true) = $sql_resolved" in last_cypher
+        assert "coalesce(q.sql_resolved, false) = $sql_resolved" in last_cypher
         assert last_params == {"sql_resolved": False}
 
         # Verify table filter excludes non-matching tables

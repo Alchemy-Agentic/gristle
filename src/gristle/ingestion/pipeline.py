@@ -187,6 +187,8 @@ class IngestionPipeline:
         self._callback_target_ids: set[str] = set()
         # Reconciled Wrangler configs cached for incremental D1Query updates
         self._reconciled_worker_configs: list[Any] = []
+        # Resolved wrangler `main` file paths cached for incremental Worker handler synthesis
+        self._worker_main_files: set[str] = set()
 
     def _register_name(self, name: str, node_id: str) -> None:
         """Register a name in both exact and case-insensitive lookup maps."""
@@ -264,6 +266,7 @@ class IngestionPipeline:
         self._unlinked_middleware.clear()
         self._callback_target_ids.clear()
         self._reconciled_worker_configs.clear()
+        self._worker_main_files.clear()
 
         # Walk and collect source files (include .prisma/.sql for schema extraction,
         # .css for design-token extraction)
@@ -297,6 +300,7 @@ class IngestionPipeline:
                         resolved_main = resolve_main_file(wcfg.main_path, walked_paths)
                         if resolved_main:
                             worker_main_files.add(resolved_main)
+            self._worker_main_files = set(worker_main_files)
         except Exception as e:
             logger.warning("Wrangler pre-scan failed: %s", e, exc_info=True)
 
@@ -631,6 +635,18 @@ class IngestionPipeline:
             self._refresh_router_mounts()
             return result
 
+        if (
+            not parsed.is_test_file
+            and parsed.language in ("typescript", "javascript")
+            and self._is_worker_main_file(parsed.path)
+        ):
+            try:
+                from gristle.parsers.worker_entry_points import extract_worker_main_handlers
+
+                extract_worker_main_handlers(parsed.path, content, parsed)
+            except Exception as e:
+                logger.warning("Worker main handler extraction failed for %s: %s", parsed.path, e)
+
         # 3. Rebuild file nodes (populates maps for this file)
         self._build_file_graph(parsed, result)
         self._parsed_files_by_path[parsed.path] = parsed
@@ -708,6 +724,26 @@ class IngestionPipeline:
             result.relationships_created,
         )
         return result
+
+    def _is_worker_main_file(self, file_path: str) -> bool:
+        """True when *file_path* is a wrangler ``main`` entry file."""
+        if file_path in self._worker_main_files:
+            return True
+        if self._worker_main_files:
+            return False
+        try:
+            from gristle.parsers.worker_entry_points import resolve_main_file
+
+            rows = self.graph.execute(
+                "MATCH (w:WorkerConfig) WHERE coalesce(w.main_path, '') <> '' RETURN w.main_path AS mp"
+            ).records
+            for row in rows:
+                mp = row.get("mp") or ""
+                if mp and resolve_main_file(mp, {file_path}) == file_path:
+                    return True
+        except Exception:
+            return False
+        return False
 
     def _refresh_d1_queries_for_file(
         self,

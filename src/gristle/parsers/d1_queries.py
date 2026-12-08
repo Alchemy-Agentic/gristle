@@ -1470,24 +1470,91 @@ def _is_safe_helper_body(func_node: Node, src: bytes, ctx: _ScopeContext) -> str
 # ------------------------------------------------------------------
 
 
+def _collect_direct_value_identifiers(expr: Node | None, src: bytes) -> set[str]:
+    """Extract identifiers directly aliased or escaped by *expr* (bare identifier,
+    or branches of ternary / ``??`` / ``||`` / ``&&`` expressions)."""
+    n = _strip_wrappers(expr)
+    if n is None:
+        return set()
+    if n.type == "identifier":
+        return {_text(n, src)}
+    if n.type == "ternary_expression":
+        return _collect_direct_value_identifiers(
+            n.child_by_field_name("consequence"), src
+        ) | _collect_direct_value_identifiers(n.child_by_field_name("alternative"), src)
+    if n.type == "binary_expression" and _text(n.child_by_field_name("operator"), src) in ("??", "||", "&&"):
+        return _collect_direct_value_identifiers(
+            n.child_by_field_name("left"), src
+        ) | _collect_direct_value_identifiers(n.child_by_field_name("right"), src)
+    return set()
+
+
 def _record_collection_mutations(
     node: Node,
     src: bytes,
     tainted_collections: set[str],
     array_pushes: dict[str, list[Node]] | None = None,
 ) -> None:
-    """Inspect a single AST node for mutations or escaping calls on collection identifiers.
+    """Inspect a single AST node for mutations, aliasing, or escaping of collection identifiers.
 
-    Any mutation other than ``.push(<expr>)`` (no spread) taints the identifier:
-    ``unshift``, ``splice``, ``concat``, ``fill``, ``set``, ``add``, index/property assignment,
-    ``delete``, update expression, or passing the collection as an argument to a non-readonly call.
+    Any mutation other than ``.push(<expr>)`` (no spread) in the local scope taints the
+    identifier: ``unshift``, ``splice``, ``concat``, ``fill``, ``set``, ``add``, index/property
+    assignment, ``delete``, update expression, passing the collection to a non-readonly call,
+    aliasing it as the RHS of a declarator or assignment (``const a = cols``, ``obj.x = cols``),
+    placing it in an object or array literal (``{ cols }``, ``{ a: cols }``, ``[cols]``), or
+    returning it.
     """
-    if node.type in ("assignment_expression", "augmented_assignment_expression"):
+    if node.type == "variable_declarator":
+        val = node.child_by_field_name("value")
+        if val is not None:
+            tainted_collections.update(_collect_direct_value_identifiers(val, src))
+        return
+
+    if node.type == "assignment_expression":
         left = _strip_wrappers(node.child_by_field_name("left"))
         if left is not None and left.type in ("subscript_expression", "member_expression"):
             obj = _strip_wrappers(left.child_by_field_name("object"))
             if obj is not None and obj.type == "identifier":
                 tainted_collections.add(_text(obj, src))
+        right = node.child_by_field_name("right")
+        if right is not None:
+            tainted_collections.update(_collect_direct_value_identifiers(right, src))
+        return
+
+    if node.type == "augmented_assignment_expression":
+        left = _strip_wrappers(node.child_by_field_name("left"))
+        if left is not None and left.type in ("subscript_expression", "member_expression"):
+            obj = _strip_wrappers(left.child_by_field_name("object"))
+            if obj is not None and obj.type == "identifier":
+                tainted_collections.add(_text(obj, src))
+        return
+
+    if node.type == "array":
+        for elem in node.named_children:
+            if elem.type in ("comment", "spread_element"):
+                continue
+            tainted_collections.update(_collect_direct_value_identifiers(elem, src))
+        return
+
+    if node.type == "object":
+        for ch in node.named_children:
+            if ch.type == "pair":
+                tainted_collections.update(_collect_direct_value_identifiers(ch.child_by_field_name("value"), src))
+            elif ch.type == "shorthand_property_identifier":
+                tainted_collections.add(_text(ch, src))
+        return
+
+    if node.type == "return_statement":
+        for ch in node.named_children:
+            if ch.type != "comment":
+                tainted_collections.update(_collect_direct_value_identifiers(ch, src))
+                break
+        return
+
+    if node.type == "arrow_function":
+        body = node.child_by_field_name("body")
+        if body is not None and body.type != "statement_block":
+            tainted_collections.update(_collect_direct_value_identifiers(body, src))
         return
 
     if node.type == "update_expression":
@@ -1519,13 +1586,16 @@ def _record_collection_mutations(
                 arr_name = _text(obj, src)
                 mname = _text(prop, src)
                 if mname == "push":
-                    if args is not None:
+                    if array_pushes is None:
+                        # Module-level or nested-closure `.push(...)` cannot be safely folded into a local scope.
+                        tainted_collections.add(arr_name)
+                    elif args is not None:
                         for arg in args.named_children:
                             if arg.type == "comment":
                                 continue
                             if arg.type == "spread_element":
                                 tainted_collections.add(arr_name)
-                            elif array_pushes is not None:
+                            else:
                                 array_pushes.setdefault(arr_name, []).append(arg)
                 elif mname not in _SAFE_READONLY_COLLECTION_METHODS:
                     tainted_collections.add(arr_name)
@@ -1535,9 +1605,7 @@ def _record_collection_mutations(
             for arg in args.named_children:
                 if arg.type == "comment":
                     continue
-                a = _strip_wrappers(arg)
-                if a is not None and a.type == "identifier":
-                    tainted_collections.add(_text(a, src))
+                tainted_collections.update(_collect_direct_value_identifiers(arg, src))
         return
 
     if node.type == "new_expression":
@@ -1546,9 +1614,32 @@ def _record_collection_mutations(
             for arg in args.named_children:
                 if arg.type == "comment":
                     continue
-                a = _strip_wrappers(arg)
-                if a is not None and a.type == "identifier":
-                    tainted_collections.add(_text(a, src))
+                tainted_collections.update(_collect_direct_value_identifiers(arg, src))
+
+
+def _scan_nested_func_taints(nested_fn: Node, src: bytes, outer_tainted: set[str]) -> None:
+    """Propagate mutations/escapes of outer collections occurring inside a nested closure,
+    ignoring identifiers locally shadowed by the nested function's own parameters or declarations."""
+    shadowed: set[str] = set(_extract_param_names(nested_fn, src))
+    local_tainted: set[str] = set()
+
+    def scan(node: Node) -> None:
+        if node.type == "variable_declarator":
+            n_node = node.child_by_field_name("name")
+            if n_node is not None and n_node.type == "identifier":
+                shadowed.add(_text(n_node, src))
+        _record_collection_mutations(node, src, local_tainted, array_pushes=None)
+        for ch in node.children:
+            if ch != nested_fn and ch.type in _FUNC_SCOPE_NODES:
+                _scan_nested_func_taints(ch, src, local_tainted)
+            else:
+                scan(ch)
+
+    _record_collection_mutations(nested_fn, src, local_tainted, array_pushes=None)
+    body = nested_fn.child_by_field_name("body")
+    if body is not None:
+        scan(body)
+    outer_tainted.update(local_tainted - shadowed)
 
 
 def _collect_function_scope_bindings(
@@ -1571,10 +1662,12 @@ def _collect_function_scope_bindings(
     body = func_node.child_by_field_name("body") or func_node
 
     def walk(node: Node) -> None:
-        if node.type in ("function_declaration", "generator_function_declaration") and node != func_node:
-            name_node = node.child_by_field_name("name")
-            if name_node is not None:
-                ctx.local_func_nodes[_text(name_node, src)] = node
+        if node != func_node and node.type in _FUNC_SCOPE_NODES:
+            if node.type in ("function_declaration", "generator_function_declaration"):
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    ctx.local_func_nodes[_text(name_node, src)] = node
+            _scan_nested_func_taints(node, src, ctx.tainted_collections)
             return
 
         if node.type == "lexical_declaration":
@@ -1582,6 +1675,7 @@ def _collect_function_scope_bindings(
             for ch in node.named_children:
                 if ch.type != "variable_declarator":
                     continue
+                _record_collection_mutations(ch, src, ctx.tainted_collections, ctx.array_pushes)
                 n_node = ch.child_by_field_name("name")
                 v_node = ch.child_by_field_name("value")
                 if n_node is not None and n_node.type == "identifier" and v_node is not None:
@@ -1600,6 +1694,7 @@ def _collect_function_scope_bindings(
             for ch in node.named_children:
                 if ch.type != "variable_declarator":
                     continue
+                _record_collection_mutations(ch, src, ctx.tainted_collections, ctx.array_pushes)
                 n_node = ch.child_by_field_name("name")
                 v_node = ch.child_by_field_name("value")
                 if n_node is not None and n_node.type == "identifier" and v_node is not None:
@@ -1655,11 +1750,21 @@ def _collect_function_scope_bindings(
                 walk(right)
             return
 
-        if node.type in ("call_expression", "new_expression", "update_expression", "unary_expression"):
+        if node.type in (
+            "call_expression",
+            "new_expression",
+            "update_expression",
+            "unary_expression",
+            "array",
+            "object",
+            "return_statement",
+        ):
             _record_collection_mutations(node, src, ctx.tainted_collections, ctx.array_pushes)
 
         for ch in node.children:
-            if ch.type not in _FUNC_SCOPE_NODES:
+            if ch.type in _FUNC_SCOPE_NODES:
+                _scan_nested_func_taints(ch, src, ctx.tainted_collections)
+            else:
                 walk(ch)
 
     walk(body)
@@ -2581,19 +2686,26 @@ def _collect_module_consts_and_funcs(root: Node, src: bytes) -> tuple[dict[str, 
     tainted: set[str] = set()
 
     def scan_mutations(node: Node) -> None:
+        if node.type in _FUNC_SCOPE_NODES:
+            _scan_nested_func_taints(node, src, tainted)
+            return
         _record_collection_mutations(node, src, tainted)
         for ch in node.children:
-            if ch.type not in _FUNC_SCOPE_NODES:
-                scan_mutations(ch)
+            scan_mutations(ch)
 
     def record_decl(node: Node) -> None:
-        if node.type == "lexical_declaration":
-            is_const = bool(node.children) and _text(node.children[0], src) == "const"
+        if node.type in ("lexical_declaration", "variable_declaration"):
+            is_const = (
+                node.type == "lexical_declaration" and bool(node.children) and _text(node.children[0], src) == "const"
+            )
             for ch in node.named_children:
                 if ch.type != "variable_declarator":
                     continue
+                _record_collection_mutations(ch, src, tainted)
                 n_node = ch.child_by_field_name("name")
                 v_node = ch.child_by_field_name("value")
+                if v_node is not None:
+                    scan_mutations(v_node)
                 if n_node is None or n_node.type != "identifier" or v_node is None:
                     continue
                 vname = _text(n_node, src)
@@ -2606,6 +2718,7 @@ def _collect_module_consts_and_funcs(root: Node, src: bytes) -> tuple[dict[str, 
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 funcs[_text(name_node, src)] = node
+            _scan_nested_func_taints(node, src, tainted)
         else:
             scan_mutations(node)
 

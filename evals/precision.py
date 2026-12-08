@@ -525,7 +525,7 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
         "coalesce(b.name, q.binding_name, '') AS binding, "
         "coalesce(q.method, 'prepare') AS method, "
         "coalesce(q.in_batch, false) AS in_batch, "
-        "coalesce(q.sql_resolved, true) AS sql_resolved, "
+        "coalesce(q.sql_resolved, false) AS sql_resolved, "
         "coalesce(q.operation, 'other') AS operation, "
         "coalesce(q.tables_read, []) AS tables_read, "
         "coalesce(q.tables_written, []) AS tables_written, "

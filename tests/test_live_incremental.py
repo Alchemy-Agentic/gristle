@@ -338,3 +338,69 @@ def test_editing_and_deleting_a_worker_file_refreshes_d1_queries(tmp_path: Path)
         assert graph.execute("MATCH (q:D1Query) RETURN count(q) AS n").records[0]["n"] == 0
     finally:
         graph.drop()  # never leave test graphs in the shared instance
+
+
+def test_update_file_keeps_object_literal_worker_fetch_handler_attribution(tmp_path: Path) -> None:
+    """After `update_file` on a wrangler `main` file with `export default { async fetch() {} }`,
+    synthesized handler functions are recreated so D1Query stays attributed to `src/index.ts::fetch`."""
+    from gristle.query.engine import QueryEngine
+
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "wrangler.toml").write_text(
+        'name = "obj-worker"\nmain = "src/index.ts"\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "app-db"\n',
+        encoding="utf-8",
+    )
+    index_v1 = (
+        "export default {\n"
+        "  async fetch(req: Request, env: any) {\n"
+        "    const id = new URL(req.url).searchParams.get('id');\n"
+        "    await env.DB.prepare(`SELECT id FROM tasks WHERE id = '${id}'`).first();\n"
+        "    return new Response('ok');\n"
+        "  },\n"
+        "};\n"
+    )
+    index_v2 = (
+        "export default {\n"
+        "  async fetch(req: Request, env: any) {\n"
+        "    const id = new URL(req.url).searchParams.get('id');\n"
+        "    await env.DB.prepare('SELECT id FROM tasks WHERE id = ?').bind(id).first();\n"
+        "    return new Response('ok');\n"
+        "  },\n"
+        "};\n"
+    )
+    (tmp_path / "src" / "index.ts").write_text(index_v1, encoding="utf-8")
+
+    graph = GraphClient(
+        host=settings.falkordb_host,
+        port=settings.falkordb_port,
+        password=settings.falkordb_password,
+        repo_id=f"incr_{uuid.uuid4().hex[:8]}",
+    )
+    pipeline = IngestionPipeline(graph, ParserRegistry().build_default())
+    try:
+        pipeline.ingest_repo(str(tmp_path))
+        engine = QueryEngine(graph)
+
+        before = engine.get_d1_queries()
+        assert before["total"] == 1
+        assert before["queries"][0]["caller"] == "src/index.ts::fetch"
+        assert before["queries"][0]["is_injectable"] is True
+
+        (tmp_path / "src" / "index.ts").write_text(index_v2, encoding="utf-8")
+        pipeline.update_file(str(tmp_path), "src/index.ts")
+
+        after = engine.get_d1_queries()
+        assert after["total"] == 1
+        assert after["queries"][0]["caller"] == "src/index.ts::fetch"
+        assert after["queries"][0]["is_injectable"] is False
+        assert after["queries"][0]["has_bind"] is True
+
+        # Also verify graph-fallback path when `_worker_main_files` cache is empty.
+        pipeline._worker_main_files.clear()
+        pipeline._reconciled_worker_configs.clear()
+        pipeline.update_file(str(tmp_path), "src/index.ts")
+        after_reload = engine.get_d1_queries()
+        assert after_reload["total"] == 1
+        assert after_reload["queries"][0]["caller"] == "src/index.ts::fetch"
+    finally:
+        graph.drop()  # never leave test graphs in the shared instance

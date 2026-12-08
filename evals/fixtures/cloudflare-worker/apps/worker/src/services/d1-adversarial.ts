@@ -151,3 +151,40 @@ export async function guardAfterUseQuery(db: D1Database, table: string) {
   }
   return res;
 }
+
+export async function arrayAliasDeclaratorQuery(db: D1Database, col: string) {
+  const cols = ['id'];
+  const alias = cols;
+  alias.push(col);
+  return db.prepare(`SELECT ${cols.join(', ')} FROM tasks LIMIT 10`).all();
+}
+
+export async function arrayAliasPropertyAssignQuery(db: D1Database, col: string) {
+  const cols = ['id'];
+  const box: { x?: string[] } = {};
+  box.x = cols;
+  box.x.push(col);
+  return db.prepare(`SELECT ${cols.join(', ')} FROM tasks LIMIT 10`).all();
+}
+
+export async function arrayAliasObjectLiteralQuery(db: D1Database, col: string) {
+  const cols = ['id'];
+  const holder = { cols };
+  holder.cols.push(col);
+  return db.prepare(`SELECT ${cols.join(', ')} FROM tasks LIMIT 10`).all();
+}
+
+export async function arrayAliasArrayLiteralQuery(db: D1Database, col: string) {
+  const cols = ['id'];
+  const nested = [cols];
+  nested[0].push(col);
+  return db.prepare(`SELECT ${cols.join(', ')} FROM tasks LIMIT 10`).all();
+}
+
+export async function arrayAliasReturnedQuery(db: D1Database, col: string) {
+  const cols = ['id'];
+  const expose = () => cols;
+  expose().push(col);
+  return db.prepare(`SELECT ${cols.join(', ')} FROM tasks LIMIT 10`).all();
+}
+
