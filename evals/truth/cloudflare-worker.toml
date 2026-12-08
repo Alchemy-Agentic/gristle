@@ -75,6 +75,8 @@ not_test = [
 
 [platforms]
 expected = [
+    { kind = "cloudflare_workers", scope = "apps/search", config = "apps/search/wrangler.toml" },
+    { kind = "d1", scope = "apps/search", config = "apps/search/wrangler.toml" },
     { kind = "cloudflare_pages", scope = "apps/web", config = "apps/web/wrangler.jsonc" },
     { kind = "react", scope = "apps/web", config = "" },
     { kind = "vite", scope = "apps/web", config = "apps/web/vite.config.ts" },
@@ -92,12 +94,14 @@ expected = [
 
 [worker_configs]
 expected = [
+    { file_path = "apps/search/wrangler.toml", scope = "apps/search", name = "task-search-worker", main = "src/index.ts", compatibility_date = "2026-01-15", routes = [], custom_domains = [], crons = [], var_names = [] },
     { file_path = "apps/web/wrangler.jsonc", scope = "apps/web", name = "task-board-web", main = "", compatibility_date = "2026-01-15", routes = [], custom_domains = ["app.example.test"], crons = [], var_names = ["API_BASE_URL"] },
     { file_path = "apps/worker/wrangler.toml", scope = "apps/worker", name = "task-board-worker", main = "src/index.ts", compatibility_date = "2026-01-15", routes = ["api.example.test/*"], custom_domains = ["tasks.example.test"], crons = ["0 * * * *", "0 3 * * *"], var_names = ["APP_ENV", "EMPTY_OPTION", "PUBLIC_API_ORIGIN", "WEBHOOK_SECRET"] },
 ]
 
 [bindings]
 expected = [
+    { file_path = "apps/search/wrangler.toml", kind = "d1", name = "SEARCH_DB", resource = "task-search-db" },
     { file_path = "apps/web/wrangler.jsonc", kind = "service", name = "API_WORKER", resource = "task-board-worker" },
     { file_path = "apps/web/wrangler.jsonc", kind = "var", name = "API_BASE_URL", resource = "", has_value = true, looks_secret = false },
     { file_path = "apps/worker/wrangler.toml", kind = "assets", name = "ASSETS", resource = "public" },
@@ -121,6 +125,10 @@ expected = [
 
 [binding_uses]
 expected = [
+    { caller = "apps/search/src/index.ts::listOpenTasksView", scope = "apps/search", binding = "SEARCH_DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/search/src/index.ts::readOtherUnderIncompleteReplay", scope = "apps/search", binding = "SEARCH_DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/search/src/index.ts::readSearchTerms", scope = "apps/search", binding = "SEARCH_DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/search/src/index.ts::searchDocsFts", scope = "apps/search", binding = "SEARCH_DB", in_wrangler = true, in_env_interface = true },
     { caller = "apps/web/functions/api/proxy.ts::onRequest", scope = "apps/web", binding = "API_BASE_URL", in_wrangler = true, in_env_interface = false },
     { caller = "apps/web/functions/api/proxy.ts::onRequest", scope = "apps/web", binding = "API_WORKER", in_wrangler = true, in_env_interface = false },
     { caller = "apps/worker/src/handlers/queue.ts::handleTaskQueue", scope = "apps/worker", binding = "CACHE", in_wrangler = true, in_env_interface = true },
@@ -148,6 +156,7 @@ expected = [
 
 [binding_audit]
 expected = [
+    { scope = "apps/search", name = "SEARCH_DB", kind = "d1", in_wrangler = true, in_env_interface = true, env_type = "D1Database", used_by_count = 4 },
     { scope = "apps/web", name = "API_WORKER", kind = "service", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 1 },
     { scope = "apps/web", name = "API_BASE_URL", kind = "var", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 1 },
     { scope = "apps/worker", name = "ASSETS", kind = "assets", in_wrangler = true, in_env_interface = true, env_type = "Fetcher", used_by_count = 0 },
@@ -266,17 +275,33 @@ expected = [
     { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::arrayAliasObjectLiteralQuery", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = true, interpolation_kinds = ["raw_variable"], is_injectable = true, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = true, in_loop = false },
     { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::arrayAliasArrayLiteralQuery", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = true, interpolation_kinds = ["raw_variable"], is_injectable = true, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = true, in_loop = false },
     { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::arrayAliasReturnedQuery", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = true, interpolation_kinds = ["raw_variable"], is_injectable = true, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = true, in_loop = false },
-    { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::readMissingTable", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["missing_metrics"], tables_written = [], missing_tables_read = ["missing_metrics"], has_unknown_table = false, interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = true, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/services/d1-adversarial.ts::readMissingTable", binding = "DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["missing_metrics"], tables_written = [], missing_tables_read = ["missing_metrics"], unverified_tables = [], has_unknown_table = false, interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = true, in_loop = false },
+    # Incomplete migration replay (apps/search): docs (CREATE VIRTUAL TABLE), open_tasks (CREATE VIEW),
+    # and other_unverified MUST land in unverified_tables, NEVER missing_tables.
+    { scope = "apps/search", caller = "apps/search/src/index.ts::readSearchTerms", binding = "SEARCH_DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["search_terms"], tables_written = [], missing_tables_read = [], unverified_tables = [], has_unknown_table = false, interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = true, in_loop = false },
+    { scope = "apps/search", caller = "apps/search/src/index.ts::searchDocsFts", binding = "SEARCH_DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["docs"], tables_written = [], missing_tables_read = [], unverified_tables = ["docs"], has_unknown_table = false, interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = true, in_loop = false },
+    { scope = "apps/search", caller = "apps/search/src/index.ts::listOpenTasksView", binding = "SEARCH_DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["open_tasks"], tables_written = [], missing_tables_read = [], unverified_tables = ["open_tasks"], has_unknown_table = false, interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = true, in_loop = false },
+    { scope = "apps/search", caller = "apps/search/src/index.ts::readOtherUnderIncompleteReplay", binding = "SEARCH_DB", method = "prepare", in_batch = false, sql_resolved = true, operation = "select", tables_read = ["other_unverified"], tables_written = [], missing_tables_read = [], unverified_tables = ["other_unverified"], has_unknown_table = false, interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = true, in_loop = false },
 ]
 
 # ---------------------------------------------------------------- D1 tables (from migrations)
-# Hand-verified from apps/worker/migrations/0001_initial.sql and 0002_evolve_tasks.sql
-# (default migrations_dir = "migrations" on DB -> task-board-db).
-# task_title was renamed to title, archived was added, legacy_flag was dropped,
-# and legacy_notes was dropped by 0002_evolve_tasks.sql.
+# Hand-verified from apps/worker/migrations/ (Wrangler numeric order: 1_initial.sql ->
+# 0002_evolve_tasks.sql -> 9_add_priority.sql -> 10_rename_priority.sql -> init_indexes.sql;
+# Upper.SQL is ignored because Wrangler matches .sql case-sensitively) and
+# apps/search/migrations/0001_search.sql (incomplete replay with CREATE VIRTUAL TABLE docs
+# and CREATE VIEW open_tasks).
 
 [d1_tables]
 expected = [
+    { scope = "apps/search", binding = "SEARCH_DB", database = "task-search-db", name = "search_terms", columns = ["id:TEXT", "term:TEXT"], renamed_columns = [], primary_key = ["id"], indexes = [], sql_resolved = true, readers = 1, writers = 0 },
     { scope = "apps/worker", binding = "DB", database = "task-board-db", name = "audit_log", columns = ["id:INTEGER", "action:TEXT", "actor:TEXT", "created_at:TEXT"], renamed_columns = [], primary_key = ["id"], indexes = ["idx_audit_log_actor(actor)"], sql_resolved = true, readers = 0, writers = 1 },
-    { scope = "apps/worker", binding = "DB", database = "task-board-db", name = "tasks", columns = ["id:TEXT", "title:TEXT", "status:TEXT", "created_at:TEXT", "archived:INTEGER"], renamed_columns = ["task_title->title"], primary_key = ["id"], indexes = ["idx_tasks_archived(archived)", "idx_tasks_status(status)"], sql_resolved = true, readers = 25, writers = 5 },
+    { scope = "apps/worker", binding = "DB", database = "task-board-db", name = "tasks", columns = ["id:TEXT", "title:TEXT", "status:TEXT", "created_at:TEXT", "archived:INTEGER", "priority_level:INTEGER"], renamed_columns = ["priority->priority_level", "task_title->title"], primary_key = ["id"], indexes = ["idx_tasks_archived(archived)", "idx_tasks_priority(priority_level)", "idx_tasks_status(status)"], sql_resolved = true, readers = 25, writers = 5 },
+]
+missing_tables = [
+    { scope = "apps/worker", binding = "DB", table = "missing_metrics" },
+]
+unverified_tables = [
+    { scope = "apps/search", binding = "SEARCH_DB", table = "docs" },
+    { scope = "apps/search", binding = "SEARCH_DB", table = "open_tasks" },
+    { scope = "apps/search", binding = "SEARCH_DB", table = "other_unverified" },
 ]

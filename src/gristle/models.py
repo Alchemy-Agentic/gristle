@@ -642,6 +642,7 @@ class ParsedBinding:
     migrations_dir: str = (
         ""  # For kind == "d1": repo-relative resolved migrations directory (default: <scope>/migrations)
     )
+    migrations_pattern: str = ""  # For kind == "d1": raw configured migrations_pattern glob (if set)
 
 
 @dataclass(slots=True)

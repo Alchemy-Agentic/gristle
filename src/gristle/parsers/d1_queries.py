@@ -249,6 +249,9 @@ class ReconciledD1Query:
     table_write_ids: list[str] = field(default_factory=list)
     missing_tables_read: list[str] = field(default_factory=list)
     missing_tables_written: list[str] = field(default_factory=list)
+    unverified_tables: list[str] = field(default_factory=list)
+    unverified_tables_read: list[str] = field(default_factory=list)
+    unverified_tables_written: list[str] = field(default_factory=list)
     has_unknown_table: bool = False
 
 

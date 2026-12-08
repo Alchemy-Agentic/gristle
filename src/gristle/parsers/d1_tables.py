@@ -1,29 +1,38 @@
 """Pure Cloudflare D1 SQLite migration parser, schema replayer, and query-to-table linker.
 
 Reads ordered ``*.sql`` migration files from each D1 binding's ``migrations_dir`` (defaulting
-to ``migrations/`` relative to the declaring wrangler config folder), replays DDL statements
-in lexicographical filename order (``CREATE TABLE``, ``ALTER TABLE ADD/RENAME/DROP COLUMN``,
-``ALTER TABLE RENAME TO``, ``CREATE [UNIQUE] INDEX``, ``DROP INDEX``, ``DROP TABLE``), and
-produces the final ``D1Table`` and ``D1Column`` schema linked to the D1 ``Binding``.
+to ``migrations/`` relative to the declaring wrangler config folder, with optional
+``migrations_pattern`` support), replays DDL statements in Cloudflare Wrangler's exact
+numeric-then-lexical migration order (``@cloudflare/workers-utils@0.63.0`` /
+``wrangler@4.172.1``), and produces the final ``D1Table`` and ``D1Column`` schema linked to
+the D1 ``Binding``.
 
 Soundness principle:
-- Unknown or unparseable SQL (including ``CREATE TABLE ... AS SELECT``, ``CREATE VIRTUAL TABLE``,
-  ``CREATE VIEW``, unsupported ``ALTER TABLE`` clauses, syntax errors, unclosed quotes/parens,
+- Unknown, oversized, or unparseable SQL (including ``CREATE TABLE ... AS SELECT``,
+  ``CREATE VIRTUAL TABLE``, ``CREATE VIEW``, ``ROLLBACK`` / ``ROLLBACK TO``, unsupported
+  ``ALTER TABLE`` clauses, syntax errors, unclosed quotes/parens, invalid ``migrations_pattern``,
   or ``ALTER``/``CREATE INDEX`` targeting a missing table or column) is NEVER guessed — it is
   recorded explicitly in ``unresolved_migrations`` (setting ``migrations_resolved = False``, and
   ``sql_resolved = False`` on any affected table).
 - ``D1Query`` table references are linked to matching ``D1Table`` nodes (``READS_D1_TABLE`` /
-  ``WRITES_D1_TABLE``). Interpolated table names (``"unknown"``) record ``has_unknown_table = True``,
-  and concrete table names absent from the binding's migrations record ``missing_tables_read`` /
-  ``missing_tables_written`` rather than guessing.
+  ``WRITES_D1_TABLE``). Interpolated table names (``"unknown"``) record ``has_unknown_table = True``.
+  Concrete table names absent from the binding's migrations record ``missing_tables_read`` /
+  ``missing_tables_written`` ONLY when ``migrations_resolved`` is ``True`` and the name did not
+  appear in an unresolved ``CREATE`` statement; otherwise they are recorded in ``unverified_tables``
+  rather than reported missing.
 """
 
 from __future__ import annotations
 
+import os
+import posixpath
+import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from gristle.config import settings
 from gristle.ingestion.textio import read_text_file
 from gristle.parsers.platforms import normalize_path
 
@@ -82,18 +91,39 @@ class D1TableState:
     without_rowid: bool = False
     strict: bool = False
     sql_resolved: bool = True
+    _col_index: dict[str, D1ColumnState] = field(default_factory=dict, repr=False)
+    _migration_file_set: set[str] = field(default_factory=set, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.columns and not self._col_index:
+            for col in self.columns:
+                self._col_index[col.name.lower()] = col
+        if self.migration_files and not self._migration_file_set:
+            self._migration_file_set.update(self.migration_files)
 
     def record_migration(self, file_path: str) -> None:
         self.last_modified_in = file_path
-        if file_path not in self.migration_files:
+        if file_path not in self._migration_file_set:
+            self._migration_file_set.add(file_path)
             self.migration_files.append(file_path)
 
     def find_column(self, col_name: str) -> D1ColumnState | None:
-        target = col_name.lower()
-        for col in self.columns:
-            if col.name.lower() == target:
-                return col
-        return None
+        return self._col_index.get(col_name.lower())
+
+    def add_column(self, col: D1ColumnState) -> None:
+        self.columns.append(col)
+        self._col_index[col.name.lower()] = col
+
+    def rename_column(self, col: D1ColumnState, new_name: str) -> None:
+        old_lower = col.name.lower()
+        self._col_index.pop(old_lower, None)
+        col.name = new_name
+        self._col_index[new_name.lower()] = col
+
+    def drop_column(self, col_name: str) -> None:
+        drop_lower = col_name.lower()
+        self._col_index.pop(drop_lower, None)
+        self.columns = [c for c in self.columns if c.name.lower() != drop_lower]
 
     def recompute_indexed_flags(self) -> None:
         indexed_cols: set[str] = set()
@@ -187,11 +217,23 @@ class ReconciledBindingD1Schema:
     scope: str
     config_file_path: str
     migrations_dir: str
+    migrations_pattern: str = ""
     migration_files: list[str] = field(default_factory=list)
     tables: list[ReconciledD1Table] = field(default_factory=list)
     dropped_tables: list[str] = field(default_factory=list)
     unresolved_migrations: list[UnresolvedMigrationStmt] = field(default_factory=list)
+    unresolved_created_tables: list[str] = field(default_factory=list)
     migrations_resolved: bool = True
+
+
+@dataclass(slots=True)
+class D1MigrationReplayResult:
+    """Complete result of replaying ordered D1 SQL migration files."""
+
+    tables: list[D1TableState]
+    dropped_tables: list[str]
+    unresolved_migrations: list[UnresolvedMigrationStmt]
+    unresolved_created_tables: list[str]
 
 
 @dataclass(slots=True)
@@ -539,7 +581,6 @@ _BENIGN_NON_DDL_STARTERS: frozenset[str] = frozenset(
         "BEGIN",
         "COMMIT",
         "END",
-        "ROLLBACK",
         "SAVEPOINT",
         "RELEASE",
         "INSERT",
@@ -872,7 +913,8 @@ def _apply_create_table(
     tables: dict[str, D1TableState],
     dropped_names: set[str],
     unresolved: list[UnresolvedMigrationStmt],
-) -> None:
+    unresolved_created: dict[str, str] | None = None,
+) -> str | None:
     line = tokens[0].line
     pos = 1
     is_temp = False
@@ -881,7 +923,7 @@ def _apply_create_table(
         pos += 1
     if pos >= len(tokens) or tokens[pos].upper != "TABLE":
         unresolved.append(UnresolvedMigrationStmt(file_path, line, raw, "Malformed CREATE TABLE statement"))
-        return
+        return None
     pos += 1
 
     if_not_exists = False
@@ -899,33 +941,41 @@ def _apply_create_table(
         unresolved.append(
             UnresolvedMigrationStmt(file_path, line, raw, "Missing or invalid table name in CREATE TABLE")
         )
-        return
+        return None
     if schema and schema.lower() not in ("main", "temp"):
         unresolved.append(
             UnresolvedMigrationStmt(file_path, line, raw, f"Unsupported schema prefix '{schema}' in CREATE TABLE")
         )
-        return
+        return None
     if is_temp or (schema and schema.lower() == "temp"):
-        return  # Session-local TEMP table does not persist in D1 schema.
+        return None  # Session-local TEMP table does not persist in D1 schema.
+
+    def _record_unresolved_table() -> None:
+        if unresolved_created is not None and table_name is not None:
+            unresolved_created.setdefault(table_name.lower(), table_name)
 
     if pos >= len(tokens):
         unresolved.append(UnresolvedMigrationStmt(file_path, line, raw, f"Incomplete CREATE TABLE '{table_name}'"))
-        return
+        _record_unresolved_table()
+        return None
     if tokens[pos].upper == "AS":
         unresolved.append(
             UnresolvedMigrationStmt(file_path, line, raw, f"CREATE TABLE '{table_name}' AS SELECT has dynamic columns")
         )
-        return
+        _record_unresolved_table()
+        return None
     if tokens[pos].kind != "PUNCT" or tokens[pos].value != "(":
         unresolved.append(UnresolvedMigrationStmt(file_path, line, raw, f"Expected '(' in CREATE TABLE '{table_name}'"))
-        return
+        _record_unresolved_table()
+        return None
 
     close_idx = _find_matching_paren(tokens, pos)
     if close_idx < 0:
         unresolved.append(
             UnresolvedMigrationStmt(file_path, line, raw, f"Unbalanced parentheses in CREATE TABLE '{table_name}'")
         )
-        return
+        _record_unresolved_table()
+        return None
 
     body_tokens = tokens[pos + 1 : close_idx]
     tail_tokens = tokens[close_idx + 1 :]
@@ -958,26 +1008,29 @@ def _apply_create_table(
                 f"Unsupported table option '{tail_tokens[tpos].value}' in CREATE TABLE '{table_name}'",
             )
         )
-        return
+        _record_unresolved_table()
+        return None
 
     if body_tokens and body_tokens[-1].kind == "PUNCT" and body_tokens[-1].value == ",":
         unresolved.append(
             UnresolvedMigrationStmt(file_path, line, raw, f"Trailing comma in CREATE TABLE '{table_name}'")
         )
-        return
+        _record_unresolved_table()
+        return None
 
     elements = _split_top_level_tokens(body_tokens)
     if not elements:
         unresolved.append(UnresolvedMigrationStmt(file_path, line, raw, f"CREATE TABLE '{table_name}' has no columns"))
-        return
+        _record_unresolved_table()
+        return None
 
     tkey = table_name.lower()
     if tkey in tables:
         if if_not_exists:
-            return
+            return None
         unresolved.append(UnresolvedMigrationStmt(file_path, line, raw, f"CREATE TABLE '{table_name}' already exists"))
         tables[tkey].sql_resolved = False
-        return
+        return tkey
 
     table = D1TableState(
         name=table_name,
@@ -1126,7 +1179,7 @@ def _apply_create_table(
             )
             table.sql_resolved = False
             continue
-        table.columns.append(col)
+        table.add_column(col)
         if col.primary_key:
             table.primary_key.append(col.name)
 
@@ -1186,11 +1239,12 @@ def _apply_create_table(
         unresolved.append(
             UnresolvedMigrationStmt(file_path, line, raw, f"CREATE TABLE '{table_name}' parsed 0 columns")
         )
-        return
+        _record_unresolved_table()
+        return None
 
-    table.recompute_indexed_flags()
     tables[tkey] = table
     dropped_names.discard(tkey)
+    return tkey
 
 
 def _apply_alter_table(
@@ -1200,16 +1254,16 @@ def _apply_alter_table(
     tables: dict[str, D1TableState],
     dropped_names: set[str],
     unresolved: list[UnresolvedMigrationStmt],
-) -> None:
+) -> str | None:
     line = tokens[0].line
     if len(tokens) < 4 or tokens[1].upper != "TABLE":
         unresolved.append(UnresolvedMigrationStmt(file_path, line, raw, "Malformed ALTER TABLE statement"))
-        return
+        return None
 
     schema, table_name, pos = _parse_qualified_name(tokens, 2)
     if table_name is None or (schema and schema.lower() != "main"):
         unresolved.append(UnresolvedMigrationStmt(file_path, line, raw, "Invalid table name in ALTER TABLE"))
-        return
+        return None
 
     tkey = table_name.lower()
     table = tables.get(tkey)
@@ -1217,14 +1271,14 @@ def _apply_alter_table(
         unresolved.append(
             UnresolvedMigrationStmt(file_path, line, raw, f"ALTER TABLE references unknown table '{table_name}'")
         )
-        return
+        return None
 
     if pos >= len(tokens):
         unresolved.append(
             UnresolvedMigrationStmt(file_path, line, raw, f"Missing action in ALTER TABLE '{table_name}'")
         )
         table.sql_resolved = False
-        return
+        return tkey
 
     action = tokens[pos].upper
 
@@ -1239,7 +1293,7 @@ def _apply_alter_table(
                 UnresolvedMigrationStmt(file_path, line, raw, f"ALTER TABLE '{table_name}' ADD COLUMN: {err}")
             )
             table.sql_resolved = False
-            return
+            return tkey
         if table.find_column(col.name) is not None:
             unresolved.append(
                 UnresolvedMigrationStmt(
@@ -1247,13 +1301,12 @@ def _apply_alter_table(
                 )
             )
             table.sql_resolved = False
-            return
-        table.columns.append(col)
+            return tkey
+        table.add_column(col)
         if col.primary_key and col.name not in table.primary_key:
             table.primary_key.append(col.name)
-        table.recompute_indexed_flags()
         table.record_migration(file_path)
-        return
+        return tkey
 
     # 2. ALTER TABLE <t> RENAME [COLUMN] <old> TO <new> | ALTER TABLE <t> RENAME TO <new_table>
     if action == "RENAME":
@@ -1263,7 +1316,7 @@ def _apply_alter_table(
                     UnresolvedMigrationStmt(file_path, line, raw, f"Malformed ALTER TABLE '{table_name}' RENAME TO")
                 )
                 table.sql_resolved = False
-                return
+                return tkey
             new_table_name = tokens[pos + 2].value
             new_key = new_table_name.lower()
             if new_key != tkey and new_key in tables:
@@ -1277,13 +1330,13 @@ def _apply_alter_table(
                 )
                 table.sql_resolved = False
                 tables[new_key].sql_resolved = False
-                return
+                return tkey
             del tables[tkey]
             table.name = new_table_name
             table.record_migration(file_path)
             tables[new_key] = table
             dropped_names.discard(new_key)
-            return
+            return new_key
 
         cpos = pos + 1
         if cpos < len(tokens) and tokens[cpos].upper == "COLUMN":
@@ -1299,7 +1352,7 @@ def _apply_alter_table(
                 UnresolvedMigrationStmt(file_path, line, raw, f"Malformed ALTER TABLE '{table_name}' RENAME COLUMN")
             )
             table.sql_resolved = False
-            return
+            return tkey
         old_col_name = tokens[cpos].value
         new_col_name = tokens[cpos + 2].value
         col_obj = table.find_column(old_col_name)
@@ -1310,7 +1363,7 @@ def _apply_alter_table(
                 )
             )
             table.sql_resolved = False
-            return
+            return tkey
         if new_col_name.lower() != old_col_name.lower() and table.find_column(new_col_name) is not None:
             unresolved.append(
                 UnresolvedMigrationStmt(
@@ -1321,11 +1374,11 @@ def _apply_alter_table(
                 )
             )
             table.sql_resolved = False
-            return
+            return tkey
         prev_name = col_obj.name
         if not col_obj.renamed_from:
             col_obj.renamed_from = prev_name
-        col_obj.name = new_col_name
+        table.rename_column(col_obj, new_col_name)
         col_obj.file_path = file_path
         table.primary_key = [new_col_name if pk.lower() == prev_name.lower() else pk for pk in table.primary_key]
         table.unique_constraints = [
@@ -1333,9 +1386,8 @@ def _apply_alter_table(
         ]
         for idx in table.index_defs:
             idx.columns = [new_col_name if c.lower() == prev_name.lower() else c for c in idx.columns]
-        table.recompute_indexed_flags()
         table.record_migration(file_path)
-        return
+        return tkey
 
     # 3. ALTER TABLE <t> DROP [COLUMN] <col>
     if action == "DROP":
@@ -1347,7 +1399,7 @@ def _apply_alter_table(
                 UnresolvedMigrationStmt(file_path, line, raw, f"Malformed ALTER TABLE '{table_name}' DROP COLUMN")
             )
             table.sql_resolved = False
-            return
+            return tkey
         drop_col_name = tokens[cpos].value
         col_obj = table.find_column(drop_col_name)
         if col_obj is None:
@@ -1357,7 +1409,7 @@ def _apply_alter_table(
                 )
             )
             table.sql_resolved = False
-            return
+            return tkey
         drop_lower = drop_col_name.lower()
         referenced_in_index = any(
             "(" not in idx_col and idx_col.lower() == drop_lower for idx in table.index_defs for idx_col in idx.columns
@@ -1373,12 +1425,11 @@ def _apply_alter_table(
                 )
             )
             table.sql_resolved = False
-            return
-        table.columns = [c for c in table.columns if c.name.lower() != drop_lower]
+            return tkey
+        table.drop_column(drop_col_name)
         table.primary_key = [pk for pk in table.primary_key if pk.lower() != drop_lower]
-        table.recompute_indexed_flags()
         table.record_migration(file_path)
-        return
+        return tkey
 
     unresolved.append(
         UnresolvedMigrationStmt(
@@ -1386,6 +1437,7 @@ def _apply_alter_table(
         )
     )
     table.sql_resolved = False
+    return tkey
 
 
 def _apply_create_index(
@@ -1492,7 +1544,6 @@ def _apply_create_index(
         table.index_defs[existing_idx] = D1IndexState(name=idx_name, unique=unique, columns=cols, file_path=file_path)
     else:
         table.index_defs.append(D1IndexState(name=idx_name, unique=unique, columns=cols, file_path=file_path))
-    table.recompute_indexed_flags()
     table.record_migration(file_path)
 
 
@@ -1546,7 +1597,6 @@ def _apply_drop_index(
         before = len(table.index_defs)
         table.index_defs = [d for d in table.index_defs if d.name.lower() != idx_name.lower()]
         if len(table.index_defs) != before:
-            table.recompute_indexed_flags()
             table.record_migration(file_path)
             found = True
     if not found and not if_exists:
@@ -1560,19 +1610,59 @@ def _apply_drop_index(
 # ------------------------------------------------------------------
 
 
-def parse_and_replay_d1_migrations(
+def _extract_unresolved_create_target(tokens: list[_Tok]) -> str | None:
+    """Extract the target table/view name from an unresolved ``CREATE`` statement
+    (``CREATE VIEW``, ``CREATE VIRTUAL TABLE``, etc.) so queries targeting it are
+    never misreported as missing tables."""
+    pos = 1
+    if pos >= len(tokens):
+        return None
+    if tokens[pos].upper in ("TEMP", "TEMPORARY"):
+        # Session-local TEMP views/tables do not persist in the D1 schema.
+        return None
+    if tokens[pos].upper == "VIRTUAL":
+        pos += 1
+        if pos >= len(tokens) or tokens[pos].upper != "TABLE":
+            return None
+        pos += 1
+    elif tokens[pos].upper == "VIEW":
+        pos += 1
+    else:
+        return None
+
+    if (
+        pos + 2 < len(tokens)
+        and tokens[pos].upper == "IF"
+        and tokens[pos + 1].upper == "NOT"
+        and tokens[pos + 2].upper == "EXISTS"
+    ):
+        pos += 3
+
+    schema, name, _ = _parse_qualified_name(tokens, pos)
+    if name is None or (schema and schema.lower() != "main"):
+        return None
+    return name
+
+
+def replay_d1_migrations(
     migration_files: list[tuple[str, str]],
-) -> tuple[list[D1TableState], list[str], list[UnresolvedMigrationStmt]]:
-    """Replay ordered ``(file_path, sql_content)`` D1 migrations and return
-    ``(active_tables, dropped_table_names, unresolved_statements)``."""
+) -> D1MigrationReplayResult:
+    """Replay ordered ``(file_path, sql_content)`` D1 migrations and return the complete
+    ``D1MigrationReplayResult`` (active tables, dropped tables, unresolved statements,
+    and unresolved ``CREATE`` target names)."""
     tables: dict[str, D1TableState] = {}
     dropped_names: set[str] = set()
     unresolved: list[UnresolvedMigrationStmt] = []
+    unresolved_created: dict[str, str] = {}
 
     for raw_fp, content in migration_files:
         fp = normalize_path(raw_fp)
         stmts, split_errors = _split_statements(content, fp)
         unresolved.extend(split_errors)
+
+        in_tx = False
+        tx_touched: set[str] = set()
+        file_touched: set[str] = set()
 
         for tokens, raw in stmts:
             if not tokens:
@@ -1583,13 +1673,20 @@ def parse_and_replay_d1_migrations(
 
             if lead == "CREATE":
                 if second == "TABLE" or (second in ("TEMP", "TEMPORARY") and third == "TABLE"):
-                    _apply_create_table(tokens, raw, fp, tables, dropped_names, unresolved)
+                    tkey = _apply_create_table(tokens, raw, fp, tables, dropped_names, unresolved, unresolved_created)
+                    if tkey:
+                        file_touched.add(tkey)
+                        if in_tx:
+                            tx_touched.add(tkey)
                     continue
                 if second == "INDEX" or (second == "UNIQUE" and third == "INDEX"):
                     _apply_create_index(tokens, raw, fp, tables, unresolved)
                     continue
                 if second == "TRIGGER" or (second in ("TEMP", "TEMPORARY") and third == "TRIGGER"):
                     continue  # Valid SQLite trigger DDL; does not alter table columns.
+                target_name = _extract_unresolved_create_target(tokens)
+                if target_name:
+                    unresolved_created.setdefault(target_name.lower(), target_name)
                 unresolved.append(
                     UnresolvedMigrationStmt(
                         fp, tokens[0].line, raw, f"Unsupported CREATE statement ('CREATE {second or '?'}')"
@@ -1598,7 +1695,11 @@ def parse_and_replay_d1_migrations(
                 continue
 
             if lead == "ALTER":
-                _apply_alter_table(tokens, raw, fp, tables, dropped_names, unresolved)
+                tkey = _apply_alter_table(tokens, raw, fp, tables, dropped_names, unresolved)
+                if tkey:
+                    file_touched.add(tkey)
+                    if in_tx:
+                        tx_touched.add(tkey)
                 continue
 
             if lead == "DROP":
@@ -1617,6 +1718,36 @@ def parse_and_replay_d1_migrations(
                 )
                 continue
 
+            if lead == "BEGIN":
+                in_tx = True
+                tx_touched.clear()
+                continue
+
+            if lead in ("COMMIT", "END"):
+                in_tx = False
+                tx_touched.clear()
+                continue
+
+            if lead == "ROLLBACK":
+                # ROLLBACK / ROLLBACK TO undoes prior DDL at runtime and cannot be safely ignored.
+                is_savepoint_rollback = second == "TO" or (second == "TRANSACTION" and third == "TO")
+                unresolved.append(
+                    UnresolvedMigrationStmt(
+                        fp,
+                        tokens[0].line,
+                        raw,
+                        "ROLLBACK / ROLLBACK TO cannot be statically replayed",
+                    )
+                )
+                for affected_key in tx_touched if in_tx else file_touched:
+                    affected_tbl = tables.get(affected_key)
+                    if affected_tbl is not None:
+                        affected_tbl.sql_resolved = False
+                if not is_savepoint_rollback:
+                    in_tx = False
+                    tx_touched.clear()
+                continue
+
             if lead in _BENIGN_NON_DDL_STARTERS:
                 continue
 
@@ -1627,9 +1758,178 @@ def parse_and_replay_d1_migrations(
             )
 
     active = sorted(tables.values(), key=lambda t: t.name.lower())
+    for tbl in active:
+        tbl.recompute_indexed_flags()
     active_keys = {t.name.lower() for t in active}
     dropped = sorted({name for name in dropped_names if name.lower() not in active_keys}, key=str.lower)
-    return active, dropped, unresolved
+    unres_created_list = sorted(
+        (name for key, name in unresolved_created.items() if key not in active_keys),
+        key=str.lower,
+    )
+    return D1MigrationReplayResult(
+        tables=active,
+        dropped_tables=dropped,
+        unresolved_migrations=unresolved,
+        unresolved_created_tables=unres_created_list,
+    )
+
+
+def parse_and_replay_d1_migrations(
+    migration_files: list[tuple[str, str]],
+) -> tuple[list[D1TableState], list[str], list[UnresolvedMigrationStmt]]:
+    """Replay ordered ``(file_path, sql_content)`` D1 migrations and return
+    ``(active_tables, dropped_table_names, unresolved_statements)``."""
+    res = replay_d1_migrations(migration_files)
+    return res.tables, res.dropped_tables, res.unresolved_migrations
+
+
+# ------------------------------------------------------------------
+# Wrangler migration ordering & glob matching
+#
+# Ported from Cloudflare Wrangler's ``compareMigrationPaths``, ``compareSegments``,
+# ``leadingMigrationNumber``, ``stripDirPrefix``, and ``getD1MigrationFiles`` in
+# ``@cloudflare/workers-utils@0.63.0`` (shipped with ``wrangler@4.172.1``),
+# ``packages/workers-utils/src/d1-migrations.ts``.
+# ------------------------------------------------------------------
+
+_LEADING_INT_RE = re.compile(r"^\s*([+-]?\d+)")
+_UNSUPPORTED_GLOB_RE = re.compile(r"[\{\}\[\]]|[!@+*?]\(")
+
+
+def _leading_migration_number(segment: str) -> int | None:
+    """Port of JS ``parseInt(segment.split("_")[0], 10)`` from Wrangler's
+    ``leadingMigrationNumber`` (``@cloudflare/workers-utils@0.63.0``)."""
+    prefix = segment.split("_", 1)[0]
+    match = _LEADING_INT_RE.match(prefix)
+    return int(match.group(1)) if match else None
+
+
+def _migration_segment_key(segment: str) -> tuple[int, int, str]:
+    """Total-order key for one path segment matching Wrangler's ``compareSegments``:
+    numbered segments before unnumbered ones, numeric ascending, lex order on ties."""
+    num = _leading_migration_number(segment)
+    if num is not None:
+        return (0, num, segment)
+    return (1, 0, segment)
+
+
+def migration_path_sort_key(relative_path: str) -> tuple[tuple[int, int, str], ...]:
+    """Sort key mathematically equivalent to Wrangler's ``compareMigrationPaths``
+    (``@cloudflare/workers-utils@0.63.0`` / ``wrangler@4.172.1``)."""
+    return tuple(_migration_segment_key(seg) for seg in relative_path.split("/"))
+
+
+@lru_cache(maxsize=256)
+def _compile_segment_glob(pat: str) -> re.Pattern[str]:
+    parts: list[str] = ["\\A"]
+    for ch in pat:
+        if ch == "*":
+            parts.append("[^/]*")
+        elif ch == "?":
+            parts.append("[^/]")
+        else:
+            parts.append(re.escape(ch))
+    parts.append("\\Z")
+    return re.compile("".join(parts))
+
+
+def _match_segment(seg: str, pat: str) -> bool:
+    # Matches Wrangler's ``new Minimatch(dirRelativePattern, { dot: false })`` (case-sensitive).
+    if seg.startswith(".") and not pat.startswith("."):
+        return False
+    return bool(_compile_segment_glob(pat).match(seg))
+
+
+def _match_migration_glob(rel_path: str, dir_relative_pattern: str) -> bool:
+    """Case-sensitive, ``{ dot: false }`` glob matcher supporting ``*``, ``?``, and ``**``."""
+    path_segs = rel_path.split("/")
+    pat_segs = dir_relative_pattern.split("/")
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _match(pi: int, si: int) -> bool:
+        state = (pi, si)
+        cached = memo.get(state)
+        if cached is not None:
+            return cached
+        if pi == len(pat_segs) and si == len(path_segs):
+            res = True
+        elif pi == len(pat_segs):
+            res = False
+        elif pat_segs[pi] == "**":
+            # `**` matches 0 segments, or 1+ non-dot segments.
+            res = _match(pi + 1, si) or (
+                si < len(path_segs) and not path_segs[si].startswith(".") and _match(pi, si + 1)
+            )
+        elif si == len(path_segs):
+            res = False
+        else:
+            res = _match_segment(path_segs[si], pat_segs[pi]) and _match(pi + 1, si + 1)
+        memo[state] = res
+        return res
+
+    return _match(0, 0)
+
+
+def _dir_prefix_could_match(dir_rel: str, dir_relative_pattern: str) -> bool:
+    """Conservative partial-prefix check to avoid unnecessary directory walks (mirrors
+    Wrangler's ``matcher.match(childRel, true)``)."""
+    pat_segs = dir_relative_pattern.split("/")
+    dir_segs = dir_rel.split("/")
+    if any(s.startswith(".") for s in dir_segs):
+        return False
+    for i, dseg in enumerate(dir_segs):
+        if i >= len(pat_segs):
+            return False
+        pseg = pat_segs[i]
+        if pseg == "**":
+            return True
+        if not _match_segment(dseg, pseg):
+            return False
+    return len(dir_segs) < len(pat_segs)
+
+
+def resolve_d1_migration_pattern(
+    scope: str,
+    migrations_dir: str,
+    migrations_pattern: str,
+) -> tuple[str | None, str | None]:
+    """Validate and rewrite *migrations_pattern* into a ``migrations_dir``-relative glob
+    matching Wrangler's ``getD1MigrationFiles`` / ``stripDirPrefix`` rules.
+
+    Returns ``(dir_relative_pattern, error_reason)``. When *migrations_pattern* is empty,
+    returns ``("*.sql", None)``.
+    """
+    raw = migrations_pattern.strip()
+    if not raw:
+        return "*.sql", None
+    cleaned = raw.replace("\\", "/")
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        return None, f"Unsupported absolute migrations_pattern '{migrations_pattern}'"
+    if _UNSUPPORTED_GLOB_RE.search(cleaned):
+        return None, f"Unsupported glob syntax in migrations_pattern '{migrations_pattern}'"
+
+    joined = cleaned if scope == "." else f"{scope}/{cleaned}"
+    normalized = posixpath.normpath(joined)
+    if normalized == ".." or normalized.startswith("../"):
+        return None, f"migrations_pattern '{migrations_pattern}' escapes repository root"
+    if normalized.endswith("/"):
+        normalized = normalized[:-1]
+
+    norm_dir = normalize_path(migrations_dir) if migrations_dir else ""
+    if not norm_dir:
+        return None, f"migrations_pattern '{migrations_pattern}' has no valid migrations_dir"
+    if norm_dir == ".":
+        return normalized.lstrip("/"), None
+    prefix = f"{norm_dir}/"
+    if not normalized.startswith(prefix):
+        return (
+            None,
+            f"migrations_pattern '{migrations_pattern}' must start with migrations_dir '{norm_dir}/'",
+        )
+    rel_pattern = normalized[len(prefix) :]
+    if not rel_pattern:
+        return None, f"Empty migrations_pattern '{migrations_pattern}'"
+    return rel_pattern, None
 
 
 # ------------------------------------------------------------------
@@ -1637,42 +1937,146 @@ def parse_and_replay_d1_migrations(
 # ------------------------------------------------------------------
 
 
-def collect_d1_migration_files(repo_path: str | Path, migrations_dir: str) -> list[tuple[str, str]]:
-    """Read ``*.sql`` files inside *migrations_dir* in lexicographical filename order.
+def _collect_d1_migration_files_with_status(
+    repo_path: str | Path,
+    migrations_dir: str,
+    *,
+    scope: str = ".",
+    migrations_pattern: str = "",
+    config_file_path: str = "",
+    max_file_size_bytes: int | None = None,
+) -> tuple[list[tuple[str, str]], list[str], list[UnresolvedMigrationStmt]]:
+    """Discover and read D1 migration files in Wrangler's exact ``compareMigrationPaths``
+    order, honoring case-sensitive ``.sql``, ``migrations_pattern``, repo-root containment,
+    and ``settings.max_file_size_bytes``.
 
-    Enforces repository-root containment so a malicious ``migrations_dir`` can never read
-    files outside *repo_path*.
+    Returns ``(loaded_files, all_matched_file_paths, unresolved_errors)``.
     """
     if not migrations_dir:
-        return []
+        if migrations_pattern.strip():
+            return (
+                [],
+                [],
+                [
+                    UnresolvedMigrationStmt(
+                        normalize_path(config_file_path) if config_file_path else ".",
+                        1,
+                        migrations_pattern.strip(),
+                        "migrations_pattern set on binding without a valid migrations_dir",
+                    )
+                ],
+            )
+        return [], [], []
+
+    dir_rel_pattern, pat_err = resolve_d1_migration_pattern(scope, migrations_dir, migrations_pattern)
+    if pat_err is not None or dir_rel_pattern is None:
+        return (
+            [],
+            [],
+            [
+                UnresolvedMigrationStmt(
+                    normalize_path(config_file_path) if config_file_path else normalize_path(migrations_dir),
+                    1,
+                    migrations_pattern.strip(),
+                    pat_err or "Invalid migrations_pattern",
+                )
+            ],
+        )
+
     root = Path(repo_path).resolve()
     target = (root / migrations_dir).resolve()
     try:
         target.relative_to(root)
     except ValueError:
-        return []
+        return [], [], []
     if not target.is_dir():
-        return []
+        return [], [], []
 
-    sql_entries = sorted(
-        (entry for entry in target.iterdir() if entry.is_file() and entry.name.lower().endswith(".sql")),
-        key=lambda e: e.name,
-    )
-    out: list[tuple[str, str]] = []
-    for entry in sql_entries:
+    matched: list[tuple[str, Path]] = []
+    stack: list[tuple[Path, str]] = [(target, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            entries = list(cur_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            child_rel = entry.name if not rel_prefix else f"{rel_prefix}/{entry.name}"
+            if entry.is_dir():
+                if entry.name in settings.excluded_dirs:
+                    continue
+                if _dir_prefix_could_match(child_rel, dir_rel_pattern):
+                    try:
+                        entry.resolve().relative_to(root)
+                    except (OSError, ValueError):
+                        continue
+                    stack.append((entry, child_rel))
+            elif entry.is_file() and _match_migration_glob(child_rel, dir_rel_pattern):
+                matched.append((child_rel, entry))
+
+    matched.sort(key=lambda pair: migration_path_sort_key(pair[0]))
+
+    size_limit = settings.max_file_size_bytes if max_file_size_bytes is None else max_file_size_bytes
+    loaded: list[tuple[str, str]] = []
+    all_paths: list[str] = []
+    errors: list[UnresolvedMigrationStmt] = []
+    for _, entry in matched:
         try:
             # Verify symlinks cannot escape repository root.
-            entry.resolve().relative_to(root)
+            resolved_entry = entry.resolve()
+            resolved_entry.relative_to(root)
             rel = normalize_path(str(entry.relative_to(root)))
-            out.append((rel, read_text_file(str(entry))))
+            file_size = os.path.getsize(resolved_entry)
         except (OSError, ValueError):
             continue
-    return out
+        all_paths.append(rel)
+        if size_limit > 0 and file_size > size_limit:
+            errors.append(
+                UnresolvedMigrationStmt(
+                    rel,
+                    1,
+                    "",
+                    f"Migration file exceeds max_file_size_bytes ({file_size} > {size_limit})",
+                )
+            )
+            continue
+        try:
+            loaded.append((rel, read_text_file(str(entry))))
+        except OSError as exc:
+            errors.append(UnresolvedMigrationStmt(rel, 1, "", f"Failed to read migration file: {exc}"))
+    return loaded, all_paths, errors
+
+
+def collect_d1_migration_files(
+    repo_path: str | Path,
+    migrations_dir: str,
+    *,
+    scope: str = ".",
+    migrations_pattern: str = "",
+    max_file_size_bytes: int | None = None,
+) -> list[tuple[str, str]]:
+    """Read D1 migration files inside *migrations_dir* in Cloudflare Wrangler's exact
+    ``compareMigrationPaths`` order (case-sensitive ``.sql`` by default).
+
+    Enforces repository-root containment and ``settings.max_file_size_bytes``.
+    """
+    loaded, _, _ = _collect_d1_migration_files_with_status(
+        repo_path,
+        migrations_dir,
+        scope=scope,
+        migrations_pattern=migrations_pattern,
+        max_file_size_bytes=max_file_size_bytes,
+    )
+    return loaded
 
 
 def _select_primary_d1_bindings(bindings: list[ReconciledBinding]) -> list[ReconciledBinding]:
     """Select one canonical D1 ``Binding`` per binding name, preferring top-level ``env == ''``
-    and breaking non-empty env ties lexicographically to match ``QueryEngine.get_d1_tables``."""
+    and breaking non-empty env ties lexicographically to match ``QueryEngine.get_d1_tables``.
+
+    Note: env-specific ``migrations_dir`` overrides on ``[env.<name>].d1_databases`` are not
+    separately replayed when a top-level ``[[d1_databases]]`` binding with the same name exists.
+    """
     by_name: dict[str, ReconciledBinding] = {}
     for b in bindings:
         if not b.in_wrangler or b.kind != "d1":
@@ -1695,11 +2099,19 @@ def reconcile_d1_tables_for_binding(
 ) -> ReconciledBindingD1Schema:
     """Parse and replay D1 migrations for a single D1 ``Binding``."""
     migrations_dir = binding.migrations_dir
-    files = collect_d1_migration_files(repo_path, migrations_dir)
-    active_tables, dropped_tables, unresolved = parse_and_replay_d1_migrations(files)
+    migrations_pattern = binding.migrations_pattern
+    loaded_files, all_file_paths, collect_errors = _collect_d1_migration_files_with_status(
+        repo_path,
+        migrations_dir,
+        scope=binding.scope,
+        migrations_pattern=migrations_pattern,
+        config_file_path=config_file_path,
+    )
+    replay = replay_d1_migrations(loaded_files)
+    all_unresolved = [*collect_errors, *replay.unresolved_migrations]
 
     reconciled_tables: list[ReconciledD1Table] = []
-    for t in active_tables:
+    for t in replay.tables:
         tid = f"d1_table::{config_file_path}::{binding.name}::{t.name}"
         cols: list[ReconciledD1Column] = []
         for ordinal, c in enumerate(t.columns):
@@ -1756,11 +2168,13 @@ def reconcile_d1_tables_for_binding(
         scope=binding.scope,
         config_file_path=config_file_path,
         migrations_dir=migrations_dir,
-        migration_files=[fp for fp, _ in files],
+        migrations_pattern=migrations_pattern,
+        migration_files=all_file_paths,
         tables=reconciled_tables,
-        dropped_tables=dropped_tables,
-        unresolved_migrations=unresolved,
-        migrations_resolved=not unresolved,
+        dropped_tables=replay.dropped_tables,
+        unresolved_migrations=all_unresolved,
+        unresolved_created_tables=replay.unresolved_created_tables,
+        migrations_resolved=not all_unresolved,
     )
 
 
@@ -1785,7 +2199,7 @@ def reconcile_d1_tables(
 
 
 # ------------------------------------------------------------------
-# Query <-> Table linking (READS_D1_TABLE, WRITES_D1_TABLE, missing/unknown)
+# Query <-> Table linking (READS_D1_TABLE, WRITES_D1_TABLE, missing/unverified/unknown)
 # ------------------------------------------------------------------
 
 
@@ -1807,14 +2221,33 @@ def link_single_d1_query_to_tables(
     *,
     table_id_by_lower_name: dict[str, str],
     has_migrations: bool,
+    migrations_resolved: bool = True,
+    unresolved_created_tables: frozenset[str] = frozenset(),
 ) -> None:
     """Populate ``table_read_ids``, ``table_write_ids``, ``missing_tables_read``,
-    ``missing_tables_written``, and ``has_unknown_table`` on *query*."""
+    ``missing_tables_written``, ``unverified_tables``, ``unverified_tables_read``,
+    ``unverified_tables_written``, and ``has_unknown_table`` on *query*.
+
+    Missing tables are reported ONLY when *has_migrations* and *migrations_resolved* are both
+    ``True`` and the table name did not appear in an unresolved ``CREATE`` statement; otherwise
+    unmatched concrete table names are placed in ``unverified_tables`` rather than reported missing.
+    """
     read_ids: list[str] = []
     write_ids: list[str] = []
-    missing_reads: list[str] = []
-    missing_writes: list[str] = []
+    missing_reads: dict[str, str] = {}
+    missing_writes: dict[str, str] = {}
+    unverified_reads: dict[str, str] = {}
+    unverified_writes: dict[str, str] = {}
+    unverified_all: dict[str, str] = {}
     has_unknown = False
+
+    def _record_ci(bucket: dict[str, str], name: str) -> None:
+        key = name.lower()
+        existing = bucket.get(key)
+        if existing is None or (name.islower() and not existing.islower()):
+            bucket[key] = name
+
+    unres_created_lower = {n.lower() for n in unresolved_created_tables}
 
     for tname in query.tables_read:
         if tname == "unknown":
@@ -1825,8 +2258,14 @@ def link_single_d1_query_to_tables(
         if tid is not None:
             if tid not in read_ids:
                 read_ids.append(tid)
-        elif has_migrations and lower not in SQLITE_SYSTEM_TABLES and tname not in missing_reads:
-            missing_reads.append(tname)
+        elif lower in SQLITE_SYSTEM_TABLES:
+            continue
+        elif has_migrations:
+            if migrations_resolved and lower not in unres_created_lower:
+                _record_ci(missing_reads, tname)
+            else:
+                _record_ci(unverified_reads, tname)
+                _record_ci(unverified_all, tname)
 
     for tname in query.tables_written:
         if tname == "unknown":
@@ -1837,13 +2276,22 @@ def link_single_d1_query_to_tables(
         if tid is not None:
             if tid not in write_ids:
                 write_ids.append(tid)
-        elif has_migrations and lower not in SQLITE_SYSTEM_TABLES and tname not in missing_writes:
-            missing_writes.append(tname)
+        elif lower in SQLITE_SYSTEM_TABLES:
+            continue
+        elif has_migrations:
+            if migrations_resolved and lower not in unres_created_lower:
+                _record_ci(missing_writes, tname)
+            else:
+                _record_ci(unverified_writes, tname)
+                _record_ci(unverified_all, tname)
 
     query.table_read_ids = sorted(read_ids)
     query.table_write_ids = sorted(write_ids)
-    query.missing_tables_read = sorted(missing_reads)
-    query.missing_tables_written = sorted(missing_writes)
+    query.missing_tables_read = sorted(missing_reads.values(), key=str.lower)
+    query.missing_tables_written = sorted(missing_writes.values(), key=str.lower)
+    query.unverified_tables_read = sorted(unverified_reads.values(), key=str.lower)
+    query.unverified_tables_written = sorted(unverified_writes.values(), key=str.lower)
+    query.unverified_tables = sorted(unverified_all.values(), key=str.lower)
     query.has_unknown_table = has_unknown
 
 
@@ -1852,7 +2300,7 @@ def link_d1_queries_to_tables(
     d1_table_bundles: list[ReconciledWorkerD1Tables],
 ) -> None:
     """Link every ``ReconciledD1Query`` to its target ``D1Table`` nodes on the same D1 binding,
-    recording ``unknown`` and missing tables explicitly rather than guessing."""
+    recording ``unknown``, ``unverified``, and ``missing`` tables explicitly rather than guessing."""
     schemas_by_binding_id: dict[str, ReconciledBindingD1Schema] = {}
     schemas_by_wc_and_name: dict[tuple[str, str], ReconciledBindingD1Schema] = {}
     for tb in d1_table_bundles:
@@ -1872,8 +2320,11 @@ def link_d1_queries_to_tables(
                 q.has_unknown_table = "unknown" in q.tables_read or "unknown" in q.tables_written
                 continue
             table_map = {t.name.lower(): t.id for t in binding_schema.tables}
+            has_migrations = bool(binding_schema.migration_files) or not binding_schema.migrations_resolved
             link_single_d1_query_to_tables(
                 q,
                 table_id_by_lower_name=table_map,
-                has_migrations=bool(binding_schema.migration_files),
+                has_migrations=has_migrations,
+                migrations_resolved=binding_schema.migrations_resolved,
+                unresolved_created_tables=frozenset(binding_schema.unresolved_created_tables),
             )

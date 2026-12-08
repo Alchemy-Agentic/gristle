@@ -66,10 +66,17 @@ TypeScript `Env` interfaces, `.dev.vars.example` templates, and source code: pla
 (`gristle_worker_secrets` — names only, never values), Durable Object classes reconciled
 against `[[migrations]]` and `main` exports (`gristle_durable_objects`), D1 SQL queries
 with interpolation classification, `.bind()` counts, table access, `LIMIT`, and loop facts
-(`gristle_d1_queries`), and D1 tables/columns/indexes replayed from SQL migrations linked to D1
-bindings and queries (`gristle_d1_tables`). Note on `WorkerEntryPoint.swallows_errors`: catching an error on a
-`fetch` handler to return a 4xx/5xx HTTP response is normal web behavior, so consumers should
-judge `swallows_errors` only for `scheduled` and `queue` handlers.
+(`gristle_d1_queries`), and D1 tables/columns/indexes replayed from SQL migrations in Wrangler's
+numeric-then-lexical order (with optional `migrations_pattern` support and case-sensitive `.sql`
+matching) linked to D1 bindings and queries (`gristle_d1_tables`). Note on
+`WorkerEntryPoint.swallows_errors`: catching an error on a `fetch` handler to return a 4xx/5xx
+HTTP response is normal web behavior, so consumers should judge `swallows_errors` only for
+`scheduled` and `queue` handlers. Note on `gristle_d1_tables`: Gristle replays one canonical D1
+binding per binding name per `WorkerConfig` (preferring top-level `[[d1_databases]]` over
+`[env.<name>].d1_databases`), so env-specific `migrations_dir` overrides on
+`[env.<name>].d1_databases` are not separately replayed when a top-level binding with the same
+name exists; when migration replay is incomplete (`migrations_resolved = false`), unmatched
+table names are reported in `unverified_tables` rather than `missing_tables`.
 
 ## Quick start
 

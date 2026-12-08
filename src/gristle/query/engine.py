@@ -4801,6 +4801,7 @@ class QueryEngine:
                    coalesce(q.tables_written, []) AS tables_written,
                    coalesce(q.missing_tables_read, []) AS missing_tables_read,
                    coalesce(q.missing_tables_written, []) AS missing_tables_written,
+                   coalesce(q.unverified_tables, []) AS unverified_tables,
                    coalesce(q.has_unknown_table, false) AS has_unknown_table,
                    coalesce(q.interpolates, false) AS interpolates,
                    coalesce(q.interpolation_kinds, []) AS interpolation_kinds,
@@ -4825,12 +4826,14 @@ class QueryEngine:
         unbounded_selects: list[dict[str, Any]] = []
         bind_mismatches: list[dict[str, Any]] = []
         missing_table_queries: list[dict[str, Any]] = []
+        unverified_table_queries: list[dict[str, Any]] = []
 
         for row in rows:
             reads = list(row.get("tables_read") or [])
             writes = list(row.get("tables_written") or [])
             missing_reads = list(row.get("missing_tables_read") or [])
             missing_writes = list(row.get("missing_tables_written") or [])
+            unverified_tables = list(row.get("unverified_tables") or [])
             has_unknown_table = bool(row.get("has_unknown_table"))
             if table_filter is not None and not any(t.lower() == table_filter for t in reads + writes):
                 continue
@@ -4878,6 +4881,7 @@ class QueryEngine:
                 "tables_written": writes,
                 "missing_tables_read": missing_reads,
                 "missing_tables_written": missing_writes,
+                "unverified_tables": unverified_tables,
                 "has_unknown_table": has_unknown_table,
                 "interpolates": interpolates,
                 "interpolations": interpolations,
@@ -4911,6 +4915,8 @@ class QueryEngine:
                 bind_mismatches.append(entry)
             if missing_reads or missing_writes:
                 missing_table_queries.append(entry)
+            if unverified_tables:
+                unverified_table_queries.append(entry)
 
         return {
             "total": len(queries),
@@ -4922,6 +4928,7 @@ class QueryEngine:
             "unbounded_selects": unbounded_selects,
             "bind_mismatches": bind_mismatches,
             "missing_table_queries": missing_table_queries,
+            "unverified_table_queries": unverified_table_queries,
         }
 
     def get_d1_tables(
@@ -4933,13 +4940,19 @@ class QueryEngine:
     ) -> dict[str, Any]:
         """Return Cloudflare D1 tables, columns, indexes, and query-to-table facts replayed from migrations.
 
+        Replays migrations for one canonical D1 binding per name per ``WorkerConfig`` (preferring
+        top-level ``[[d1_databases]]`` over ``[env.<name>].d1_databases``; env-specific
+        ``migrations_dir`` overrides are not separately replayed when a top-level binding with the
+        same name exists).
+
         Supports filtering by ``scope``, ``binding_name``, ``table`` (case-insensitive table name),
         and ``unresolved`` (``True`` returns tables with ``sql_resolved = false`` or unresolved
         migrations; missing ``sql_resolved`` / ``migrations_resolved`` flags default to ``false``).
 
         Returns ``tables`` (with ordered ``columns``, ``indexes``, ``readers``, ``writers``),
-        ``bindings``, ``dropped_tables``, ``unresolved_migrations``, ``missing_tables``, and
-        ``unknown_table_queries``.
+        ``bindings``, ``dropped_tables``, ``unresolved_migrations``, ``missing_tables`` (only when
+        ``migrations_resolved`` is ``true``), ``unverified_tables`` (when migration replay was
+        incomplete or a name appeared in an unresolved ``CREATE``), and ``unknown_table_queries``.
         """
         clauses: list[str] = []
         params: dict[str, Any] = {}
@@ -5108,9 +5121,11 @@ class QueryEngine:
                    coalesce(b.resource, '') AS database_name,
                    coalesce(b.env, '') AS env,
                    coalesce(b.migrations_dir, '') AS migrations_dir,
+                   coalesce(b.migrations_pattern, '') AS migrations_pattern,
                    coalesce(b.migration_files, []) AS migration_files,
                    coalesce(b.dropped_d1_tables, []) AS dropped_d1_tables,
                    coalesce(b.unresolved_migrations, []) AS unresolved_migrations,
+                   coalesce(b.unresolved_created_tables, []) AS unresolved_created_tables,
                    coalesce(b.migrations_resolved, false) AS migrations_resolved
             ORDER BY b.scope, b.name, b.env
             """,
@@ -5121,6 +5136,8 @@ class QueryEngine:
         dropped_tables: list[dict[str, Any]] = []
         unresolved_migrations: list[dict[str, Any]] = []
         seen_binding_keys: set[tuple[str, str]] = set()
+        binding_resolved: dict[tuple[str, str], bool] = {}
+        binding_unres_created: dict[tuple[str, str], set[str]] = {}
         for br in b_rows:
             bkey = (str(br["scope"]), str(br["binding_name"]))
             if bkey in seen_binding_keys:
@@ -5128,18 +5145,23 @@ class QueryEngine:
             seen_binding_keys.add(bkey)
             unres_list = list(br.get("unresolved_migrations") or [])
             dropped_list = list(br.get("dropped_d1_tables") or [])
+            unres_created_list = list(br.get("unresolved_created_tables") or [])
             m_resolved = bool(br.get("migrations_resolved", False))
+            binding_resolved[bkey] = m_resolved
+            binding_unres_created[bkey] = {str(x).lower() for x in unres_created_list}
             bindings_out.append(
                 {
                     "scope": br["scope"],
                     "binding_name": br["binding_name"],
                     "database_name": br["database_name"],
                     "migrations_dir": br["migrations_dir"],
+                    "migrations_pattern": br.get("migrations_pattern") or "",
                     "migration_files": list(br.get("migration_files") or []),
                     "table_count": table_count_by_binding.get(bkey, 0),
                     "dropped_tables": dropped_list,
                     "migrations_resolved": m_resolved,
                     "unresolved_migrations": unres_list,
+                    "unresolved_created_tables": unres_created_list,
                 }
             )
             for dt in dropped_list:
@@ -5163,10 +5185,13 @@ class QueryEngine:
                     }
                 )
 
-        # Collect missing-table and unknown-table facts from D1Query nodes.
+        # Collect missing-table, unverified-table, and unknown-table facts from D1Query nodes.
         q_clauses = [
             "(size(coalesce(q.missing_tables_read, [])) > 0 "
             "OR size(coalesce(q.missing_tables_written, [])) > 0 "
+            "OR size(coalesce(q.unverified_tables, [])) > 0 "
+            "OR size(coalesce(q.unverified_tables_read, [])) > 0 "
+            "OR size(coalesce(q.unverified_tables_written, [])) > 0 "
             "OR coalesce(q.has_unknown_table, false) = true)"
         ]
         q_params: dict[str, Any] = {}
@@ -5192,6 +5217,9 @@ class QueryEngine:
                    coalesce(q.sql_text, '') AS sql_text,
                    coalesce(q.missing_tables_read, []) AS missing_tables_read,
                    coalesce(q.missing_tables_written, []) AS missing_tables_written,
+                   coalesce(q.unverified_tables, []) AS unverified_tables,
+                   coalesce(q.unverified_tables_read, []) AS unverified_tables_read,
+                   coalesce(q.unverified_tables_written, []) AS unverified_tables_written,
                    coalesce(q.has_unknown_table, false) AS has_unknown_table
             ORDER BY q.scope, q.file_path, q.line
             """,
@@ -5199,45 +5227,78 @@ class QueryEngine:
         ).records
 
         missing_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+        unverified_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
         unknown_table_queries: list[dict[str, Any]] = []
+
+        def _add_table_bucket(
+            bucket: dict[tuple[str, str, str], dict[str, Any]],
+            qr_row: dict[str, Any],
+            tname: str,
+            loc_rec: dict[str, Any],
+            direction: str,
+        ) -> None:
+            lower = tname.lower()
+            if table_filter is not None and lower != table_filter:
+                return
+            key = (str(qr_row["scope"]), str(qr_row["binding_name"]), lower)
+            entry = bucket.get(key)
+            if entry is None:
+                entry = {
+                    "scope": qr_row["scope"],
+                    "binding_name": qr_row["binding_name"],
+                    "database_name": qr_row["database_name"],
+                    "table_name": tname,
+                    "read_by": [],
+                    "written_by": [],
+                }
+                bucket[key] = entry
+            elif tname.islower() and not str(entry["table_name"]).islower():
+                entry["table_name"] = tname
+            target_list = entry["read_by"] if direction == "read" else entry["written_by"]
+            if loc_rec not in target_list:
+                target_list.append(loc_rec)
+
         for qr in q_rows:
             loc = {
                 "caller": qr["caller"],
                 "file_path": qr["file_path"],
                 "line": int(qr.get("line") or 0),
             }
+            bkey = (str(qr["scope"]), str(qr["binding_name"]))
+            is_binding_resolved = binding_resolved.get(bkey, False)
+            unres_created_lower = binding_unres_created.get(bkey, set())
+
             for mt in list(qr.get("missing_tables_read") or []):
-                if table_filter is not None and str(mt).lower() != table_filter:
-                    continue
-                mkey = (str(qr["scope"]), str(qr["binding_name"]), str(mt))
-                entry = missing_by_key.setdefault(
-                    mkey,
-                    {
-                        "scope": qr["scope"],
-                        "binding_name": qr["binding_name"],
-                        "database_name": qr["database_name"],
-                        "table_name": mt,
-                        "read_by": [],
-                        "written_by": [],
-                    },
+                mt_str = str(mt)
+                target = (
+                    missing_by_key
+                    if is_binding_resolved and mt_str.lower() not in unres_created_lower
+                    else unverified_by_key
                 )
-                entry["read_by"].append(loc)
+                _add_table_bucket(target, qr, mt_str, loc, "read")
+
             for mt in list(qr.get("missing_tables_written") or []):
-                if table_filter is not None and str(mt).lower() != table_filter:
-                    continue
-                mkey = (str(qr["scope"]), str(qr["binding_name"]), str(mt))
-                entry = missing_by_key.setdefault(
-                    mkey,
-                    {
-                        "scope": qr["scope"],
-                        "binding_name": qr["binding_name"],
-                        "database_name": qr["database_name"],
-                        "table_name": mt,
-                        "read_by": [],
-                        "written_by": [],
-                    },
+                mt_str = str(mt)
+                target = (
+                    missing_by_key
+                    if is_binding_resolved and mt_str.lower() not in unres_created_lower
+                    else unverified_by_key
                 )
-                entry["written_by"].append(loc)
+                _add_table_bucket(target, qr, mt_str, loc, "write")
+
+            unv_r = [str(u) for u in (qr.get("unverified_tables_read") or [])]
+            unv_w = [str(u) for u in (qr.get("unverified_tables_written") or [])]
+            seen_unv_lower: set[str] = set()
+            for ut in unv_r:
+                seen_unv_lower.add(ut.lower())
+                _add_table_bucket(unverified_by_key, qr, ut, loc, "read")
+            for ut in unv_w:
+                seen_unv_lower.add(ut.lower())
+                _add_table_bucket(unverified_by_key, qr, ut, loc, "write")
+            for ut in [str(u) for u in (qr.get("unverified_tables") or [])]:
+                if ut.lower() not in seen_unv_lower:
+                    _add_table_bucket(unverified_by_key, qr, ut, loc, "read")
+
             if bool(qr.get("has_unknown_table")) and (table_filter is None or table_filter == "unknown"):
                 unknown_table_queries.append(
                     {
@@ -5252,6 +5313,7 @@ class QueryEngine:
                 )
 
         missing_tables = [missing_by_key[k] for k in sorted(missing_by_key)]
+        unverified_tables = [unverified_by_key[k] for k in sorted(unverified_by_key)]
 
         return {
             "total": len(tables),
@@ -5260,6 +5322,7 @@ class QueryEngine:
             "dropped_tables": dropped_tables,
             "unresolved_migrations": unresolved_migrations,
             "missing_tables": missing_tables,
+            "unverified_tables": unverified_tables,
             "unknown_table_queries": unknown_table_queries,
         }
 

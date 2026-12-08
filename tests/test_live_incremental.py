@@ -479,7 +479,9 @@ def test_editing_adding_and_deleting_d1_migrations_updates_tables_and_query_link
         assert [t["name"] for t in t2["tables"]] == ["tasks"]
         assert t2["tables"][0]["sql_resolved"] is False
         assert len(t2["unresolved_migrations"]) == 1
-        assert [m["table_name"] for m in t2["missing_tables"]] == ["tags"]
+        # Because migration replay is incomplete, `tags` MUST move to unverified_tables, never missing_tables!
+        assert t2["missing_tables"] == []
+        assert [u["table_name"] for u in t2["unverified_tables"]] == ["tags"]
 
         # 3. Delete 0002_alter.sql -> reverts cleanly back to 0001_init.sql schema!
         (tmp_path / "migrations" / "0002_alter.sql").unlink()
@@ -491,5 +493,6 @@ def test_editing_adding_and_deleting_d1_migrations_updates_tables_and_query_link
         assert t3["tables"][0]["sql_resolved"] is True
         assert t3["unresolved_migrations"] == []
         assert [m["table_name"] for m in t3["missing_tables"]] == ["tags"]
+        assert t3["unverified_tables"] == []
     finally:
         graph.drop()  # never leave test graphs in the shared instance

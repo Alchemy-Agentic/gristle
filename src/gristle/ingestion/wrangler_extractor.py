@@ -212,6 +212,9 @@ def _write_d1_queries_to_batch(batch: BatchCollector, bundles: list[ReconciledWo
                     "tables_written": dq.tables_written,
                     "missing_tables_read": dq.missing_tables_read,
                     "missing_tables_written": dq.missing_tables_written,
+                    "unverified_tables": dq.unverified_tables,
+                    "unverified_tables_read": dq.unverified_tables_read,
+                    "unverified_tables_written": dq.unverified_tables_written,
                     "has_unknown_table": dq.has_unknown_table,
                     "interpolates": dq.interpolates,
                     "interpolation_kinds": dq.interpolation_kinds,
@@ -358,11 +361,13 @@ class WranglerExtractor:
                         "env_file_path": b.env_file_path,
                         "used_by_count": b.used_by_count,
                         "migrations_dir": b.migrations_dir,
+                        "migrations_pattern": b.migrations_pattern,
                         "migration_files": d1_schema.migration_files if d1_schema else [],
                         "dropped_d1_tables": d1_schema.dropped_tables if d1_schema else [],
                         "unresolved_migrations": (
                             [u.format_entry() for u in d1_schema.unresolved_migrations] if d1_schema else []
                         ),
+                        "unresolved_created_tables": (d1_schema.unresolved_created_tables if d1_schema else []),
                         "migrations_resolved": d1_schema.migrations_resolved if d1_schema else True,
                     },
                 )
@@ -543,7 +548,8 @@ class WranglerExtractor:
             "coalesce(b.resource, '') AS b_resource, "
             "coalesce(b.in_wrangler, true) AS in_wrangler, "
             "coalesce(b.env, '') AS b_env, coalesce(b.env_type, '') AS env_type, "
-            "coalesce(b.migrations_dir, '') AS migrations_dir"
+            "coalesce(b.migrations_dir, '') AS migrations_dir, "
+            "coalesce(b.migrations_pattern, '') AS migrations_pattern"
         ).records
         by_wc: dict[str, ReconciledWorkerConfig] = {}
         for row in rows:
@@ -574,20 +580,27 @@ class WranglerExtractor:
                         env=row.get("b_env") or "",
                         env_type=row.get("env_type") or "",
                         migrations_dir=row.get("migrations_dir") or "",
+                        migrations_pattern=row.get("migrations_pattern") or "",
                     )
                 )
         return list(by_wc.values())
 
-    def _load_d1_table_maps_from_graph(self, binding_ids: set[str]) -> dict[str, tuple[dict[str, str], bool]]:
-        """Load ``binding_id -> ({table_name_lower: table_id}, has_migrations)`` from FalkorDB."""
+    def _load_d1_table_maps_from_graph(
+        self,
+        binding_ids: set[str],
+    ) -> dict[str, tuple[dict[str, str], bool, bool, frozenset[str]]]:
+        """Load ``binding_id -> ({table_name_lower: table_id}, has_migrations, migrations_resolved,
+        unresolved_created_tables)`` from FalkorDB."""
         if not binding_ids:
             return {}
-        out: dict[str, tuple[dict[str, str], bool]] = {}
+        out: dict[str, tuple[dict[str, str], bool, bool, frozenset[str]]] = {}
         rows = self.graph.execute(
             "UNWIND $bids AS bid "
             "MATCH (b:Binding {id: bid}) "
             "OPTIONAL MATCH (b)-[:DEFINES_D1_TABLE]->(t:D1Table) "
             "RETURN b.id AS bid, coalesce(b.migration_files, []) AS migration_files, "
+            "coalesce(b.migrations_resolved, false) AS migrations_resolved, "
+            "coalesce(b.unresolved_created_tables, []) AS unresolved_created_tables, "
             "t.id AS tid, t.name AS tname",
             {"bids": sorted(binding_ids)},
         ).records
@@ -595,12 +608,18 @@ class WranglerExtractor:
             bid = row.get("bid")
             if not bid:
                 continue
-            tmap, has_migs = out.get(bid, ({}, bool(row.get("migration_files"))))
+            m_resolved = bool(row.get("migrations_resolved", False))
+            has_migs_row = bool(row.get("migration_files")) or not m_resolved
+            unres_created = frozenset(str(x).lower() for x in (row.get("unresolved_created_tables") or []))
+            tmap, has_migs, prev_resolved, prev_unres = out.get(
+                bid,
+                ({}, has_migs_row, m_resolved, unres_created),
+            )
             tid = row.get("tid")
             tname = row.get("tname")
             if tid and tname:
                 tmap[str(tname).lower()] = str(tid)
-            out[bid] = (tmap, has_migs or bool(row.get("migration_files")))
+            out[bid] = (tmap, has_migs or has_migs_row, prev_resolved and m_resolved, prev_unres | unres_created)
         return out
 
     def refresh_d1_queries_for_file(
@@ -621,8 +640,14 @@ class WranglerExtractor:
         for bundle in bundles:
             for q in bundle.queries:
                 if q.binding_node_id and q.binding_node_id in table_maps:
-                    tmap, has_migs = table_maps[q.binding_node_id]
-                    link_single_d1_query_to_tables(q, table_id_by_lower_name=tmap, has_migrations=has_migs)
+                    tmap, has_migs, m_resolved, unres_created = table_maps[q.binding_node_id]
+                    link_single_d1_query_to_tables(
+                        q,
+                        table_id_by_lower_name=tmap,
+                        has_migrations=has_migs,
+                        migrations_resolved=m_resolved,
+                        unresolved_created_tables=unres_created,
+                    )
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         _write_d1_queries_to_batch(batch, bundles)
         return batch.flush()
@@ -645,7 +670,12 @@ class WranglerExtractor:
             if rc.config.parse_error:
                 continue
             for b in _select_primary_d1_bindings(rc.bindings):
-                if b.migrations_dir and normalize_path(b.migrations_dir) == parent_dir:
+                if not b.migrations_dir:
+                    continue
+                norm_dir = normalize_path(b.migrations_dir)
+                if norm_dir == parent_dir or (
+                    b.migrations_pattern and (norm_dir == "." or norm_fp.startswith(norm_dir + "/"))
+                ):
                     targets.append((rc, b))
         if not targets:
             return {"nodes_created": 0, "relationships_created": 0}
@@ -665,7 +695,7 @@ class WranglerExtractor:
                 {"bid": binding.id},
             )
 
-            # 2. Replay all current *.sql migrations in filename order from disk.
+            # 2. Replay all current *.sql migrations in Wrangler migration order from disk.
             schema = reconcile_d1_tables_for_binding(
                 binding,
                 config_file_path=rc.config.file_path,
@@ -678,12 +708,14 @@ class WranglerExtractor:
                 "SET b.migration_files = $migration_files, "
                 "    b.dropped_d1_tables = $dropped_tables, "
                 "    b.unresolved_migrations = $unresolved_migrations, "
+                "    b.unresolved_created_tables = $unresolved_created_tables, "
                 "    b.migrations_resolved = $migrations_resolved",
                 {
                     "bid": binding.id,
                     "migration_files": schema.migration_files,
                     "dropped_tables": schema.dropped_tables,
                     "unresolved_migrations": [u.format_entry() for u in schema.unresolved_migrations],
+                    "unresolved_created_tables": schema.unresolved_created_tables,
                     "migrations_resolved": schema.migrations_resolved,
                 },
             )
@@ -695,13 +727,22 @@ class WranglerExtractor:
 
             # 5. Re-link existing D1Query nodes on this binding against the new D1Table schema.
             table_map = {t.name.lower(): t.id for t in schema.tables}
-            has_migrations = bool(schema.migration_files)
+            has_migrations = bool(schema.migration_files) or not schema.migrations_resolved
+            m_resolved = schema.migrations_resolved
+            unres_created_lower = {n.lower() for n in schema.unresolved_created_tables}
             q_rows = self.graph.execute(
                 "MATCH (q:D1Query)-[:RUNS_ON_BINDING]->(b:Binding {id: $bid}) "
                 "RETURN q.id AS id, coalesce(q.tables_read, []) AS tables_read, "
                 "coalesce(q.tables_written, []) AS tables_written",
                 {"bid": binding.id},
             ).records
+
+            def _record_ci(bucket: dict[str, str], name: str) -> None:
+                key = name.lower()
+                existing = bucket.get(key)
+                if existing is None or (name.islower() and not existing.islower()):
+                    bucket[key] = name
+
             for row in q_rows:
                 qid = row.get("id")
                 if not qid:
@@ -710,31 +751,48 @@ class WranglerExtractor:
                 writes = list(row.get("tables_written") or [])
                 read_ids: list[str] = []
                 write_ids: list[str] = []
-                missing_r: list[str] = []
-                missing_w: list[str] = []
+                missing_r: dict[str, str] = {}
+                missing_w: dict[str, str] = {}
+                unverified_r: dict[str, str] = {}
+                unverified_w: dict[str, str] = {}
+                unverified_all: dict[str, str] = {}
                 has_unk = False
                 for tname in reads:
                     if tname == "unknown":
                         has_unk = True
                         continue
-                    lower = str(tname).lower()
+                    t_str = str(tname)
+                    lower = t_str.lower()
                     tid = table_map.get(lower)
                     if tid is not None:
                         if tid not in read_ids:
                             read_ids.append(tid)
-                    elif has_migrations and lower not in SQLITE_SYSTEM_TABLES and tname not in missing_r:
-                        missing_r.append(tname)
+                    elif lower in SQLITE_SYSTEM_TABLES:
+                        continue
+                    elif has_migrations:
+                        if m_resolved and lower not in unres_created_lower:
+                            _record_ci(missing_r, t_str)
+                        else:
+                            _record_ci(unverified_r, t_str)
+                            _record_ci(unverified_all, t_str)
                 for tname in writes:
                     if tname == "unknown":
                         has_unk = True
                         continue
-                    lower = str(tname).lower()
+                    t_str = str(tname)
+                    lower = t_str.lower()
                     tid = table_map.get(lower)
                     if tid is not None:
                         if tid not in write_ids:
                             write_ids.append(tid)
-                    elif has_migrations and lower not in SQLITE_SYSTEM_TABLES and tname not in missing_w:
-                        missing_w.append(tname)
+                    elif lower in SQLITE_SYSTEM_TABLES:
+                        continue
+                    elif has_migrations:
+                        if m_resolved and lower not in unres_created_lower:
+                            _record_ci(missing_w, t_str)
+                        else:
+                            _record_ci(unverified_w, t_str)
+                            _record_ci(unverified_all, t_str)
                 for tid in sorted(read_ids):
                     batch.add_relationship("READS_D1_TABLE", str(qid), tid)
                 for tid in sorted(write_ids):
@@ -742,8 +800,11 @@ class WranglerExtractor:
                 query_prop_updates.append(
                     {
                         "id": str(qid),
-                        "missing_tables_read": sorted(missing_r),
-                        "missing_tables_written": sorted(missing_w),
+                        "missing_tables_read": sorted(missing_r.values(), key=str.lower),
+                        "missing_tables_written": sorted(missing_w.values(), key=str.lower),
+                        "unverified_tables": sorted(unverified_all.values(), key=str.lower),
+                        "unverified_tables_read": sorted(unverified_r.values(), key=str.lower),
+                        "unverified_tables_written": sorted(unverified_w.values(), key=str.lower),
                         "has_unknown_table": has_unk,
                     }
                 )
@@ -757,6 +818,9 @@ class WranglerExtractor:
                     "MATCH (q:D1Query {id: item.id}) "
                     "SET q.missing_tables_read = item.missing_tables_read, "
                     "    q.missing_tables_written = item.missing_tables_written, "
+                    "    q.unverified_tables = item.unverified_tables, "
+                    "    q.unverified_tables_read = item.unverified_tables_read, "
+                    "    q.unverified_tables_written = item.unverified_tables_written, "
                     "    q.has_unknown_table = item.has_unknown_table",
                     {"items": query_prop_updates[i : i + batch_size]},
                 )

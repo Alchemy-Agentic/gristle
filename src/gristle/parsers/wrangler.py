@@ -280,6 +280,7 @@ def _collect_bindings_from_table(
         has_value: bool = False,
         looks_secret: bool = False,
         migrations_dir: str = "",
+        migrations_pattern: str = "",
     ) -> None:
         cleaned = name.strip()
         if not cleaned:
@@ -295,6 +296,7 @@ def _collect_bindings_from_table(
                 has_value=has_value,
                 looks_secret=looks_secret,
                 migrations_dir=migrations_dir,
+                migrations_pattern=migrations_pattern,
             )
         )
 
@@ -315,6 +317,7 @@ def _collect_bindings_from_table(
                     _str_field(item, "binding"),
                     _str_field(item, "database_name", "database_id"),
                     migrations_dir=_resolve_migrations_dir(scope, _str_field(item, "migrations_dir")),
+                    migrations_pattern=_str_field(item, "migrations_pattern"),
                 )
     from_list(table.get("kv_namespaces"), "kv", ("binding",), ("id", "preview_id"))
     from_list(table.get("r2_buckets"), "r2", ("binding",), ("bucket_name", "preview_bucket_name"))

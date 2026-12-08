@@ -68,6 +68,7 @@ class ReconciledBinding:
     env_file_path: str = ""
     used_by_count: int = 0
     migrations_dir: str = ""
+    migrations_pattern: str = ""
 
 
 @dataclass(slots=True)
@@ -433,6 +434,7 @@ def reconcile_worker_bindings(
                     env_file_path=ef.file_path if ef else "",
                     used_by_count=len(callers),
                     migrations_dir=b.migrations_dir,
+                    migrations_pattern=b.migrations_pattern,
                 )
             )
             for caller_id in callers:

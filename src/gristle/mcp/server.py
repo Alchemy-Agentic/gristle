@@ -1894,12 +1894,19 @@ async def gristle_d1_tables(
 ) -> dict:
     """Inspect Cloudflare D1 database tables, columns, indexes, and query links replayed from SQL migrations.
 
-    Replays ``*.sql`` files in each D1 binding's ``migrations_dir`` (defaulting to ``migrations/``)
-    in lexicographical filename order (``CREATE TABLE``, ``ALTER TABLE ADD/RENAME/DROP COLUMN``,
-    ``ALTER TABLE RENAME TO``, ``CREATE INDEX``, ``DROP INDEX``, ``DROP TABLE``) to produce the
-    final schema linked to its D1 ``Binding`` and database. Also reports ``dropped_tables``,
-    ``unresolved_migrations`` (unknown or unparseable SQL — never guessed), ``missing_tables``
-    (concrete tables referenced by ``D1Query`` nodes that do not exist in migrations), and
+    Replays migration files in each canonical D1 binding's ``migrations_dir`` (defaulting to
+    ``migrations/``, with optional ``migrations_pattern`` support) using Wrangler's numeric-then-lexical
+    migration ordering and case-sensitive ``.sql`` matching (``CREATE TABLE``,
+    ``ALTER TABLE ADD/RENAME/DROP COLUMN``, ``ALTER TABLE RENAME TO``, ``CREATE INDEX``,
+    ``DROP INDEX``, ``DROP TABLE``). Replays one canonical binding per name per ``WorkerConfig``
+    (preferring top-level ``[[d1_databases]]``; env-specific ``migrations_dir`` overrides on
+    ``[env.<name>].d1_databases`` are not separately replayed when a top-level binding with the
+    same name exists).
+
+    Also reports ``dropped_tables``, ``unresolved_migrations`` (unknown, oversized, or unparseable
+    SQL — never guessed), ``missing_tables`` (concrete tables referenced by ``D1Query`` nodes when
+    ``migrations_resolved`` is ``true``), ``unverified_tables`` (concrete table names referenced
+    when migration replay is incomplete or matching an unresolved ``CREATE``), and
     ``unknown_table_queries`` (queries with interpolated table names).
 
     Args:

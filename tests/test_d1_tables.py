@@ -12,9 +12,11 @@ from gristle.mcp import server as mcp_server
 from gristle.parsers.binding_uses import reconcile_worker_bindings
 from gristle.parsers.d1_queries import reconcile_d1_queries
 from gristle.parsers.d1_tables import (
+    collect_d1_migration_files,
     link_d1_queries_to_tables,
     parse_and_replay_d1_migrations,
     reconcile_d1_tables,
+    replay_d1_migrations,
 )
 from gristle.parsers.typescript import TypeScriptParser
 from gristle.parsers.wrangler import parse_wrangler_config
@@ -515,7 +517,7 @@ export async function load(env: Env, id: string) {
                 ],
                 summary={},
             ),
-            # 4. Binding migration metadata rows
+            # 4. Binding migration metadata rows (migrations_resolved=False -> ghost MUST be unverified, not missing!)
             QueryResult(
                 records=[
                     {
@@ -524,15 +526,17 @@ export async function load(env: Env, id: string) {
                         "database_name": "app-db",
                         "env": "",
                         "migrations_dir": "migrations",
+                        "migrations_pattern": "",
                         "migration_files": ["migrations/0001.sql", "migrations/0002.sql"],
                         "dropped_d1_tables": ["legacy_notes"],
                         "unresolved_migrations": ["migrations/0003.sql:1: Unknown SQL"],
+                        "unresolved_created_tables": ["docs"],
                         "migrations_resolved": False,
                     }
                 ],
                 summary={},
             ),
-            # 5. Missing/unknown table D1Query rows
+            # 5. Missing/unverified/unknown table D1Query rows
             QueryResult(
                 records=[
                     {
@@ -546,6 +550,9 @@ export async function load(env: Env, id: string) {
                         "sql_text": "SELECT * FROM ghost",
                         "missing_tables_read": ["ghost"],
                         "missing_tables_written": [],
+                        "unverified_tables": [],
+                        "unverified_tables_read": [],
+                        "unverified_tables_written": [],
                         "has_unknown_table": False,
                     },
                     {
@@ -559,6 +566,9 @@ export async function load(env: Env, id: string) {
                         "sql_text": "SELECT count(*) FROM ${0}",
                         "missing_tables_read": [],
                         "missing_tables_written": [],
+                        "unverified_tables": [],
+                        "unverified_tables_read": [],
+                        "unverified_tables_written": [],
                         "has_unknown_table": True,
                     },
                 ],
@@ -577,8 +587,76 @@ export async function load(env: Env, id: string) {
             {"scope": ".", "binding_name": "DB", "database_name": "app-db", "table_name": "legacy_notes"}
         ]
         assert len(rep["unresolved_migrations"]) == 1
-        assert rep["missing_tables"][0]["table_name"] == "ghost"
+        # Incomplete replay (migrations_resolved=False) must route `ghost` to unverified_tables, NEVER missing_tables!
+        assert rep["missing_tables"] == []
+        assert len(rep["unverified_tables"]) == 1
+        assert rep["unverified_tables"][0]["table_name"] == "ghost"
         assert len(rep["unknown_table_queries"]) == 1
+
+        # Verify case-insensitive grouping of missing_tables when migrations_resolved=True (`Tasks` + `tasks` -> 1 entry).
+        graph.execute.side_effect = [
+            QueryResult(records=[], summary={}),
+            QueryResult(
+                records=[
+                    {
+                        "scope": ".",
+                        "binding_name": "DB",
+                        "database_name": "app-db",
+                        "env": "",
+                        "migrations_dir": "migrations",
+                        "migrations_pattern": "",
+                        "migration_files": ["migrations/0001.sql"],
+                        "dropped_d1_tables": [],
+                        "unresolved_migrations": [],
+                        "unresolved_created_tables": [],
+                        "migrations_resolved": True,
+                    }
+                ],
+                summary={},
+            ),
+            QueryResult(
+                records=[
+                    {
+                        "scope": ".",
+                        "binding_name": "DB",
+                        "database_name": "app-db",
+                        "caller": "src/a.ts::f1",
+                        "file_path": "src/a.ts",
+                        "line": 10,
+                        "operation": "select",
+                        "sql_text": "SELECT * FROM Tasks",
+                        "missing_tables_read": ["Tasks"],
+                        "missing_tables_written": [],
+                        "unverified_tables": [],
+                        "unverified_tables_read": [],
+                        "unverified_tables_written": [],
+                        "has_unknown_table": False,
+                    },
+                    {
+                        "scope": ".",
+                        "binding_name": "DB",
+                        "database_name": "app-db",
+                        "caller": "src/b.ts::f2",
+                        "file_path": "src/b.ts",
+                        "line": 20,
+                        "operation": "select",
+                        "sql_text": "SELECT * FROM tasks",
+                        "missing_tables_read": ["tasks"],
+                        "missing_tables_written": [],
+                        "unverified_tables": [],
+                        "unverified_tables_read": [],
+                        "unverified_tables_written": [],
+                        "has_unknown_table": False,
+                    },
+                ],
+                summary={},
+            ),
+        ]
+        grouped = engine.get_d1_tables(scope=".")
+        assert len(grouped["missing_tables"]) == 1
+        assert grouped["missing_tables"][0]["table_name"] == "tasks"
+        assert len(grouped["missing_tables"][0]["read_by"]) == 2
+        assert grouped["unverified_tables"] == []
 
         # Verify `unresolved=True` Cypher defaults missing `sql_resolved` to false.
         graph.execute.side_effect = [QueryResult(records=[], summary={})] * 3
@@ -604,3 +682,213 @@ export async function load(env: Env, id: string) {
         finally:
             mcp_server._engines.clear()
             mcp_server._engines.update(old_engines)
+
+
+class TestReviewHardeningWranglerOrderUnverifiedRollbackAndScale:
+    def test_wrangler_numeric_order_case_sensitive_sql_and_migrations_pattern(self, tmp_path: Path):
+        # 1. Default flat migrations_dir: Wrangler numeric order, unnumbered last, case-sensitive .sql, dot:false.
+        migs = tmp_path / "migrations"
+        migs.mkdir()
+        for fname in [
+            "0002_x.sql",
+            "10_c.sql",
+            "1_a.sql",
+            "9_b.sql",
+            "Upper.SQL",
+            "init.sql",
+            ".0000_hidden.sql",
+            "0002_a.sql",
+            "2_b.sql",
+        ]:
+            (migs / fname).write_text("-- noop\n", encoding="utf-8")
+
+        collected = collect_d1_migration_files(tmp_path, "migrations")
+        assert [fp for fp, _ in collected] == [
+            "migrations/1_a.sql",
+            "migrations/0002_a.sql",
+            "migrations/0002_x.sql",
+            "migrations/2_b.sql",
+            "migrations/9_b.sql",
+            "migrations/10_c.sql",
+            "migrations/init.sql",
+        ]
+
+        # 2. Supported Drizzle-style migrations_pattern ("migrations/*/migration.sql").
+        drizzle = tmp_path / "app" / "drizzle"
+        for sub, sql in [
+            ("10_final", "ALTER TABLE items RENAME COLUMN label TO title;\n"),
+            ("1_init", "CREATE TABLE items (id TEXT PRIMARY KEY);\n"),
+            ("2_add", "ALTER TABLE items ADD COLUMN label TEXT;\n"),
+        ]:
+            (drizzle / sub).mkdir(parents=True)
+            (drizzle / sub / "migration.sql").write_text(sql, encoding="utf-8")
+        # Uppercase extension must be ignored.
+        (drizzle / "99_drop").mkdir(parents=True)
+        (drizzle / "99_drop" / "MIGRATION.SQL").write_text("DROP TABLE items;\n", encoding="utf-8")
+
+        cfg = parse_wrangler_config(
+            "app/wrangler.toml",
+            """
+name = "pattern-worker"
+main = "src/index.ts"
+
+[[d1_databases]]
+binding = "DRIZZLE_DB"
+database_name = "drizzle-db"
+migrations_dir = "drizzle"
+migrations_pattern = "drizzle/*/migration.sql"
+
+[[d1_databases]]
+binding = "BAD_PATTERN_DB"
+database_name = "bad-db"
+migrations_dir = "drizzle"
+migrations_pattern = "other/*.sql"
+
+[[d1_databases]]
+binding = "UNSUPPORTED_GLOB_DB"
+database_name = "glob-db"
+migrations_dir = "drizzle"
+migrations_pattern = "drizzle/{a,b}/*.sql"
+""",
+        )
+        reconciled_cfgs = reconcile_worker_bindings([cfg], [])
+        bundles = reconcile_d1_tables(reconciled_cfgs, tmp_path)
+        by_name = {bs.binding_name: bs for bs in bundles[0].bindings}
+
+        assert by_name["DRIZZLE_DB"].migrations_resolved is True
+        assert by_name["DRIZZLE_DB"].migration_files == [
+            "app/drizzle/1_init/migration.sql",
+            "app/drizzle/2_add/migration.sql",
+            "app/drizzle/10_final/migration.sql",
+        ]
+        assert [t.name for t in by_name["DRIZZLE_DB"].tables] == ["items"]
+        assert [c.name for c in by_name["DRIZZLE_DB"].tables[0].columns] == ["id", "title"]
+
+        assert by_name["BAD_PATTERN_DB"].migrations_resolved is False
+        assert any(
+            "must start with migrations_dir" in u.reason for u in by_name["BAD_PATTERN_DB"].unresolved_migrations
+        )
+
+        assert by_name["UNSUPPORTED_GLOB_DB"].migrations_resolved is False
+        assert any("Unsupported glob syntax" in u.reason for u in by_name["UNSUPPORTED_GLOB_DB"].unresolved_migrations)
+
+    def test_incomplete_replay_and_unresolved_create_use_unverified_tables_never_missing(self, tmp_path: Path):
+        (tmp_path / "migrations").mkdir()
+        (tmp_path / "migrations" / "0001_init.sql").write_text(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY);\n"
+            "CREATE VIRTUAL TABLE docs USING fts5(title, body);\n"
+            "CREATE VIEW open_tasks AS SELECT id FROM tasks;\n"
+            "CREATE TABLE dyn_summary AS SELECT id FROM tasks;\n",
+            encoding="utf-8",
+        )
+        cfg = parse_wrangler_config(
+            "wrangler.toml",
+            'name = "unv-worker"\nmain = "src/index.ts"\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "app-db"\n',
+        )
+        pf = TypeScriptParser().parse_file(
+            "src/index.ts",
+            """
+export async function queries(env: Env) {
+  await env.DB.prepare('SELECT id FROM tasks').all();
+  await env.DB.prepare('SELECT title FROM docs').all();
+  await env.DB.prepare('SELECT id FROM open_tasks').all();
+  await env.DB.prepare('SELECT id FROM dyn_summary').all();
+  await env.DB.prepare('SELECT id FROM completely_other').all();
+}
+""",
+        )
+        reconciled_cfgs = reconcile_worker_bindings([cfg], [pf])
+        table_bundles = reconcile_d1_tables(reconciled_cfgs, tmp_path)
+        query_bundles = reconcile_d1_queries(reconciled_cfgs, [pf])
+        link_d1_queries_to_tables(query_bundles, table_bundles)
+
+        bs = table_bundles[0].bindings[0]
+        assert bs.migrations_resolved is False
+        assert set(bs.unresolved_created_tables) == {"docs", "open_tasks", "dyn_summary"}
+
+        qs = query_bundles[0].queries
+        assert len(qs) == 5
+        # Matched table `tasks` links cleanly.
+        assert qs[0].table_read_ids == ["d1_table::wrangler.toml::DB::tasks"]
+        assert qs[0].missing_tables_read == []
+        assert qs[0].unverified_tables == []
+        # Unresolved CREATE targets and any unmatched table under incomplete replay are unverified, NEVER missing.
+        for q, expected_tbl in zip(qs[1:], ["docs", "open_tasks", "dyn_summary", "completely_other"], strict=True):
+            assert q.missing_tables_read == []
+            assert q.missing_tables_written == []
+            assert q.unverified_tables == [expected_tbl]
+            assert q.unverified_tables_read == [expected_tbl]
+
+    def test_rollback_and_rollback_to_are_marked_unresolved(self):
+        res1 = replay_d1_migrations(
+            [
+                (
+                    "migrations/0001.sql",
+                    "BEGIN TRANSACTION;\nCREATE TABLE t (id TEXT PRIMARY KEY);\nROLLBACK;\n",
+                )
+            ]
+        )
+        assert len(res1.unresolved_migrations) == 1
+        assert "ROLLBACK" in res1.unresolved_migrations[0].reason
+        assert len(res1.tables) == 1
+        assert res1.tables[0].sql_resolved is False
+
+        res2 = replay_d1_migrations(
+            [
+                (
+                    "migrations/0001.sql",
+                    "CREATE TABLE keep_me (id TEXT PRIMARY KEY);\n"
+                    "SAVEPOINT sp1;\n"
+                    "ALTER TABLE keep_me ADD COLUMN extra TEXT;\n"
+                    "ROLLBACK TO SAVEPOINT sp1;\n",
+                )
+            ]
+        )
+        assert len(res2.unresolved_migrations) == 1
+        assert "ROLLBACK" in res2.unresolved_migrations[0].reason
+        assert res2.tables[0].sql_resolved is False
+
+    def test_large_migration_linear_time_and_oversized_file_marked_unresolved(self, tmp_path: Path, monkeypatch):
+        # 1. O(N) column lookup: 2,000 ALTER TABLE ADD COLUMN statements must replay rapidly.
+        stmts = ["CREATE TABLE wide (id TEXT PRIMARY KEY);"] + [
+            f"ALTER TABLE wide ADD COLUMN c{i} INTEGER;" for i in range(2000)
+        ]
+        res = replay_d1_migrations([("migrations/0001_wide.sql", "\n".join(stmts))])
+        assert res.unresolved_migrations == []
+        assert len(res.tables) == 1
+        assert len(res.tables[0].columns) == 2001
+
+        # 2. Oversized .sql file (> settings.max_file_size_bytes) is skipped and marked unresolved.
+        from gristle.config import settings
+
+        monkeypatch.setattr(settings, "max_file_size_bytes", 128)
+        (tmp_path / "migrations").mkdir()
+        (tmp_path / "migrations" / "0001_small.sql").write_text(
+            "CREATE TABLE small_tbl (id TEXT PRIMARY KEY);\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "migrations" / "0002_huge.sql").write_text(
+            "-- " + ("x" * 300) + "\nCREATE TABLE skipped_tbl (id TEXT PRIMARY KEY);\n",
+            encoding="utf-8",
+        )
+        cfg = parse_wrangler_config(
+            "wrangler.toml",
+            'name = "size-worker"\nmain = "src/index.ts"\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "app-db"\n',
+        )
+        pf = TypeScriptParser().parse_file(
+            "src/index.ts",
+            "export async function f(env: Env) { return env.DB.prepare('SELECT id FROM skipped_tbl').all(); }\n",
+        )
+        reconciled_cfgs = reconcile_worker_bindings([cfg], [pf])
+        table_bundles = reconcile_d1_tables(reconciled_cfgs, tmp_path)
+        query_bundles = reconcile_d1_queries(reconciled_cfgs, [pf])
+        link_d1_queries_to_tables(query_bundles, table_bundles)
+
+        bs = table_bundles[0].bindings[0]
+        assert bs.migrations_resolved is False
+        assert any("max_file_size_bytes" in u.reason for u in bs.unresolved_migrations)
+        assert [t.name for t in bs.tables] == ["small_tbl"]
+        # Query on skipped_tbl must be unverified, NOT missing!
+        q = query_bundles[0].queries[0]
+        assert q.missing_tables_read == []
+        assert q.unverified_tables == ["skipped_tbl"]

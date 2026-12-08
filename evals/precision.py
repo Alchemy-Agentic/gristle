@@ -531,6 +531,7 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
         "coalesce(q.tables_written, []) AS tables_written, "
         "coalesce(q.missing_tables_read, []) AS missing_tables_read, "
         "coalesce(q.missing_tables_written, []) AS missing_tables_written, "
+        "coalesce(q.unverified_tables, []) AS unverified_tables, "
         "coalesce(q.has_unknown_table, false) AS has_unknown_table, "
         "coalesce(q.interpolates, false) AS interpolates, "
         "coalesce(q.interpolation_kinds, []) AS interpolation_kinds, "
@@ -547,6 +548,7 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
         writes = ",".join(sorted(item.get("tables_written") or [])) or "-"
         miss_r = ",".join(sorted(item.get("missing_tables_read") or [])) or "-"
         miss_w = ",".join(sorted(item.get("missing_tables_written") or [])) or "-"
+        unv = ",".join(sorted(item.get("unverified_tables") or [])) or "-"
         unk_tbl = bool(
             item.get(
                 "has_unknown_table",
@@ -559,7 +561,7 @@ def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckRes
             f"{item.get('method', 'prepare')}(batch={bool(item.get('in_batch'))}) "
             f"resolved={bool(item.get('sql_resolved', True))} "
             f"{item['operation']} read=[{reads}] write=[{writes}] "
-            f"miss_r=[{miss_r}] miss_w=[{miss_w}] unk_tbl={unk_tbl} "
+            f"miss_r=[{miss_r}] miss_w=[{miss_w}] unv=[{unv}] unk_tbl={unk_tbl} "
             f"interp={bool(item.get('interpolates'))}[{ikinds}] "
             f"injectable={bool(item.get('is_injectable'))} "
             f"bind={bool(item.get('has_bind'))}({int(item.get('bind_count', 0))}/{int(item.get('placeholder_count', 0))}) "
@@ -648,7 +650,22 @@ def check_d1_tables(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResu
     ]
     expected = [label(i) for i in entry["expected"]]
     got = [label(i) for i in got_items]
-    return [compare("d1 tables", "repository", expected, got, entry.get("known_gap"))]
+    results = [compare("d1 tables", "repository", expected, got, entry.get("known_gap"))]
+
+    if "missing_tables" in entry or "unverified_tables" in entry:
+        from gristle.query.engine import QueryEngine
+
+        d1_res = QueryEngine(graph).get_d1_tables()
+        if "missing_tables" in entry:
+            exp_miss = [f"{m['scope']} {m['binding']} {m['table']}" for m in entry["missing_tables"]]
+            got_miss = [f"{m['scope']} {m['binding_name']} {m['table_name']}" for m in d1_res["missing_tables"]]
+            results.append(compare("d1 tables", "missing_tables", exp_miss, got_miss, entry.get("known_gap")))
+        if "unverified_tables" in entry:
+            exp_unv = [f"{u['scope']} {u['binding']} {u['table']}" for u in entry["unverified_tables"]]
+            got_unv = [f"{u['scope']} {u['binding_name']} {u['table_name']}" for u in d1_res["unverified_tables"]]
+            results.append(compare("d1 tables", "unverified_tables", exp_unv, got_unv, entry.get("known_gap")))
+
+    return results
 
 
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
