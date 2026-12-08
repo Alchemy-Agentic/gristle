@@ -41,6 +41,8 @@ _ID_PREFIX_TO_LABEL: dict[str, str] = {
     "binding": "Binding",
     "worker_entry": "WorkerEntryPoint",
     "worker_secret": "WorkerSecret",
+    "durable_object": "DurableObject",
+    "do_migration": "DurableObjectMigration",
 }
 
 

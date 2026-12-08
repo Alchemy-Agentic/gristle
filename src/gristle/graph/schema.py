@@ -96,7 +96,18 @@ logger = logging.getLogger(__name__)
 # templates, [[secrets_store_secrets]], plaintext [vars] (looks_secret=True), and
 # production code reads via (WorkerConfig)-[:HAS_SECRET]->(WorkerSecret) and
 # (Function|File)-[:USES_SECRET]->(WorkerSecret); WorkerConfig gains dev_vars_template_files.
-GRAPH_SCHEMA_VERSION = 19
+# 20 = Cloudflare Durable Object classes against wrangler [[migrations]]: DurableObject
+# nodes ({id, class_name, scope, config_file_path, env, is_external, script_name,
+# binding_names, bound_by_scripts, in_code, class_file_path, class_qualified_name,
+# exported_from_main, export_unresolved, extends_durable_object, migration_status,
+# storage_backend, introduced_tag, latest_migration_tag, renamed_from, renamed_to}) and
+# DurableObjectMigration nodes ({id, tag, order, scope, config_file_path, env, new_classes,
+# new_sqlite_classes, renamed_classes, deleted_classes, transferred_classes}), linked via
+# (WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject),
+# (WorkerConfig)-[:HAS_DO_MIGRATION]->(DurableObjectMigration),
+# (DurableObject)-[:IMPLEMENTED_BY]->(Class), and (Binding)-[:BINDS_DURABLE_OBJECT]->(DurableObject);
+# WorkerConfig gains migration_tags.
+GRAPH_SCHEMA_VERSION = 20
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
@@ -165,6 +176,12 @@ _INDEXES: list[tuple[str, str]] = [
     ("WorkerSecret", "id"),
     ("WorkerSecret", "name"),
     ("WorkerSecret", "scope"),
+    ("DurableObject", "id"),
+    ("DurableObject", "class_name"),
+    ("DurableObject", "scope"),
+    ("DurableObjectMigration", "id"),
+    ("DurableObjectMigration", "tag"),
+    ("DurableObjectMigration", "scope"),
 ]
 
 # Full-text indexes for docstring search.

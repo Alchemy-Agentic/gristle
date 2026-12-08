@@ -37,6 +37,16 @@ binding = "AI"
 [durable_objects]
 bindings = [{ name = "ROOMS", class_name = "TaskRoom" }]
 
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LegacyRoom", "RetiredRoom"]
+
+[[migrations]]
+tag = "v2"
+renamed_classes = [{ from = "LegacyRoom", to = "TaskRoom" }]
+deleted_classes = ["RetiredRoom"]
+new_classes = ["GhostRoom"]
+
 [[queues.producers]]
 binding = "JOBS"
 queue = "task-jobs"

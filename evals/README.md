@@ -142,6 +142,12 @@ expected = [{ scope = "apps/worker", kind = "scheduled", handler_name = "schedul
 
 [worker_secrets]                       # exact (WorkerConfig)-[:HAS_SECRET]->(WorkerSecret) facts (names only)
 expected = [{ scope = "apps/worker", name = "AUTH_SIGNING_SECRET", in_env_interface = true, in_dev_vars_template = true, in_secrets_store = false, in_wrangler_vars = false, referenced_by_count = 1 }]
+
+[do_migrations]                        # exact (WorkerConfig)-[:HAS_DO_MIGRATION]->(DurableObjectMigration) entries
+expected = [{ scope = "apps/worker", order = 1, tag = "v1", new_classes = [], new_sqlite_classes = ["TaskRoom"], renamed_classes = [], deleted_classes = [] }]
+
+[durable_objects]                      # exact (WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject) reconciliation
+expected = [{ scope = "apps/worker", class_name = "TaskRoom", is_external = false, bindings = ["ROOMS"], in_code = true, exported_from_main = true, extends_durable_object = true, migration_status = "migrated", storage_backend = "sqlite", renamed_from = "", renamed_to = "" }]
 ```
 
 A section name the harness does not know is an error, so a misspelling cannot pass by

@@ -219,6 +219,7 @@ class ParsedClass:
     decorators: list[str] = field(default_factory=list)
     is_abstract: bool = False
     is_exported: bool = False
+    is_default_export: bool = False
     visibility: str = "public"
     bases: list[str] = field(default_factory=list)
     methods: list[ParsedFunction] = field(default_factory=list)
@@ -395,6 +396,8 @@ class ParsedFile:
     env_type_refs: list[str] = field(default_factory=list)
     # Cloudflare Worker entry-point handlers exported from a wrangler `main` file.
     worker_handlers: list[ParsedWorkerHandler] = field(default_factory=list)
+    # Non-type-only local export statements without `from`: `export { A, B as C }` -> {"A": "A", "C": "B"}.
+    local_exports: dict[str, str] = field(default_factory=dict)
 
 
 # ------------------------------------------------------------------
@@ -637,6 +640,20 @@ class ParsedBinding:
 
 
 @dataclass(slots=True)
+class ParsedDOMigration:
+    """One ``[[migrations]]`` entry parsed from a wrangler config file."""
+
+    tag: str
+    order: int  # 1-based position within the migrations array
+    env: str = ""  # "" for top-level [[migrations]], or named env from [env.<name>]
+    new_classes: list[str] = field(default_factory=list)
+    new_sqlite_classes: list[str] = field(default_factory=list)
+    renamed_classes: list[tuple[str, str]] = field(default_factory=list)  # (from_class, to_class)
+    deleted_classes: list[str] = field(default_factory=list)
+    transferred_classes: list[tuple[str, str, str]] = field(default_factory=list)  # (from_script, from_class, to_class)
+
+
+@dataclass(slots=True)
 class ParsedWorkerConfig:
     """Structured metadata extracted from one ``wrangler.toml`` / ``wrangler.json`` / ``wrangler.jsonc`` file.
 
@@ -659,9 +676,11 @@ class ParsedWorkerConfig:
     assets_binding: str = ""
     var_names: list[str] = field(default_factory=list)
     environments: list[str] = field(default_factory=list)
+    env_names: dict[str, str] = field(default_factory=dict)  # env -> deployed script name (explicit or "<name>-<env>")
     has_committed_dev_vars: bool = False
     parse_error: bool = False
     bindings: list[ParsedBinding] = field(default_factory=list)
+    migrations: list[ParsedDOMigration] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -712,7 +731,7 @@ class ParsedWorkerHandler:
 
 @dataclass(slots=True)
 class WranglerExtractionResult:
-    """Result of the wrangler config, Binding, binding-use, entry-point, and secret phase."""
+    """Result of the wrangler config, Binding, binding-use, entry-point, secret, and Durable Object phase."""
 
     worker_configs_found: int = 0
     bindings_found: int = 0
@@ -721,5 +740,7 @@ class WranglerExtractionResult:
     entry_points_found: int = 0
     secrets_found: int = 0
     secret_uses_created: int = 0
+    durable_objects_found: int = 0
+    do_migrations_found: int = 0
     nodes_created: int = 0
     relationships_created: int = 0

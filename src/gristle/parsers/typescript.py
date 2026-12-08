@@ -434,6 +434,7 @@ class TypeScriptParser(LanguageParser):
             binding_uses=file_binding_uses,
             env_interfaces=env_interfaces,
             env_type_refs=env_type_refs,
+            local_exports=self._extract_local_exports(root, src),
         )
 
     # ------------------------------------------------------------------
@@ -560,6 +561,10 @@ class TypeScriptParser(LanguageParser):
             is_wildcard = False
             is_namespace = False
 
+            is_type_reexport = any(c.type == "type" for c in node.children)
+            specifiers_seen = 0
+            type_specifiers = 0
+
             for child in node.children:
                 if child.type == "namespace_export":
                     # `export * as ns from './x'` hands on the namespace object, as
@@ -572,6 +577,9 @@ class TypeScriptParser(LanguageParser):
                 elif child.type == "export_clause":
                     for spec in child.children:
                         if spec.type == "export_specifier":
+                            specifiers_seen += 1
+                            if any(c.type == "type" for c in spec.children):
+                                type_specifiers += 1
                             name_node = spec.child_by_field_name("name")
                             alias_node = spec.child_by_field_name("alias")
                             if name_node:
@@ -583,6 +591,9 @@ class TypeScriptParser(LanguageParser):
                     is_wildcard = True
                     names.append("*")
 
+            if not is_type_reexport and specifiers_seen > 0 and specifiers_seen == type_specifiers:
+                is_type_reexport = True
+
             reexports.append(
                 ParsedImport(
                     line=node.start_point[0] + 1,
@@ -592,9 +603,42 @@ class TypeScriptParser(LanguageParser):
                     is_relative=is_relative,
                     is_wildcard=is_wildcard,
                     is_reexport=not is_namespace,
+                    is_type_only=is_type_reexport,
                 )
             )
         return reexports
+
+    def _extract_local_exports(self, root: Node, src: bytes) -> dict[str, str]:
+        """Extract local runtime export clauses without ``from``: ``export { Foo, Impl as Bar }``.
+
+        Returns a mapping of ``{exported_name: local_name}`` (excluding type-only exports
+        and ``default`` aliases).
+        """
+        exports: dict[str, str] = {}
+        for node in root.children:
+            if node.type != "export_statement":
+                continue
+            if node.child_by_field_name("source") is not None:
+                continue
+            if any(c.type == "type" for c in node.children):
+                continue
+            for child in node.children:
+                if child.type != "export_clause":
+                    continue
+                for spec in child.children:
+                    if spec.type != "export_specifier":
+                        continue
+                    if any(c.type == "type" for c in spec.children):
+                        continue
+                    name_node = spec.child_by_field_name("name")
+                    alias_node = spec.child_by_field_name("alias")
+                    if name_node is None:
+                        continue
+                    local_name = self._text(name_node, src).strip()
+                    exported_name = self._text(alias_node, src).strip() if alias_node is not None else local_name
+                    if local_name and exported_name and exported_name != "default":
+                        exports[exported_name] = local_name
+        return exports
 
     # ------------------------------------------------------------------
     # Dynamic imports
@@ -723,21 +767,49 @@ class TypeScriptParser(LanguageParser):
 
     def _extract_classes(self, root: Node, src: bytes, file_path: str) -> list[ParsedClass]:
         classes: list[ParsedClass] = []
+        default_exported_names: set[str] = set()
         for node in root.children:
             if node.type in ("class_declaration", "abstract_class_declaration"):
                 classes.append(self._parse_class(node, src, file_path))
             elif node.type in ("interface_declaration", "type_alias_declaration", "enum_declaration"):
                 classes.append(self._parse_interface(node, src, file_path))
             elif node.type == "export_statement":
+                is_default = any(c.type == "default" for c in node.children)
                 decl = node.child_by_field_name("declaration")
                 if decl and decl.type in ("class_declaration", "abstract_class_declaration"):
                     cls = self._parse_class(decl, src, file_path)
                     cls.is_exported = True
+                    cls.is_default_export = is_default
                     classes.append(cls)
                 elif decl and decl.type in ("interface_declaration", "type_alias_declaration", "enum_declaration"):
                     cls = self._parse_interface(decl, src, file_path)
                     cls.is_exported = True
+                    cls.is_default_export = is_default
                     classes.append(cls)
+                elif is_default:
+                    val = node.child_by_field_name("value")
+                    if val is not None and val.type == "identifier":
+                        default_exported_names.add(self._text(val, src).strip())
+                elif node.child_by_field_name("source") is None:
+                    for child in node.children:
+                        if child.type != "export_clause":
+                            continue
+                        for spec in child.children:
+                            if spec.type != "export_specifier":
+                                continue
+                            name_node = spec.child_by_field_name("name")
+                            alias_node = spec.child_by_field_name("alias")
+                            if (
+                                name_node is not None
+                                and alias_node is not None
+                                and self._text(alias_node, src).strip() == "default"
+                            ):
+                                default_exported_names.add(self._text(name_node, src).strip())
+        if default_exported_names:
+            for cls in classes:
+                if cls.kind == "class" and cls.name in default_exported_names:
+                    cls.is_exported = True
+                    cls.is_default_export = True
         return classes
 
     def _extract_decorators(self, node: Node, src: bytes) -> list[str]:
@@ -828,11 +900,15 @@ class TypeScriptParser(LanguageParser):
                             if sub.type in (
                                 "identifier",
                                 "nested_identifier",
+                                "member_expression",
                                 "generic_type",
                                 "type_identifier",
                                 "nested_type_identifier",
                             ):
                                 bases.append(self._text(sub, src))
+                    elif heritage_child.type in ("identifier", "member_expression"):
+                        # tree-sitter-javascript puts the base expression directly under class_heritage
+                        bases.append(self._text(heritage_child, src))
             # Also check direct children (interfaces use extends_clause directly)
             elif child.type in ("extends_clause", "extends_type_clause", "implements_clause"):
                 for sub in child.children:
@@ -5095,6 +5171,7 @@ class JavaScriptParser(LanguageParser):
             router_exports=router_exports,
             react_directive=self._ts_parser._detect_react_directive(root, src),
             binding_uses=file_binding_uses,
+            local_exports=self._ts_parser._extract_local_exports(root, src),
         )
 
         # Detect serve() / Deno.serve() entry points

@@ -141,3 +141,9 @@ expected = []
 
 [worker_secrets]
 expected = []
+
+[durable_objects]
+expected = []
+
+[do_migrations]
+expected = []
