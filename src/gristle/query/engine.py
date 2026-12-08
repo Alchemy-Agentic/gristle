@@ -4723,6 +4723,194 @@ class QueryEngine:
             "migration_issues": migration_issues,
         }
 
+    def get_d1_queries(
+        self,
+        scope: str | None = None,
+        binding_name: str | None = None,
+        operation: str | None = None,
+        table: str | None = None,
+        injectable: bool | None = None,
+        unresolved: bool | None = None,
+        in_loop: bool | None = None,
+        has_limit: bool | None = None,
+    ) -> dict[str, Any]:
+        """Return Cloudflare D1 SQL query facts extracted from production Worker code.
+
+        Supports filtering by ``scope``, ``binding_name``, ``operation`` (``select``,
+        ``insert``, ``update``, ``delete``, ``other``), ``table`` (read or written),
+        ``injectable`` (whether a raw variable or unverified helper reaches the SQL text;
+        ``injectable=False`` excludes unresolved queries so unresolved SQL is never counted
+        as safe), ``unresolved`` (whether ``sql_resolved`` is ``False``), ``in_loop``
+        (whether the query executes inside a loop in the same function), and ``has_limit``.
+
+        Returns ``queries`` plus structured audit slices: ``injectable_queries``,
+        ``unresolved_queries``, ``loop_queries``, ``unbounded_selects``, and ``bind_mismatches``.
+        """
+        from gristle.parsers.d1_queries import is_aggregate_only_select
+
+        clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if scope is not None:
+            clauses.append("q.scope = $scope")
+            params["scope"] = scope
+        if binding_name is not None:
+            clauses.append("q.binding_name = $binding_name")
+            params["binding_name"] = binding_name
+        if operation is not None:
+            clauses.append("q.operation = $operation")
+            params["operation"] = operation.lower()
+        if injectable is not None:
+            clauses.append("coalesce(q.is_injectable, false) = $injectable")
+            params["injectable"] = bool(injectable)
+            if not injectable:
+                # Unresolved SQL (or a missing sql_resolved flag) is never counted as safe.
+                clauses.append("coalesce(q.sql_resolved, false) = true")
+        if unresolved is not None:
+            clauses.append("coalesce(q.sql_resolved, false) = $sql_resolved")
+            params["sql_resolved"] = not bool(unresolved)
+        if in_loop is not None:
+            clauses.append("coalesce(q.in_loop, false) = $in_loop")
+            params["in_loop"] = bool(in_loop)
+        if has_limit is not None:
+            clauses.append("coalesce(q.has_limit, false) = $has_limit")
+            params["has_limit"] = bool(has_limit)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.graph.execute(
+            f"""
+            MATCH (w:WorkerConfig)-[:HAS_D1_QUERY]->(q:D1Query)
+            {where_sql}
+            OPTIONAL MATCH (u)-[:EXECUTES_D1_QUERY]->(q)
+            OPTIONAL MATCH (q)-[:RUNS_ON_BINDING]->(b:Binding)
+            RETURN q.id AS id,
+                   q.scope AS scope,
+                   q.config_file_path AS config_file_path,
+                   coalesce(w.name, '') AS worker_name,
+                   q.file_path AS file_path,
+                   coalesce(q.line, 0) AS line,
+                   coalesce(u.qualified_name, u.path, q.caller_qualified_name, '') AS caller,
+                   coalesce(b.name, q.binding_name, '') AS binding_name,
+                   coalesce(b.resource, '') AS database_name,
+                   coalesce(q.method, 'prepare') AS method,
+                   coalesce(q.terminal_method, '') AS terminal_method,
+                   coalesce(q.in_batch, false) AS in_batch,
+                   coalesce(q.sql_text, '') AS sql_text,
+                   coalesce(q.sql_resolved, false) AS sql_resolved,
+                   coalesce(q.operation, 'other') AS operation,
+                   coalesce(q.tables_read, []) AS tables_read,
+                   coalesce(q.tables_written, []) AS tables_written,
+                   coalesce(q.interpolates, false) AS interpolates,
+                   coalesce(q.interpolation_kinds, []) AS interpolation_kinds,
+                   coalesce(q.interpolation_exprs, []) AS interpolation_exprs,
+                   coalesce(q.is_injectable, false) AS is_injectable,
+                   coalesce(q.has_bind, false) AS has_bind,
+                   coalesce(q.bind_count, 0) AS bind_count,
+                   coalesce(q.placeholder_count, 0) AS placeholder_count,
+                   coalesce(q.has_limit, false) AS has_limit,
+                   coalesce(q.in_loop, false) AS in_loop
+            ORDER BY q.scope, q.file_path, q.line, q.id
+            """,
+            params or None,
+        ).records
+
+        table_filter = table.strip().lower() if table is not None else None
+        queries: list[dict[str, Any]] = []
+        by_operation: dict[str, int] = {}
+        injectable_queries: list[dict[str, Any]] = []
+        unresolved_queries: list[dict[str, Any]] = []
+        loop_queries: list[dict[str, Any]] = []
+        unbounded_selects: list[dict[str, Any]] = []
+        bind_mismatches: list[dict[str, Any]] = []
+
+        for row in rows:
+            reads = list(row.get("tables_read") or [])
+            writes = list(row.get("tables_written") or [])
+            if table_filter is not None and not any(t.lower() == table_filter for t in reads + writes):
+                continue
+
+            kinds = list(row.get("interpolation_kinds") or [])
+            exprs = list(row.get("interpolation_exprs") or [])
+            interpolations = [
+                {
+                    "placeholder": f"${{{i}}}",
+                    "kind": kinds[i],
+                    "expr": exprs[i] if i < len(exprs) else "",
+                }
+                for i in range(len(kinds))
+            ]
+
+            sql_resolved = bool(row.get("sql_resolved", False))
+            interpolates = bool(row.get("interpolates"))
+            has_bind = bool(row.get("has_bind"))
+            bind_count = int(row.get("bind_count") or 0)
+            placeholder_count = int(row.get("placeholder_count") or 0)
+            bind_mismatch = (
+                sql_resolved
+                and not interpolates
+                and bind_count >= 0
+                and placeholder_count >= 0
+                and ((has_bind and bind_count != placeholder_count) or (not has_bind and placeholder_count > 0))
+            )
+
+            entry = {
+                "scope": row["scope"],
+                "config_file_path": row["config_file_path"],
+                "worker_name": row["worker_name"],
+                "file_path": row["file_path"],
+                "line": int(row.get("line") or 0),
+                "caller": row["caller"],
+                "binding_name": row["binding_name"],
+                "database_name": row["database_name"],
+                "method": row["method"],
+                "terminal_method": row["terminal_method"],
+                "in_batch": bool(row.get("in_batch")),
+                "sql_text": row["sql_text"],
+                "sql_resolved": sql_resolved,
+                "operation": row["operation"],
+                "tables_read": reads,
+                "tables_written": writes,
+                "interpolates": interpolates,
+                "interpolations": interpolations,
+                "is_injectable": bool(row.get("is_injectable")),
+                "has_bind": has_bind,
+                "bind_count": bind_count,
+                "placeholder_count": placeholder_count,
+                "bind_mismatch": bind_mismatch,
+                "has_limit": bool(row.get("has_limit")),
+                "in_loop": bool(row.get("in_loop")),
+            }
+            queries.append(entry)
+            op = entry["operation"]
+            by_operation[op] = by_operation.get(op, 0) + 1
+
+            if entry["is_injectable"]:
+                injectable_queries.append(entry)
+            if not sql_resolved:
+                unresolved_queries.append(entry)
+            if entry["in_loop"]:
+                loop_queries.append(entry)
+            if (
+                op == "select"
+                and sql_resolved
+                and not entry["has_limit"]
+                and entry["terminal_method"] != "first"
+                and not is_aggregate_only_select(entry["sql_text"])
+            ):
+                unbounded_selects.append(entry)
+            if bind_mismatch:
+                bind_mismatches.append(entry)
+
+        return {
+            "total": len(queries),
+            "by_operation": by_operation,
+            "queries": queries,
+            "injectable_queries": injectable_queries,
+            "unresolved_queries": unresolved_queries,
+            "loop_queries": loop_queries,
+            "unbounded_selects": unbounded_selects,
+            "bind_mismatches": bind_mismatches,
+        }
+
     # ------------------------------------------------------------------
     # Source code loader
     # ------------------------------------------------------------------

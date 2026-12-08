@@ -6,21 +6,40 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 20. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 21. Existing graphs should be re-ingested** — they hold false call
 edges, routes and unauthenticated-route flags that this release stops producing, and lack the new
 `Repository`, `Platform`, `WorkerConfig`, `Binding`, `USES_BINDING`, `WorkerEntryPoint`,
-`WorkerSecret`, `DurableObject`, and `DurableObjectMigration` graph facts. A consumer that keys
-re-ingestion on `schema_version` will refresh on its next access. (10 brought the call-edge,
-route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the type-only import
-flag and the ingested commit below; 13 drops API-client calls from routes; 14 drops routes from
-test files and remaining API-client call patterns; 15 adds per-folder platform facts; 16 adds
-Cloudflare `WorkerConfig` and `Binding` nodes; 17 adds `USES_BINDING` edges,
+`WorkerSecret`, `DurableObject`, `DurableObjectMigration`, and `D1Query` graph facts. A consumer
+that keys re-ingestion on `schema_version` will refresh on its next access. (10 brought the
+call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the
+type-only import flag and the ingested commit below; 13 drops API-client calls from routes; 14
+drops routes from test files and remaining API-client call patterns; 15 adds per-folder platform
+facts; 16 adds Cloudflare `WorkerConfig` and `Binding` nodes; 17 adds `USES_BINDING` edges,
 `REFERENCES_BINDING`, and `Env` interface reconciliation; 18 adds `WorkerEntryPoint` nodes from
 wrangler `main` including `scheduled`, `queue`, `email`, and `tail` handlers; 19 adds
 `WorkerSecret` nodes reconciling declared vs referenced secret names; 20 adds `DurableObject` and
-`DurableObjectMigration` nodes reconciling Durable Object classes against wrangler `[[migrations]]`.)
+`DurableObjectMigration` nodes reconciling Durable Object classes against wrangler `[[migrations]]`;
+21 adds `D1Query` nodes with SQL interpolation classification, `.bind()` facts, table access,
+`LIMIT`, and loop detection.)
 
 ### Added
+- **Cloudflare D1 SQL queries as facts (`(WorkerConfig)-[:HAS_D1_QUERY]->(D1Query)`, `(Function|File)-[:EXECUTES_D1_QUERY]->(D1Query)`, `(D1Query)-[:RUNS_ON_BINDING]->(Binding)`).**
+  Gristle now extracts Cloudflare D1 `.prepare()`, `.exec()`, and `.batch()` queries from
+  production JS/TS ASTs (including `env.<BINDING>`, `c.env.<BINDING>`, `context.env`, `this.env`,
+  destructured bindings, local aliases like `const db = env.DB`, and `D1Database`-typed receivers,
+  excluding test files and non-D1 bindings). Each `D1Query` records normalized `sql_text` (with
+  dynamic interpolations marked `${0}`, `${1}`, ...), `sql_resolved` (`false` when SQL cannot be
+  statically resolved, such as parameter SQL or opaque external builders — unresolved queries are
+  never counted as safe), per-part `interpolation_kinds` (`identifier_helper`, `fixed_column_list`,
+  `constant`, `unverified_helper`, `raw_variable`), `is_injectable` (`true` when a `raw_variable`
+  or `unverified_helper` reaches SQL text — local helpers are proven ONLY from their AST body,
+  never by name; imported and member helpers are marked `unverified_helper`), `.bind()` counts
+  against distinct `?NNN` plus bare `?` placeholders (including `.bind(...spread)`), `operation`,
+  `tables_read` / `tables_written` (`"unknown"` when table names are interpolated), `has_limit`,
+  `in_batch`, and `in_loop`. Incremental `update_file` purges stale `D1Query` nodes and
+  re-extracts/re-links updated queries. Exposed via `QueryEngine.get_d1_queries()` (with
+  `unresolved` filter, `unresolved_queries`, and `unbounded_selects` excluding `.first()` and
+  aggregate-only `SELECT`s), MCP tool `gristle_d1_queries`, and the `[d1_queries]` precision check.
 - **Cloudflare Durable Object classes against `[[migrations]]` (`(WorkerConfig)-[:HAS_DURABLE_OBJECT]->(DurableObject)`, `(WorkerConfig)-[:HAS_DO_MIGRATION]->(DurableObjectMigration)`, `(DurableObject)-[:IMPLEMENTED_BY]->(Class)`, `(Binding)-[:BINDS_DURABLE_OBJECT]->(DurableObject)`).**
   Gristle now parses ordered `[[migrations]]` entries (`new_classes`, `new_sqlite_classes`,
   `renamed_classes`, `deleted_classes`, `transferred_classes`) from `wrangler.toml`/`.json`/`.jsonc`,

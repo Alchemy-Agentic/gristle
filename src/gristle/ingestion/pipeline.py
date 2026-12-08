@@ -74,6 +74,7 @@ class IngestionResult:
     worker_secrets_found: int = 0
     durable_objects_found: int = 0
     do_migrations_found: int = 0
+    d1_queries_found: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -184,6 +185,10 @@ class IngestionPipeline:
         self._unlinked_middleware: list[tuple[str, str, str]] = []
         # PASSED_TO target IDs for is_callback batch update
         self._callback_target_ids: set[str] = set()
+        # Reconciled Wrangler configs cached for incremental D1Query updates
+        self._reconciled_worker_configs: list[Any] = []
+        # Resolved wrangler `main` file paths cached for incremental Worker handler synthesis
+        self._worker_main_files: set[str] = set()
 
     def _register_name(self, name: str, node_id: str) -> None:
         """Register a name in both exact and case-insensitive lookup maps."""
@@ -260,6 +265,8 @@ class IngestionPipeline:
         self._unlinked_routes.clear()
         self._unlinked_middleware.clear()
         self._callback_target_ids.clear()
+        self._reconciled_worker_configs.clear()
+        self._worker_main_files.clear()
 
         # Walk and collect source files (include .prisma/.sql for schema extraction,
         # .css for design-token extraction)
@@ -293,6 +300,7 @@ class IngestionPipeline:
                         resolved_main = resolve_main_file(wcfg.main_path, walked_paths)
                         if resolved_main:
                             worker_main_files.add(resolved_main)
+            self._worker_main_files = set(worker_main_files)
         except Exception as e:
             logger.warning("Wrangler pre-scan failed: %s", e, exc_info=True)
 
@@ -488,11 +496,13 @@ class IngestionPipeline:
             with Timer() as wrangler_phase:
                 from gristle.ingestion.wrangler_extractor import WranglerExtractor
 
-                wrangler_result = WranglerExtractor(self.graph, repo_path).extract(
+                wrangler_extractor = WranglerExtractor(self.graph, repo_path)
+                wrangler_result = wrangler_extractor.extract(
                     parsed_files,
                     configs=wrangler_configs,
                     import_resolver=self._resolve_import_to_file_id,
                 )
+                self._reconciled_worker_configs = wrangler_extractor.last_reconciled_configs
                 result.worker_configs_found = wrangler_result.worker_configs_found
                 result.bindings_found = wrangler_result.bindings_found
                 result.binding_uses_found = wrangler_result.binding_uses_created
@@ -500,13 +510,15 @@ class IngestionPipeline:
                 result.worker_secrets_found = wrangler_result.secrets_found
                 result.durable_objects_found = wrangler_result.durable_objects_found
                 result.do_migrations_found = wrangler_result.do_migrations_found
+                result.d1_queries_found = wrangler_result.d1_queries_found
                 result.nodes_created += wrangler_result.nodes_created
                 result.relationships_created += wrangler_result.relationships_created
 
             if wrangler_result.worker_configs_found:
                 logger.info(
                     "Wrangler phase complete: %d worker config(s), %d binding(s), %d undeclared, "
-                    "%d use(s), %d entry point(s), %d secret(s), %d durable object(s), %d migration(s)",
+                    "%d use(s), %d entry point(s), %d secret(s), %d durable object(s), "
+                    "%d migration(s), %d d1 quer(ies)",
                     wrangler_result.worker_configs_found,
                     wrangler_result.bindings_found,
                     wrangler_result.undeclared_bindings_found,
@@ -515,6 +527,7 @@ class IngestionPipeline:
                     wrangler_result.secrets_found,
                     wrangler_result.durable_objects_found,
                     wrangler_result.do_migrations_found,
+                    wrangler_result.d1_queries_found,
                     extra={
                         "event": "wrangler_phase_done",
                         "duration_ms": wrangler_phase.ms,
@@ -622,6 +635,18 @@ class IngestionPipeline:
             self._refresh_router_mounts()
             return result
 
+        if (
+            not parsed.is_test_file
+            and parsed.language in ("typescript", "javascript")
+            and self._is_worker_main_file(parsed.path)
+        ):
+            try:
+                from gristle.parsers.worker_entry_points import extract_worker_main_handlers
+
+                extract_worker_main_handlers(parsed.path, content, parsed)
+            except Exception as e:
+                logger.warning("Worker main handler extraction failed for %s: %s", parsed.path, e)
+
         # 3. Rebuild file nodes (populates maps for this file)
         self._build_file_graph(parsed, result)
         self._parsed_files_by_path[parsed.path] = parsed
@@ -687,6 +712,9 @@ class IngestionPipeline:
         # Put back the edges other files hold into this file's entities.
         self._restore_incoming_edges(parsed, incoming, result)
 
+        # Re-extract and re-link D1Query nodes for this file (stale ones were deleted above).
+        self._refresh_d1_queries_for_file(repo_path, parsed, result)
+
         self._refresh_router_mounts()
 
         logger.info(
@@ -696,6 +724,47 @@ class IngestionPipeline:
             result.relationships_created,
         )
         return result
+
+    def _is_worker_main_file(self, file_path: str) -> bool:
+        """True when *file_path* is a wrangler ``main`` entry file."""
+        if file_path in self._worker_main_files:
+            return True
+        if self._worker_main_files:
+            return False
+        try:
+            from gristle.parsers.worker_entry_points import resolve_main_file
+
+            rows = self.graph.execute(
+                "MATCH (w:WorkerConfig) WHERE coalesce(w.main_path, '') <> '' RETURN w.main_path AS mp"
+            ).records
+            for row in rows:
+                mp = row.get("mp") or ""
+                if mp and resolve_main_file(mp, {file_path}) == file_path:
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def _refresh_d1_queries_for_file(
+        self,
+        repo_path: str,
+        parsed: ParsedFile,
+        result: IngestionResult,
+    ) -> None:
+        """Re-extract and link ``D1Query`` nodes for one incrementally updated file."""
+        if parsed.is_test_file or not parsed.d1_queries:
+            return
+        try:
+            from gristle.ingestion.wrangler_extractor import WranglerExtractor
+
+            counts = WranglerExtractor(self.graph, repo_path).refresh_d1_queries_for_file(
+                parsed,
+                reconciled_configs=self._reconciled_worker_configs or None,
+            )
+            result.nodes_created += counts["nodes_created"]
+            result.relationships_created += counts["relationships_created"]
+        except Exception as e:
+            logger.warning("Failed to refresh D1 queries for %s: %s", parsed.path, e)
 
     def _refresh_router_mounts(self) -> None:
         """Re-resolve router mounts after an incremental update.
@@ -768,7 +837,9 @@ class IngestionPipeline:
         INHERITS_FROM, REFERENCES, GATES, ...), with their properties.
         """
         edges: list[dict[str, Any]] = []
-        targets = [(label, "file_path") for label in self._FILE_PATH_LABELS] + [("File", "path")]
+        # D1Query nodes and their WorkerConfig -> HAS_D1_QUERY edges are rebuilt fresh
+        # by `_refresh_d1_queries_for_file`, so skip capturing stale incoming edges to them.
+        targets = [(label, "file_path") for label in self._FILE_PATH_LABELS if label != "D1Query"] + [("File", "path")]
         for label, key in targets:
             found = self.graph.execute(
                 f"MATCH (s)-[r]->(t:{label}) WHERE t.{key} = $fp "
@@ -4034,6 +4105,7 @@ class IngestionPipeline:
         "Import",
         "DocumentSection",
         "Model",
+        "D1Query",
     )
 
     def _delete_file_nodes(self, file_path: str) -> None:

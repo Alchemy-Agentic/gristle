@@ -74,6 +74,7 @@ This clones the repo and runs full ingestion in one step.
 | `WorkerSecret` | `id`, `name`, `scope`, `config_file_path`, `in_env_interface`, `env_file_path`, `in_dev_vars_template`, `dev_vars_template_path`, `in_secrets_store`, `in_wrangler_vars`, `referenced_by_count` | Cloudflare Worker secret **name** reconciled across TypeScript `Env` interfaces, `.dev.vars.{example,sample,template}` files, `[[secrets_store_secrets]]`, secret-like plaintext `[vars]`, and production code reads. Never reads `.dev.vars` and never stores secret values. Query with `gristle_worker_secrets` |
 | `DurableObject` | `id`, `class_name`, `scope`, `config_file_path`, `env`, `is_external`, `script_name`, `binding_names`, `bound_by_scripts`, `in_code`, `class_file_path`, `class_qualified_name`, `exported_from_main`, `export_unresolved`, `extends_durable_object`, `migration_status`, `storage_backend`, `introduced_tag`, `latest_migration_tag`, `renamed_from`, `renamed_to` | Cloudflare Durable Object class reconciled per environment (`env`: `""` for top-level or named `[env.<name>]`) across production code, named exports from wrangler `main` (following workspace packages and tsconfig aliases; `export_unresolved` is `true` when re-exported from an unresolvable non-relative package), `[durable_objects]` bindings (local, `<name>-<env>`, external `script_name`, plus `bound_by_scripts` listing other Workers binding this host class), and replayed `[[migrations]]` (`migration_status`: `migrated`/`unmigrated`/`renamed`/`deleted`/`external`; `storage_backend`: `sqlite`/`kv`/`transferred`/`""`). `introduced_tag` records the migration tag that introduced this class name (the `renamed_classes` tag for a renamed class); `latest_migration_tag` is the most recent tag touching this class name. Query with `gristle_durable_objects` |
 | `DurableObjectMigration` | `id`, `tag`, `order`, `scope`, `config_file_path`, `env`, `new_classes`, `new_sqlite_classes`, `renamed_classes`, `deleted_classes`, `transferred_classes` | Ordered Cloudflare Wrangler `[[migrations]]` entry (`order` 1-based; `renamed_classes` formatted as `"From->To"`; `transferred_classes` as `"from_script:From->To"`). Query with `gristle_durable_objects` |
+| `D1Query` | `id`, `scope`, `config_file_path`, `file_path`, `line`, `caller_qualified_name`, `binding_name`, `method`, `terminal_method`, `in_batch`, `sql_text`, `sql_resolved`, `operation`, `tables_read`, `tables_written`, `interpolates`, `interpolation_kinds`, `interpolation_exprs`, `is_injectable`, `has_bind`, `bind_count`, `placeholder_count`, `has_limit`, `in_loop` | Cloudflare D1 SQL query extracted from production JS/TS code (`env.<BINDING>.prepare/exec/batch`, including local aliases and `D1Database`-typed receivers). `sql_text` marks dynamic interpolations as `${0}`, `${1}`, ...; `sql_resolved` is `false` when SQL cannot be statically resolved (never counted as safe); `interpolation_kinds` classifies each part (`identifier_helper`, `fixed_column_list`, `constant`, `unverified_helper`, `raw_variable`); `is_injectable` is `true` when a `raw_variable` or `unverified_helper` reaches SQL text. Interpolated table names record `"unknown"`. Query with `gristle_d1_queries` |
 
 ### Edge Types
 
@@ -123,10 +124,13 @@ This clones the repo and runs full ingestion in one step.
 | `HAS_DO_MIGRATION` | WorkerConfig | DurableObjectMigration | Connects a Wrangler configuration to each ordered `[[migrations]]` entry |
 | `IMPLEMENTED_BY` | DurableObject | Class | Connects a `DurableObject` node to its concrete implementing `Class` node in the code graph when present in code |
 | `BINDS_DURABLE_OBJECT` | Binding | DurableObject | Connects a `[durable_objects]` `Binding` node (`kind: "durable_objects"`) to the `DurableObject` class it binds |
+| `HAS_D1_QUERY` | WorkerConfig | D1Query | Connects a Wrangler configuration to each D1 SQL query executed in its folder scope |
+| `EXECUTES_D1_QUERY` | Function, File | D1Query | Connects the calling production `Function` (or `File` for module-level queries) to each `D1Query` it constructs/executes |
+| `RUNS_ON_BINDING` | D1Query | Binding | Connects a `D1Query` to the D1 `Binding` node it executes against |
 
 ### Indexes
 
-61 property indexes on node `id`, `name`, `class_name`, `tag`, `qualified_name`, `file_path`, `path`, `module_path`, `method`, `doc_type`, `orm`, `kind`, `scope`. Two full-text indexes on `Function.docstring` and `Class.docstring`.
+66 property indexes on node `id`, `name`, `class_name`, `tag`, `qualified_name`, `file_path`, `path`, `module_path`, `method`, `doc_type`, `orm`, `kind`, `scope`, `operation`, `binding_name`. Two full-text indexes on `Function.docstring` and `Class.docstring`.
 
 ---
 
@@ -639,6 +643,12 @@ Audit Cloudflare Worker secret names declared against those referenced in produc
 ### `gristle_durable_objects(scope?, class_name?, env?, repo_id?)`
 
 Audit Cloudflare Durable Object classes against wrangler `[[migrations]]` and `main` exports. Reconciles per environment (`env`: `""` for top-level or `[env.<name>]`) across concrete Durable Object classes in production code (extending/implementing `DurableObject`, local subclasses resolved via imports, or classic `DurableObjectState` constructors; excluding abstract base classes and test files), named exports and re-export chains from wrangler `main` (resolving workspace packages and tsconfig aliases, and flagging unresolvable external package re-exports as `export_unresolved`), `[durable_objects]` bindings (separating local/`<name>-<env>` classes from external `script_name` bindings and recording cross-Worker `bound_by_scripts`), and ordered `[[migrations]]` (`new_classes`, `new_sqlite_classes`, `renamed_classes`, `deleted_classes`, `transferred_classes`). Returns `durable_objects`, `migrations`, `unmigrated_classes`, `missing_classes`, `not_exported_from_main`, `deleted_still_referenced`, `renamed_still_referenced`, `unbound_classes`, and `migration_issues`.
+
+---
+
+### `gristle_d1_queries(scope?, binding_name?, operation?, table?, injectable?, unresolved?, in_loop?, has_limit?, repo_id?)`
+
+Inspect Cloudflare D1 SQL queries extracted from production Worker code (`env.<BINDING>.prepare/exec/batch`, destructured bindings, local aliases like `const db = env.DB`, and `D1Database`-typed parameters/fields). Returns every query with its normalized `sql_text` (interpolations replaced by `${0}`, `${1}`, ...), `sql_resolved` (`false` when SQL cannot be statically resolved — excluded from `injectable=False` so unresolved SQL is never counted as safe), structured `interpolations` (`identifier_helper`, `fixed_column_list`, `constant`, `unverified_helper`, `raw_variable`), `is_injectable` (`true` when a `raw_variable` or `unverified_helper` reaches SQL text), `.bind()` counts against distinct `?NNN` plus bare `?` placeholders, `operation`, `tables_read`/`tables_written` (`"unknown"` when interpolated), `has_limit`, `in_batch`, and `in_loop`, plus `injectable_queries`, `unresolved_queries`, `loop_queries`, `unbounded_selects` (excluding `.first()` and aggregate-only `SELECT`s), and `bind_mismatches` (skipped when unresolved).
 
 ---
 

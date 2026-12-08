@@ -43,6 +43,7 @@ _ID_PREFIX_TO_LABEL: dict[str, str] = {
     "worker_secret": "WorkerSecret",
     "durable_object": "DurableObject",
     "do_migration": "DurableObjectMigration",
+    "d1_query": "D1Query",
 }
 
 
