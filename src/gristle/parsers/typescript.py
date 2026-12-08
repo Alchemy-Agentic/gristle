@@ -400,6 +400,9 @@ class TypeScriptParser(LanguageParser):
                         break
             file_binding_uses = self._extract_orphan_binding_uses(root, src, self._func_byte_spans)
             env_interfaces, env_type_refs = self._extract_env_interfaces_and_refs(root, src, file_path)
+            from gristle.parsers.d1_queries import extract_d1_queries_from_ast
+
+            d1_queries = extract_d1_queries_from_ast(root, src, file_path, functions, classes)
         else:
             for func in functions:
                 func.binding_uses = []
@@ -408,6 +411,7 @@ class TypeScriptParser(LanguageParser):
                     method.binding_uses = []
             file_binding_uses = []
             env_interfaces, env_type_refs = [], []
+            d1_queries = []
 
         return ParsedFile(
             path=file_path,
@@ -435,6 +439,7 @@ class TypeScriptParser(LanguageParser):
             env_interfaces=env_interfaces,
             env_type_refs=env_type_refs,
             local_exports=self._extract_local_exports(root, src),
+            d1_queries=d1_queries,
         )
 
     # ------------------------------------------------------------------
@@ -5140,6 +5145,9 @@ class JavaScriptParser(LanguageParser):
             file_binding_uses = self._ts_parser._extract_orphan_binding_uses(
                 root, src, self._ts_parser._func_byte_spans
             )
+            from gristle.parsers.d1_queries import extract_d1_queries_from_ast
+
+            d1_queries = extract_d1_queries_from_ast(root, src, file_path, functions, classes)
         else:
             for func in functions:
                 func.binding_uses = []
@@ -5147,6 +5155,7 @@ class JavaScriptParser(LanguageParser):
                 for method in cls.methods:
                     method.binding_uses = []
             file_binding_uses = []
+            d1_queries = []
 
         ts_result = ParsedFile(
             path=file_path,
@@ -5172,6 +5181,7 @@ class JavaScriptParser(LanguageParser):
             react_directive=self._ts_parser._detect_react_directive(root, src),
             binding_uses=file_binding_uses,
             local_exports=self._ts_parser._extract_local_exports(root, src),
+            d1_queries=d1_queries,
         )
 
         # Detect serve() / Deno.serve() entry points

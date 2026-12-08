@@ -513,6 +513,50 @@ def check_do_migrations(graph: GraphClient, entry: dict[str, Any]) -> list[Check
     return [compare("do migrations", "repository", expected, got, entry.get("known_gap"))]
 
 
+def check_d1_queries(graph: GraphClient, entry: dict[str, Any]) -> list[CheckResult]:
+    """The exact set of ``(WorkerConfig)-[:HAS_D1_QUERY]->(D1Query)`` facts with edges."""
+    rows = _rows(
+        graph,
+        "MATCH (w:WorkerConfig)-[:HAS_D1_QUERY]->(q:D1Query) "
+        "OPTIONAL MATCH (u)-[:EXECUTES_D1_QUERY]->(q) "
+        "OPTIONAL MATCH (q)-[:RUNS_ON_BINDING]->(b:Binding) "
+        "RETURN q.scope AS scope, "
+        "coalesce(u.qualified_name, u.path, q.caller_qualified_name, '') AS caller, "
+        "coalesce(b.name, q.binding_name, '') AS binding, "
+        "coalesce(q.method, 'prepare') AS method, "
+        "coalesce(q.in_batch, false) AS in_batch, "
+        "coalesce(q.operation, 'other') AS operation, "
+        "coalesce(q.tables_read, []) AS tables_read, "
+        "coalesce(q.tables_written, []) AS tables_written, "
+        "coalesce(q.interpolates, false) AS interpolates, "
+        "coalesce(q.interpolation_kinds, []) AS interpolation_kinds, "
+        "coalesce(q.is_injectable, false) AS is_injectable, "
+        "coalesce(q.has_bind, false) AS has_bind, "
+        "coalesce(q.bind_count, 0) AS bind_count, "
+        "coalesce(q.placeholder_count, 0) AS placeholder_count, "
+        "coalesce(q.has_limit, false) AS has_limit, "
+        "coalesce(q.in_loop, false) AS in_loop",
+    )
+
+    def label(item: dict[str, Any]) -> str:
+        reads = ",".join(sorted(item.get("tables_read") or [])) or "-"
+        writes = ",".join(sorted(item.get("tables_written") or [])) or "-"
+        ikinds = ",".join(item.get("interpolation_kinds") or []) or "-"
+        return (
+            f"{item['scope']} {item['caller']} -> {item.get('binding') or '-'} "
+            f"{item.get('method', 'prepare')}(batch={bool(item.get('in_batch'))}) "
+            f"{item['operation']} read=[{reads}] write=[{writes}] "
+            f"interp={bool(item.get('interpolates'))}[{ikinds}] "
+            f"injectable={bool(item.get('is_injectable'))} "
+            f"bind={bool(item.get('has_bind'))}({int(item.get('bind_count', 0))}/{int(item.get('placeholder_count', 0))}) "
+            f"limit={bool(item.get('has_limit'))} loop={bool(item.get('in_loop'))}"
+        )
+
+    expected = [label(i) for i in entry["expected"]]
+    got = [label(r) for r in rows]
+    return [compare("d1 queries", "repository", expected, got, entry.get("known_gap"))]
+
+
 CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = {
     "callers": check_callers,
     "routes": check_routes,
@@ -534,6 +578,7 @@ CHECKS: dict[str, Callable[[GraphClient, dict[str, Any]], list[CheckResult]]] = 
     "worker_secrets": check_worker_secrets,
     "durable_objects": check_durable_objects,
     "do_migrations": check_do_migrations,
+    "d1_queries": check_d1_queries,
 }
 
 

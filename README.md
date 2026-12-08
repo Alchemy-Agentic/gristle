@@ -63,11 +63,12 @@ TypeScript `Env` interfaces, `.dev.vars.example` templates, and source code: pla
 `gristle_bindings` — never storing `[vars]` values or reading `.dev.vars`), binding usage
 (`gristle_binding_usage`), Worker `main` entry points (`fetch`, `scheduled`, `queue`, `email`,
 `tail` via `gristle_worker_entry_points`), declared-vs-referenced secret names
-(`gristle_worker_secrets` — names only, never values), and Durable Object classes reconciled
-against `[[migrations]]` and `main` exports (`gristle_durable_objects`). Note on
-`WorkerEntryPoint.swallows_errors`: catching an error on a `fetch` handler to return a 4xx/5xx
-HTTP response is normal web behavior, so consumers should judge `swallows_errors` only for
-`scheduled` and `queue` handlers.
+(`gristle_worker_secrets` — names only, never values), Durable Object classes reconciled
+against `[[migrations]]` and `main` exports (`gristle_durable_objects`), and D1 SQL queries
+with interpolation classification, `.bind()` counts, table access, `LIMIT`, and loop facts
+(`gristle_d1_queries`). Note on `WorkerEntryPoint.swallows_errors`: catching an error on a
+`fetch` handler to return a 4xx/5xx HTTP response is normal web behavior, so consumers should
+judge `swallows_errors` only for `scheduled` and `queue` handlers.
 
 ## Quick start
 
@@ -188,9 +189,9 @@ Railway auto-injects `PORT` which Gristle picks up. The transport defaults to `s
 
 ## MCP tools
 
-Gristle exposes 46 tools and 2 resources via MCP. See the [Integration Guide](docs/integration-guide.md) for the full reference with examples, workflows, and tips. Outputs are sized for agent context windows: unbounded lists are capped with `<field>_omitted` markers, while counts and scores always reflect the full data.
+Gristle exposes 47 tools and 2 resources via MCP. See the [Integration Guide](docs/integration-guide.md) for the full reference with examples, workflows, and tips. Outputs are sized for agent context windows: unbounded lists are capped with `<field>_omitted` markers, while counts and scores always reflect the full data.
 
-Key tools: `gristle_ingest`, `gristle_explore`, `gristle_impact`, `gristle_impact_score`, `gristle_change_impact`, `gristle_changeset_impact`, `gristle_trace`, `gristle_subgraph`, `gristle_search`, `gristle_conventions`, `gristle_tests`, `gristle_routes`, `gristle_models`, `gristle_db_functions`, `gristle_config`, `gristle_dead_exports`, `gristle_cycles`, `gristle_data_contract`, `gristle_type_usage`, `gristle_security`, `gristle_unauthenticated_routes`, `gristle_dependency_health`, `gristle_platforms`, `gristle_worker_configs`, `gristle_bindings`, `gristle_binding_usage`, `gristle_worker_entry_points`, `gristle_worker_secrets`, `gristle_durable_objects`. `gristle_subgraph` returns a `{nodes, edges, meta}` subgraph for the `call_hierarchy`, `blast_radius`, `request_trace`, and `component_tree` views — the same data `gristle viz` renders to HTML.
+Key tools: `gristle_ingest`, `gristle_explore`, `gristle_impact`, `gristle_impact_score`, `gristle_change_impact`, `gristle_changeset_impact`, `gristle_trace`, `gristle_subgraph`, `gristle_search`, `gristle_conventions`, `gristle_tests`, `gristle_routes`, `gristle_models`, `gristle_db_functions`, `gristle_config`, `gristle_dead_exports`, `gristle_cycles`, `gristle_data_contract`, `gristle_type_usage`, `gristle_security`, `gristle_unauthenticated_routes`, `gristle_dependency_health`, `gristle_platforms`, `gristle_worker_configs`, `gristle_bindings`, `gristle_binding_usage`, `gristle_worker_entry_points`, `gristle_worker_secrets`, `gristle_durable_objects`, `gristle_d1_queries`. `gristle_subgraph` returns a `{nodes, edges, meta}` subgraph for the `call_hierarchy`, `blast_radius`, `request_trace`, and `component_tree` views — the same data `gristle viz` renders to HTML.
 
 ## Development
 

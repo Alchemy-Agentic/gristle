@@ -25,6 +25,7 @@ from gristle.ingestion.textio import read_text_file
 from gristle.ingestion.walker import _is_gitignored, _load_gitignore
 from gristle.models import ParsedWorkerConfig, WranglerExtractionResult
 from gristle.parsers.binding_uses import reconcile_worker_bindings
+from gristle.parsers.d1_queries import reconcile_d1_queries
 from gristle.parsers.platforms import normalize_scope
 from gristle.parsers.worker_durable_objects import reconcile_worker_durable_objects
 from gristle.parsers.worker_entry_points import reconcile_worker_entry_points
@@ -145,6 +146,7 @@ class WranglerExtractor:
                 import_resolver=import_resolver,
             )
         }
+        d1_by_wc = {d1.worker_config_id: d1 for d1 in reconcile_d1_queries(reconciled, files_list)}
 
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         repo_node_id = f"repo::{self.graph.repo_id}"
@@ -156,6 +158,7 @@ class WranglerExtractor:
         secret_uses_total = 0
         durable_objects_total = 0
         do_migrations_total = 0
+        d1_queries_total = 0
         promoted_funcs: list[dict[str, str]] = []
         seen_promoted: set[str] = set()
 
@@ -336,6 +339,43 @@ class WranglerExtractor:
                     batch.add_relationship("HAS_DO_MIGRATION", wc_id, mig.id)
                     do_migrations_total += 1
 
+            d1_bundle = d1_by_wc.get(wc_id)
+            if d1_bundle is not None:
+                for dq in d1_bundle.queries:
+                    batch.add_node(
+                        "D1Query",
+                        {
+                            "id": dq.id,
+                            "scope": dq.scope,
+                            "config_file_path": dq.config_file_path,
+                            "file_path": dq.file_path,
+                            "line": dq.line,
+                            "caller_qualified_name": dq.caller_qualified_name,
+                            "binding_name": dq.binding_name,
+                            "method": dq.method,
+                            "terminal_method": dq.terminal_method,
+                            "in_batch": dq.in_batch,
+                            "sql_text": dq.sql_text,
+                            "operation": dq.operation,
+                            "tables_read": dq.tables_read,
+                            "tables_written": dq.tables_written,
+                            "interpolates": dq.interpolates,
+                            "interpolation_kinds": dq.interpolation_kinds,
+                            "interpolation_exprs": dq.interpolation_exprs,
+                            "is_injectable": dq.is_injectable,
+                            "has_bind": dq.has_bind,
+                            "bind_count": dq.bind_count,
+                            "placeholder_count": dq.placeholder_count,
+                            "has_limit": dq.has_limit,
+                            "in_loop": dq.in_loop,
+                        },
+                    )
+                    batch.add_relationship("HAS_D1_QUERY", wc_id, dq.id)
+                    batch.add_relationship("EXECUTES_D1_QUERY", dq.caller_node_id, dq.id)
+                    if dq.binding_node_id:
+                        batch.add_relationship("RUNS_ON_BINDING", dq.id, dq.binding_node_id)
+                    d1_queries_total += 1
+
         counts = batch.flush()
 
         # Promote cross-file Worker handler functions to entry points in one batched update.
@@ -361,6 +401,7 @@ class WranglerExtractor:
             secret_uses_created=secret_uses_total,
             durable_objects_found=durable_objects_total,
             do_migrations_found=do_migrations_total,
+            d1_queries_found=d1_queries_total,
             nodes_created=counts["nodes_created"],
             relationships_created=counts["relationships_created"],
         )

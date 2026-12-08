@@ -139,6 +139,11 @@ expected = [
     { caller = "apps/worker/src/routes/tasks.ts::PATCH /:id", scope = "apps/worker", binding = "MISSING_KV", in_wrangler = false, in_env_interface = false },
     { caller = "apps/worker/src/routes/tasks.ts::PATCH /:id", scope = "apps/worker", binding = "UNDECLARED_WEBHOOK_SECRET", in_wrangler = false, in_env_interface = false },
     { caller = "apps/worker/src/routes/tasks.ts::DELETE /:id", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/services/task-queries.ts::archiveTasksIndividually", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/services/task-queries.ts::countRowsInTable", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/services/task-queries.ts::createTaskWithAudit", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/services/task-queries.ts::listTasksByStatus", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
+    { caller = "apps/worker/src/services/task-queries.ts::searchTasksUnsafe", scope = "apps/worker", binding = "DB", in_wrangler = true, in_env_interface = true },
 ]
 
 [binding_audit]
@@ -146,7 +151,7 @@ expected = [
     { scope = "apps/web", name = "API_WORKER", kind = "service", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 1 },
     { scope = "apps/web", name = "API_BASE_URL", kind = "var", in_wrangler = true, in_env_interface = false, env_type = "", used_by_count = 1 },
     { scope = "apps/worker", name = "ASSETS", kind = "assets", in_wrangler = true, in_env_interface = true, env_type = "Fetcher", used_by_count = 0 },
-    { scope = "apps/worker", name = "DB", kind = "d1", in_wrangler = true, in_env_interface = true, env_type = "D1Database", used_by_count = 5 },
+    { scope = "apps/worker", name = "DB", kind = "d1", in_wrangler = true, in_env_interface = true, env_type = "D1Database", used_by_count = 10 },
     { scope = "apps/worker", name = "ROOMS", kind = "durable_objects", in_wrangler = true, in_env_interface = true, env_type = "DurableObjectNamespace", used_by_count = 0 },
     { scope = "apps/worker", name = "CACHE", kind = "kv", in_wrangler = true, in_env_interface = true, env_type = "KVNamespace", used_by_count = 3 },
     { scope = "apps/worker", name = "JOBS", kind = "queue", in_wrangler = true, in_env_interface = true, env_type = "Queue", used_by_count = 1 },
@@ -210,4 +215,24 @@ expected = [
     { scope = "apps/worker", class_name = "PresenceRoom", is_external = false, bindings = [], in_code = true, exported_from_main = true, extends_durable_object = true, migration_status = "unmigrated", storage_backend = "", renamed_from = "", renamed_to = "" },
     { scope = "apps/worker", class_name = "RetiredRoom", is_external = false, bindings = [], in_code = false, exported_from_main = false, extends_durable_object = false, migration_status = "deleted", storage_backend = "sqlite", renamed_from = "", renamed_to = "" },
     { scope = "apps/worker", class_name = "TaskRoom", is_external = false, bindings = ["ROOMS"], in_code = true, exported_from_main = true, extends_durable_object = true, migration_status = "migrated", storage_backend = "sqlite", renamed_from = "LegacyRoom", renamed_to = "" },
+]
+
+# ---------------------------------------------------------------- D1 queries
+# Hand-verified from apps/worker/src/routes/tasks.ts, apps/worker/src/handlers/queue.ts,
+# and apps/worker/src/services/task-queries.ts. Only searchTasksUnsafe is injectable;
+# quoteIdent(table) and fixed TASK_COLUMNS must NOT count as injectable.
+
+[d1_queries]
+expected = [
+    { scope = "apps/worker", caller = "apps/worker/src/routes/tasks.ts::GET /", binding = "DB", method = "prepare", in_batch = false, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = false, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/routes/tasks.ts::GET /:id", binding = "DB", method = "prepare", in_batch = false, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/routes/tasks.ts::POST /", binding = "DB", method = "prepare", in_batch = false, operation = "insert", tables_read = [], tables_written = ["tasks"], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/routes/tasks.ts::DELETE /:id", binding = "DB", method = "prepare", in_batch = false, operation = "delete", tables_read = [], tables_written = ["tasks"], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/handlers/queue.ts::handleTaskQueue", binding = "DB", method = "prepare", in_batch = false, operation = "update", tables_read = [], tables_written = ["tasks"], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = true },
+    { scope = "apps/worker", caller = "apps/worker/src/services/task-queries.ts::countRowsInTable", binding = "DB", method = "prepare", in_batch = false, operation = "select", tables_read = ["unknown"], tables_written = [], interpolates = true, interpolation_kinds = ["identifier_helper"], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = true, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/services/task-queries.ts::listTasksByStatus", binding = "DB", method = "prepare", in_batch = false, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = true, interpolation_kinds = ["fixed_column_list"], is_injectable = false, has_bind = true, bind_count = 2, placeholder_count = 2, has_limit = true, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/services/task-queries.ts::searchTasksUnsafe", binding = "DB", method = "prepare", in_batch = false, operation = "select", tables_read = ["tasks"], tables_written = [], interpolates = true, interpolation_kinds = ["raw_variable"], is_injectable = true, has_bind = false, bind_count = 0, placeholder_count = 0, has_limit = false, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/services/task-queries.ts::createTaskWithAudit", binding = "DB", method = "prepare", in_batch = true, operation = "insert", tables_read = [], tables_written = ["tasks"], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/services/task-queries.ts::createTaskWithAudit", binding = "DB", method = "prepare", in_batch = true, operation = "insert", tables_read = [], tables_written = ["audit_log"], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 2, placeholder_count = 2, has_limit = false, in_loop = false },
+    { scope = "apps/worker", caller = "apps/worker/src/services/task-queries.ts::archiveTasksIndividually", binding = "DB", method = "prepare", in_batch = false, operation = "update", tables_read = [], tables_written = ["tasks"], interpolates = false, interpolation_kinds = [], is_injectable = false, has_bind = true, bind_count = 1, placeholder_count = 1, has_limit = false, in_loop = true },
 ]

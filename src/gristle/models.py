@@ -398,6 +398,8 @@ class ParsedFile:
     worker_handlers: list[ParsedWorkerHandler] = field(default_factory=list)
     # Non-type-only local export statements without `from`: `export { A, B as C }` -> {"A": "A", "C": "B"}.
     local_exports: dict[str, str] = field(default_factory=dict)
+    # Cloudflare D1 queries extracted from production JS/TS AST (empty in test files).
+    d1_queries: list[ParsedD1Query] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------
@@ -730,8 +732,36 @@ class ParsedWorkerHandler:
 
 
 @dataclass(slots=True)
+class ParsedD1Query:
+    """A Cloudflare D1 SQL query extracted from production JS/TS code."""
+
+    file_path: str
+    line: int
+    column: int = 0
+    caller_qualified_name: str = ""  # Function.qualified_name, or "" for module-level
+    binding_name: str = ""  # Resolved env.<BINDING> name (e.g. "DB"), or "" if D1Database-typed param
+    receiver_typed_d1: bool = False  # True when receiver was typed D1Database without an env.<NAME> root
+    method: str = "prepare"  # prepare | exec
+    terminal_method: str = ""  # all | first | run | raw | batch | exec | ""
+    in_batch: bool = False
+    sql_text: str = ""  # SQL text with dynamic interpolations replaced by ${0}, ${1}, ...
+    operation: str = "other"  # select | insert | update | delete | other
+    tables_read: list[str] = field(default_factory=list)
+    tables_written: list[str] = field(default_factory=list)
+    interpolates: bool = False
+    interpolation_kinds: list[str] = field(default_factory=list)
+    interpolation_exprs: list[str] = field(default_factory=list)
+    is_injectable: bool = False
+    has_bind: bool = False
+    bind_count: int = 0  # Exact arg count, or -1 for dynamic spread `.bind(...args)`
+    placeholder_count: int = 0  # Count of `?` bind placeholders in sql_text
+    has_limit: bool = False
+    in_loop: bool = False
+
+
+@dataclass(slots=True)
 class WranglerExtractionResult:
-    """Result of the wrangler config, Binding, binding-use, entry-point, secret, and Durable Object phase."""
+    """Result of the wrangler config, Binding, binding-use, entry-point, secret, Durable Object, and D1 query phase."""
 
     worker_configs_found: int = 0
     bindings_found: int = 0
@@ -742,5 +772,6 @@ class WranglerExtractionResult:
     secret_uses_created: int = 0
     durable_objects_found: int = 0
     do_migrations_found: int = 0
+    d1_queries_found: int = 0
     nodes_created: int = 0
     relationships_created: int = 0

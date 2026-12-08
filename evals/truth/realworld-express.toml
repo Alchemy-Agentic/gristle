@@ -147,3 +147,6 @@ expected = []
 
 [do_migrations]
 expected = []
+
+[d1_queries]
+expected = []

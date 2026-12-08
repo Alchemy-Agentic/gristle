@@ -74,6 +74,7 @@ class IngestionResult:
     worker_secrets_found: int = 0
     durable_objects_found: int = 0
     do_migrations_found: int = 0
+    d1_queries_found: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -500,13 +501,15 @@ class IngestionPipeline:
                 result.worker_secrets_found = wrangler_result.secrets_found
                 result.durable_objects_found = wrangler_result.durable_objects_found
                 result.do_migrations_found = wrangler_result.do_migrations_found
+                result.d1_queries_found = wrangler_result.d1_queries_found
                 result.nodes_created += wrangler_result.nodes_created
                 result.relationships_created += wrangler_result.relationships_created
 
             if wrangler_result.worker_configs_found:
                 logger.info(
                     "Wrangler phase complete: %d worker config(s), %d binding(s), %d undeclared, "
-                    "%d use(s), %d entry point(s), %d secret(s), %d durable object(s), %d migration(s)",
+                    "%d use(s), %d entry point(s), %d secret(s), %d durable object(s), "
+                    "%d migration(s), %d d1 quer(ies)",
                     wrangler_result.worker_configs_found,
                     wrangler_result.bindings_found,
                     wrangler_result.undeclared_bindings_found,
@@ -515,6 +518,7 @@ class IngestionPipeline:
                     wrangler_result.secrets_found,
                     wrangler_result.durable_objects_found,
                     wrangler_result.do_migrations_found,
+                    wrangler_result.d1_queries_found,
                     extra={
                         "event": "wrangler_phase_done",
                         "duration_ms": wrangler_phase.ms,

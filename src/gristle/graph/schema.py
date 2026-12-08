@@ -107,7 +107,13 @@ logger = logging.getLogger(__name__)
 # (WorkerConfig)-[:HAS_DO_MIGRATION]->(DurableObjectMigration),
 # (DurableObject)-[:IMPLEMENTED_BY]->(Class), and (Binding)-[:BINDS_DURABLE_OBJECT]->(DurableObject);
 # WorkerConfig gains migration_tags.
-GRAPH_SCHEMA_VERSION = 20
+# 21 = Cloudflare D1 SQL queries as facts: D1Query nodes ({id, scope, config_file_path,
+# file_path, line, caller_qualified_name, binding_name, method, terminal_method, in_batch,
+# sql_text, operation, tables_read, tables_written, interpolates, interpolation_kinds,
+# interpolation_exprs, is_injectable, has_bind, bind_count, placeholder_count, has_limit,
+# in_loop}) linked via (WorkerConfig)-[:HAS_D1_QUERY]->(D1Query),
+# (Function|File)-[:EXECUTES_D1_QUERY]->(D1Query), and (D1Query)-[:RUNS_ON_BINDING]->(Binding).
+GRAPH_SCHEMA_VERSION = 21
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
@@ -182,6 +188,11 @@ _INDEXES: list[tuple[str, str]] = [
     ("DurableObjectMigration", "id"),
     ("DurableObjectMigration", "tag"),
     ("DurableObjectMigration", "scope"),
+    ("D1Query", "id"),
+    ("D1Query", "scope"),
+    ("D1Query", "file_path"),
+    ("D1Query", "operation"),
+    ("D1Query", "binding_name"),
 ]
 
 # Full-text indexes for docstring search.
