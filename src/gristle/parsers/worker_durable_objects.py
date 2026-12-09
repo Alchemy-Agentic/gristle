@@ -384,22 +384,26 @@ def _norm_join(base: str, rel: str) -> str:
 def _extract_export_targets(value: Any) -> list[str]:
     """Flatten a ``package.json`` ``exports`` entry into ordered relative path candidates."""
     out: list[str] = []
-    if isinstance(value, str):
-        cleaned = value.strip()
-        if cleaned:
-            out.append(cleaned)
-    elif isinstance(value, list):
-        for item in value:
-            out.extend(_extract_export_targets(item))
-    elif isinstance(value, dict):
-        seen: set[str] = set()
-        for cond in _EXPORT_CONDITIONS:
-            if cond in value:
-                seen.add(cond)
-                out.extend(_extract_export_targets(value[cond]))
-        for k, v in value.items():
-            if k not in seen:
-                out.extend(_extract_export_targets(v))
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            cleaned = cur.strip()
+            if cleaned:
+                out.append(cleaned)
+        elif isinstance(cur, list):
+            stack.extend(reversed(cur))
+        elif isinstance(cur, dict):
+            seen: set[str] = set()
+            ordered: list[Any] = []
+            for cond in _EXPORT_CONDITIONS:
+                if cond in cur:
+                    seen.add(cond)
+                    ordered.append(cur[cond])
+            for k, v in cur.items():
+                if k not in seen:
+                    ordered.append(v)
+            stack.extend(reversed(ordered))
     return out
 
 

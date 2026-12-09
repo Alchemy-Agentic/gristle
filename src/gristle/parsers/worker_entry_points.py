@@ -198,9 +198,10 @@ def _collect_existing_func_spans(root: Node, parsed: ParsedFile) -> list[tuple[i
         for m in cls.methods:
             target_lines.add((m.start_line, m.end_line))
     spans: list[tuple[int, int]] = []
-
-    def walk(node: Node) -> None:
-        if node.type in (
+    stack: list[Node] = [root]
+    while stack:
+        cur = stack.pop()
+        if cur.type in (
             "function_declaration",
             "generator_function_declaration",
             "lexical_declaration",
@@ -209,13 +210,12 @@ def _collect_existing_func_spans(root: Node, parsed: ParsedFile) -> list[tuple[i
             "function_expression",
             "function",
         ):
-            span = (node.start_point[0] + 1, node.end_point[0] + 1)
+            span = (cur.start_point[0] + 1, cur.end_point[0] + 1)
             if span in target_lines:
-                spans.append((node.start_byte, node.end_byte))
-        for ch in node.children:
-            walk(ch)
-
-    walk(root)
+                spans.append((cur.start_byte, cur.end_byte))
+        children = cur.children
+        if children:
+            stack.extend(reversed(children))
     return spans
 
 

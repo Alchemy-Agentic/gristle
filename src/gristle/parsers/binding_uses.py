@@ -305,9 +305,24 @@ def resolve_env_fields_for_scope(
             return scope_index[type_name]
         return global_type_index.get(type_name, [])
 
-    def visit(type_name: str) -> None:
+    work: list[tuple[str, str | _TypeDef]] = [("VISIT", rn) for rn in reversed(root_names)]
+    while work:
+        tag, item = work.pop()
+        if tag == "APPLY_FIELDS":
+            assert isinstance(item, _TypeDef)
+            for f in item.fields:
+                if f.name in ("Bindings", "Variables"):
+                    continue
+                # First declaration (closest to scope) wins, or fill empty type_annotation.
+                existing = fields_by_name.get(f.name)
+                if existing is None or (not existing.type_annotation and f.type_annotation):
+                    fields_by_name[f.name] = f
+            continue
+
+        assert isinstance(item, str)
+        type_name = item
         if not type_name or type_name in visited:
-            return
+            continue
         visited.add(type_name)
         defs = lookup(type_name)
         if not defs:
@@ -315,24 +330,15 @@ def resolve_env_fields_for_scope(
             if "." in type_name:
                 short = type_name.rsplit(".", 1)[-1]
                 if short in scope_index:
-                    visit(short)
-            return
-        for tdef in defs:
+                    work.append(("VISIT", short))
+            continue
+        for tdef in reversed(defs):
             source_files.add(tdef.file_path)
+            work.append(("APPLY_FIELDS", tdef))
+            for base in reversed(tdef.bases):
+                work.append(("VISIT", base))
             if tdef.bindings_alias:
-                visit(tdef.bindings_alias)
-            for base in tdef.bases:
-                visit(base)
-            for f in tdef.fields:
-                if f.name in ("Bindings", "Variables"):
-                    continue
-                # First declaration (closest to scope) wins, or fill empty type_annotation.
-                existing = fields_by_name.get(f.name)
-                if existing is None or (not existing.type_annotation and f.type_annotation):
-                    fields_by_name[f.name] = f
-
-    for root_name in root_names:
-        visit(root_name)
+                work.append(("VISIT", tdef.bindings_alias))
 
     return fields_by_name, sorted(source_files)
 

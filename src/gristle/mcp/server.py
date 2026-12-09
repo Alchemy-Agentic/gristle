@@ -237,6 +237,7 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
         "repo_id": rid,
         "files_processed": result.files_processed,
         "files_skipped": result.files_skipped,
+        **_unparsed_report(result.files_unparsed, result.unparsed_files),
         **_too_large_report(result.files_too_large),
         "docs_processed": result.docs_processed,
         "nodes_created": result.nodes_created,
@@ -275,6 +276,16 @@ def _ambiguity(engine: QueryEngine, name: str, shown: str | None = None, cap: in
     }
     if len(matches) > cap:
         report["ambiguous_matches_omitted"] = len(matches) - cap
+    return report
+
+
+def _unparsed_report(count: int, entries: list[dict[str, str]], cap: int = 20) -> dict[str, Any]:
+    """Report files that failed to read, parse, or build during ingest (count, path, and reason)."""
+    report: dict[str, Any] = {"files_unparsed": count}
+    if entries:
+        report["unparsed_files"] = entries[:cap]
+        if len(entries) > cap:
+            report["unparsed_files_omitted"] = len(entries) - cap
     return report
 
 
@@ -450,6 +461,7 @@ async def gristle_ingest_github(
             "schema_version": GRAPH_SCHEMA_VERSION,
             "files_processed": result.files_processed,
             "files_skipped": result.files_skipped,
+            **_unparsed_report(result.files_unparsed, result.unparsed_files),
             **_too_large_report(result.files_too_large),
             "docs_processed": result.docs_processed,
             "nodes_created": result.nodes_created,

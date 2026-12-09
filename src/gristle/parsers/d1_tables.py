@@ -1845,30 +1845,24 @@ def _match_migration_glob(rel_path: str, dir_relative_pattern: str) -> bool:
     """Case-sensitive, ``{ dot: false }`` glob matcher supporting ``*``, ``?``, and ``**``."""
     path_segs = rel_path.split("/")
     pat_segs = dir_relative_pattern.split("/")
-    memo: dict[tuple[int, int], bool] = {}
-
-    def _match(pi: int, si: int) -> bool:
-        state = (pi, si)
-        cached = memo.get(state)
-        if cached is not None:
-            return cached
-        if pi == len(pat_segs) and si == len(path_segs):
-            res = True
-        elif pi == len(pat_segs):
-            res = False
-        elif pat_segs[pi] == "**":
-            # `**` matches 0 segments, or 1+ non-dot segments.
-            res = _match(pi + 1, si) or (
-                si < len(path_segs) and not path_segs[si].startswith(".") and _match(pi, si + 1)
-            )
-        elif si == len(path_segs):
-            res = False
+    n_pat = len(pat_segs)
+    n_path = len(path_segs)
+    # dp[si] = whether pat_segs[pi:] matches path_segs[si:]
+    dp = [False] * (n_path + 1)
+    dp[n_path] = True
+    for pi in range(n_pat - 1, -1, -1):
+        pat = pat_segs[pi]
+        new_dp = [False] * (n_path + 1)
+        if pat == "**":
+            # `**` matches 0 segments (dp[si]) or 1+ non-dot segments (new_dp[si + 1]).
+            new_dp[n_path] = dp[n_path]
+            for si in range(n_path - 1, -1, -1):
+                new_dp[si] = dp[si] or (not path_segs[si].startswith(".") and new_dp[si + 1])
         else:
-            res = _match_segment(path_segs[si], pat_segs[pi]) and _match(pi + 1, si + 1)
-        memo[state] = res
-        return res
-
-    return _match(0, 0)
+            for si in range(n_path - 1, -1, -1):
+                new_dp[si] = _match_segment(path_segs[si], pat) and dp[si + 1]
+        dp = new_dp
+    return dp[0]
 
 
 def _dir_prefix_could_match(dir_rel: str, dir_relative_pattern: str) -> bool:

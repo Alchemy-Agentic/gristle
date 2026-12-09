@@ -486,8 +486,10 @@ class PythonParser(LanguageParser):
         return nested
 
     def _walk_nested_classes(self, node: Node, src: bytes, file_path: str, out: list[ParsedClass]) -> None:
-        """Recursively walk into function bodies to find nested class definitions."""
-        for child in node.children:
+        """Iteratively walk into function bodies to find nested class definitions."""
+        stack: list[Node] = list(reversed(node.children))
+        while stack:
+            child = stack.pop()
             class_node = None
             if child.type == "class_definition":
                 class_node = child
@@ -497,11 +499,11 @@ class PythonParser(LanguageParser):
                     class_node = inner
             if class_node:
                 out.append(self._parse_class(class_node, src, file_path))
-            # Also recurse into nested function bodies
+            # Also descend into nested function bodies
             if child.type in ("function_definition",):
                 body = child.child_by_field_name("body")
                 if body:
-                    self._walk_nested_classes(body, src, file_path, out)
+                    stack.extend(reversed(body.children))
 
     # ------------------------------------------------------------------
     # Parametrize map
@@ -705,29 +707,41 @@ class PythonParser(LanguageParser):
         return unique
 
     def _walk_calls(self, node: Node, src: bytes, out: list[str]) -> None:
-        if node.type == "call":
-            func_node = node.child_by_field_name("function")
-            if func_node:
-                call_name = self._resolve_call_name(func_node, src)
-                if call_name:
-                    out.append(call_name)
-        for child in node.children:
-            self._walk_calls(child, src, out)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "call":
+                func_node = cur.child_by_field_name("function")
+                if func_node:
+                    call_name = self._resolve_call_name(func_node, src)
+                    if call_name:
+                        out.append(call_name)
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _resolve_call_name(self, node: Node, src: bytes) -> str | None:
         """Resolve a call target to a string like 'foo', 'self.bar', 'os.path.join'."""
-        if node.type == "identifier":
-            return self._text(node, src)
-        if node.type == "attribute":
-            obj = node.child_by_field_name("object")
-            attr = node.child_by_field_name("attribute")
-            if obj and attr:
-                obj_name = self._resolve_call_name(obj, src)
-                attr_name = self._text(attr, src)
-                if obj_name:
-                    return f"{obj_name}.{attr_name}"
-                return attr_name
-        return None
+        parts: list[str] = []
+        cur: Node | None = node
+        while cur is not None:
+            if cur.type == "identifier":
+                ident = self._text(cur, src)
+                if ident:
+                    parts.append(ident)
+                break
+            if cur.type == "attribute":
+                obj = cur.child_by_field_name("object")
+                attr = cur.child_by_field_name("attribute")
+                if obj and attr:
+                    parts.append(self._text(attr, src))
+                    cur = obj
+                    continue
+            break
+        if not parts:
+            return None
+        parts.reverse()
+        return ".".join(parts)
 
     def _extract_call_arg_refs(self, node: Node, src: bytes) -> list[str]:
         """Extract call descriptors that include positional identifier arguments.
@@ -747,16 +761,20 @@ class PythonParser(LanguageParser):
         return unique
 
     def _walk_call_arg_refs(self, node: Node, src: bytes, out: list[str]) -> None:
-        if node.type == "call":
-            func_node = node.child_by_field_name("function")
-            args_node = node.child_by_field_name("arguments")
-            if func_node and args_node:
-                call_name = self._resolve_call_name(func_node, src)
-                arg_idents = self._positional_arg_idents(args_node, src)
-                if call_name and arg_idents:
-                    out.append(f"{call_name}({','.join(arg_idents)})")
-        for child in node.children:
-            self._walk_call_arg_refs(child, src, out)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "call":
+                func_node = cur.child_by_field_name("function")
+                args_node = cur.child_by_field_name("arguments")
+                if func_node and args_node:
+                    call_name = self._resolve_call_name(func_node, src)
+                    arg_idents = self._positional_arg_idents(args_node, src)
+                    if call_name and arg_idents:
+                        out.append(f"{call_name}({','.join(arg_idents)})")
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _positional_arg_idents(self, args_node: Node, src: bytes) -> list[str]:
         """Return the text of positional identifier/attribute arguments."""
@@ -785,31 +803,41 @@ class PythonParser(LanguageParser):
         Broader than ``catches``: it also covers bare ``except:`` and
         ``try/finally`` blocks, which name no exception type.
         """
-        if node.type == "try_statement":
-            return True
-        return any(self._has_try(child) for child in node.children)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "try_statement":
+                return True
+            children = cur.children
+            if children:
+                stack.extend(children)
+        return False
 
     def _walk_error_flow(self, node: Node, src: bytes, raises: list[str], catches: list[str]) -> None:
-        if node.type == "raise_statement":
-            for child in node.named_children:
-                name = self._exception_type_name(child, src)
-                if name:
-                    raises.append(name)
-                break  # the first expression is the exception; ignore a `from` cause
-        elif node.type == "except_clause":
-            for child in node.children:
-                if child.type == "block":
-                    break  # body starts
-                if child.type == "as_pattern":
-                    # `except <type> as e:` — the type is the as_pattern's first child
-                    if child.named_children:
-                        self._collect_exception_types(child.named_children[0], src, catches)
-                    break
-                if child.type in ("identifier", "attribute", "tuple"):
-                    self._collect_exception_types(child, src, catches)
-                    break
-        for child in node.children:
-            self._walk_error_flow(child, src, raises, catches)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "raise_statement":
+                for child in cur.named_children:
+                    name = self._exception_type_name(child, src)
+                    if name:
+                        raises.append(name)
+                    break  # the first expression is the exception; ignore a `from` cause
+            elif cur.type == "except_clause":
+                for child in cur.children:
+                    if child.type == "block":
+                        break  # body starts
+                    if child.type == "as_pattern":
+                        # `except <type> as e:` — the type is the as_pattern's first child
+                        if child.named_children:
+                            self._collect_exception_types(child.named_children[0], src, catches)
+                        break
+                    if child.type in ("identifier", "attribute", "tuple"):
+                        self._collect_exception_types(child, src, catches)
+                        break
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _collect_exception_types(self, node: Node, src: bytes, out: list[str]) -> None:
         """Append exception type name(s) from a type node (identifier, attribute,
@@ -878,16 +906,20 @@ class PythonParser(LanguageParser):
         src: bytes,
         out: list[tuple[str, str]],
     ) -> None:
-        if node.type == "call":
-            func_node = node.child_by_field_name("function")
-            args_node = node.child_by_field_name("arguments")
-            if func_node and args_node:
-                call_name = self._resolve_call_name(func_node, src)
-                context = self._classify_py_callback_context(call_name)
-                if context:
-                    self._collect_py_callback_args(args_node, src, context, call_name, out)
-        for child in node.children:
-            self._walk_callback_refs(child, src, out)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "call":
+                func_node = cur.child_by_field_name("function")
+                args_node = cur.child_by_field_name("arguments")
+                if func_node and args_node:
+                    call_name = self._resolve_call_name(func_node, src)
+                    context = self._classify_py_callback_context(call_name)
+                    if context:
+                        self._collect_py_callback_args(args_node, src, context, call_name, out)
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _classify_py_callback_context(self, call_name: str | None) -> str | None:
         """Return the callback context for a known Python pattern, or None."""
@@ -1061,9 +1093,15 @@ class PythonParser(LanguageParser):
         return count
 
     def _count_node_types(self, node: Node, types: set[str]) -> int:
-        count = 1 if node.type in types else 0
-        for child in node.children:
-            count += self._count_node_types(child, types)
+        count = 0
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type in types:
+                count += 1
+            children = cur.children
+            if children:
+                stack.extend(children)
         return count
 
     # ------------------------------------------------------------------
@@ -1241,9 +1279,13 @@ class PythonParser(LanguageParser):
 
     @staticmethod
     def _iter_descendants(node: Node):
-        yield node
-        for child in node.children:
-            yield from PythonParser._iter_descendants(child)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            yield cur
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     # ------------------------------------------------------------------
     # Parameter extraction

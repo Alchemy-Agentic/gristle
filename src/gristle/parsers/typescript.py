@@ -662,40 +662,46 @@ class TypeScriptParser(LanguageParser):
         return results
 
     def _walk_dynamic_imports(self, node: Node, src: bytes, out: list[ParsedImport]) -> None:
-        if node.type == "call_expression":
-            func = node.child_by_field_name("function")
-            if func is not None:
-                # import('./utils')  — func.type == "import"
-                # require('./lib')  — func.type == "identifier", text == "require"
-                is_dynamic = func.type == "import" or (func.type == "identifier" and self._text(func, src) == "require")
-                if is_dynamic:
-                    args = node.child_by_field_name("arguments")
-                    if args is not None and args.named_child_count > 0:
-                        first_arg = args.named_children[0]
-                        if first_arg.type == "string":
-                            module_path = self._text(first_arg, src).strip("'\"")
-                            is_relative = module_path.startswith(".")
-                            type_names = self._type_position_import_names(node, src)
-                            destructured = None if type_names is not None else self._destructured_names(node, src)
-                            aliases: dict[str, str]
-                            if type_names is not None:
-                                names, aliases = type_names, {}
-                            else:
-                                names, aliases = destructured or (["*"], {})
-                            out.append(
-                                ParsedImport(
-                                    line=node.start_point[0] + 1,
-                                    module_path=module_path,
-                                    imported_names=names,
-                                    aliases=aliases,
-                                    is_relative=is_relative,
-                                    is_wildcard=type_names is None and destructured is None,
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "call_expression":
+                func = cur.child_by_field_name("function")
+                if func is not None:
+                    # import('./utils')  — func.type == "import"
+                    # require('./lib')  — func.type == "identifier", text == "require"
+                    is_dynamic = func.type == "import" or (
+                        func.type == "identifier" and self._text(func, src) == "require"
+                    )
+                    if is_dynamic:
+                        args = cur.child_by_field_name("arguments")
+                        if args is not None and args.named_child_count > 0:
+                            first_arg = args.named_children[0]
+                            if first_arg.type == "string":
+                                module_path = self._text(first_arg, src).strip("'\"")
+                                is_relative = module_path.startswith(".")
+                                type_names = self._type_position_import_names(cur, src)
+                                destructured = None if type_names is not None else self._destructured_names(cur, src)
+                                aliases: dict[str, str]
+                                if type_names is not None:
+                                    names, aliases = type_names, {}
+                                else:
+                                    names, aliases = destructured or (["*"], {})
+                                out.append(
+                                    ParsedImport(
+                                        line=cur.start_point[0] + 1,
+                                        module_path=module_path,
+                                        imported_names=names,
+                                        aliases=aliases,
+                                        is_relative=is_relative,
+                                        is_wildcard=type_names is None and destructured is None,
+                                    )
                                 )
-                            )
-                            return  # Don't recurse into children
+                                continue  # Don't descend into children
 
-        for child in node.children:
-            self._walk_dynamic_imports(child, src, out)
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     # Where an `import('./x')` names a type, not a module loaded at runtime.
     _TYPE_CONTEXTS = frozenset(
@@ -1400,19 +1406,23 @@ class TypeScriptParser(LanguageParser):
         src: bytes,
         out: list[tuple[str, str]],
     ) -> None:
-        if node.type == "call_expression":
-            func_node = node.child_by_field_name("function")
-            args_node = node.child_by_field_name("arguments")
-            if func_node and args_node:
-                method_name = self._get_method_name(func_node, src)
-                context = self._classify_callback_context(method_name)
-                if context:
-                    self._collect_callback_args(args_node, src, context, out)
-        # JSX attributes: <Component onClick={handler} /> -> PASSED_TO
-        if node.type == "jsx_attribute":
-            self._collect_jsx_callback(node, src, out)
-        for child in node.children:
-            self._walk_callback_refs(child, src, out)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "call_expression":
+                func_node = cur.child_by_field_name("function")
+                args_node = cur.child_by_field_name("arguments")
+                if func_node and args_node:
+                    method_name = self._get_method_name(func_node, src)
+                    context = self._classify_callback_context(method_name)
+                    if context:
+                        self._collect_callback_args(args_node, src, context, out)
+            # JSX attributes: <Component onClick={handler} /> -> PASSED_TO
+            if cur.type == "jsx_attribute":
+                self._collect_jsx_callback(cur, src, out)
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _collect_jsx_callback(
         self,
@@ -1452,18 +1462,22 @@ class TypeScriptParser(LanguageParser):
         return list(dict.fromkeys(out))  # de-dupe, order preserved
 
     def _walk_style_classes(self, node: Node, src: bytes, out: list[str]) -> None:
-        if node.type == "jsx_attribute":
-            named = node.named_children
-            if (
-                len(named) >= 2
-                and named[0].type == "property_identifier"
-                and self._text(named[0], src) in self._STYLE_ATTR_NAMES
-            ):
-                value = self._string_literal_value(named[1], src)
-                if value:
-                    out.extend(value.split())
-        for child in node.children:
-            self._walk_style_classes(child, src, out)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "jsx_attribute":
+                named = cur.named_children
+                if (
+                    len(named) >= 2
+                    and named[0].type == "property_identifier"
+                    and self._text(named[0], src) in self._STYLE_ATTR_NAMES
+                ):
+                    value = self._string_literal_value(named[1], src)
+                    if value:
+                        out.extend(value.split())
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _extract_var_refs(self, node: Node, src: bytes) -> list[str]:
         """`var(--token)` names referenced anywhere in this function's source (inline
@@ -1493,28 +1507,32 @@ class TypeScriptParser(LanguageParser):
         )
 
     def _walk_style_drift(self, node: Node, src: bytes, colors: list[str], dims: list[str], inline: list[int]) -> None:
-        if node.type == "jsx_attribute":
-            named = node.named_children
-            if named and named[0].type == "property_identifier":
-                attr = self._text(named[0], src)
-                if attr in self._STYLE_ATTR_NAMES and len(named) >= 2:
-                    value = self._string_literal_value(named[1], src)
-                    if value:
-                        for cls in value.split():
-                            self._classify_arbitrary(cls, colors, dims)
-                # Only an inline OBJECT literal (`style={{...}}`) is drift — a `style={var}`
-                # passthrough or `style={theme.card}` token ref is not.
-                elif (
-                    attr == "style"
-                    and len(named) >= 2
-                    and named[1].type == "jsx_expression"
-                    and any(ch.type == "object" for ch in named[1].named_children)
-                ):
-                    inline[0] += 1
-                    found = self._COLOR_LIT_RE.findall(self._text(named[1], src))
-                    colors.extend(c for c in found if "var(" not in c)  # var() is a token ref
-        for child in node.children:
-            self._walk_style_drift(child, src, colors, dims, inline)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "jsx_attribute":
+                named = cur.named_children
+                if named and named[0].type == "property_identifier":
+                    attr = self._text(named[0], src)
+                    if attr in self._STYLE_ATTR_NAMES and len(named) >= 2:
+                        value = self._string_literal_value(named[1], src)
+                        if value:
+                            for cls in value.split():
+                                self._classify_arbitrary(cls, colors, dims)
+                    # Only an inline OBJECT literal (`style={{...}}`) is drift — a `style={var}`
+                    # passthrough or `style={theme.card}` token ref is not.
+                    elif (
+                        attr == "style"
+                        and len(named) >= 2
+                        and named[1].type == "jsx_expression"
+                        and any(ch.type == "object" for ch in named[1].named_children)
+                    ):
+                        inline[0] += 1
+                        found = self._COLOR_LIT_RE.findall(self._text(named[1], src))
+                        colors.extend(c for c in found if "var(" not in c)  # var() is a token ref
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _classify_arbitrary(self, cls: str, colors: list[str], dims: list[str]) -> None:
         """Classify a Tailwind class: an arbitrary color (`bg-[#fff]`) -> hardcoded color; an
@@ -1574,18 +1592,22 @@ class TypeScriptParser(LanguageParser):
                     out.append((name, context))
 
     def _walk_calls(self, node: Node, src: bytes, out: list[str]) -> None:
-        if node.type == "call_expression":
-            func_node = node.child_by_field_name("function")
-            if func_node:
-                call_name = (
-                    self._this_call_name(func_node, src)
-                    or self._chained_call_name(func_node, src)
-                    or self._resolve_call_name(func_node, src)
-                )
-                if call_name:
-                    out.append(call_name)
-        for child in node.children:
-            self._walk_calls(child, src, out)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "call_expression":
+                func_node = cur.child_by_field_name("function")
+                if func_node:
+                    call_name = (
+                        self._this_call_name(func_node, src)
+                        or self._chained_call_name(func_node, src)
+                        or self._resolve_call_name(func_node, src)
+                    )
+                    if call_name:
+                        out.append(call_name)
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _this_call_name(self, func_node: Node, src: bytes) -> str | None:
         """``this.method()`` -> ``"this.method"``, so the pipeline resolves it on the
@@ -1653,31 +1675,43 @@ class TypeScriptParser(LanguageParser):
         return unique
 
     def _walk_renders(self, node: Node, src: bytes, out: list[str]) -> None:
-        if node.type in ("jsx_self_closing_element", "jsx_opening_element"):
-            tag = node.child_by_field_name("name")
-            if tag:
-                tag_text = self._text(tag, src)
-                # Only capture PascalCase custom components (`<Foo/>`, `<Foo.Bar/>`),
-                # not HTML host tags (`<div>`) or member tags on a lowercase base
-                # (`<motion.div>`), which start lowercase.
-                if tag_text and tag_text[0].isupper():
-                    out.append(tag_text)
-        for child in node.children:
-            self._walk_renders(child, src, out)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type in ("jsx_self_closing_element", "jsx_opening_element"):
+                tag = cur.child_by_field_name("name")
+                if tag:
+                    tag_text = self._text(tag, src)
+                    # Only capture PascalCase custom components (`<Foo/>`, `<Foo.Bar/>`),
+                    # not HTML host tags (`<div>`) or member tags on a lowercase base
+                    # (`<motion.div>`), which start lowercase.
+                    if tag_text and tag_text[0].isupper():
+                        out.append(tag_text)
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _resolve_call_name(self, node: Node, src: bytes) -> str | None:
-        if node.type == "identifier":
-            return self._text(node, src)
-        if node.type == "member_expression":
-            obj = node.child_by_field_name("object")
-            prop = node.child_by_field_name("property")
-            if obj and prop:
-                obj_name = self._resolve_call_name(obj, src)
-                prop_name = self._text(prop, src)
-                if obj_name:
-                    return f"{obj_name}.{prop_name}"
-                return prop_name
-        return None
+        parts: list[str] = []
+        cur: Node | None = node
+        while cur is not None:
+            if cur.type == "identifier":
+                ident = self._text(cur, src)
+                if ident:
+                    parts.append(ident)
+                break
+            if cur.type == "member_expression":
+                obj = cur.child_by_field_name("object")
+                prop = cur.child_by_field_name("property")
+                if obj and prop:
+                    parts.append(self._text(prop, src))
+                    cur = obj
+                    continue
+            break
+        if not parts:
+            return None
+        parts.reverse()
+        return ".".join(parts)
 
     # ------------------------------------------------------------------
     # Unsafe calls
@@ -1818,35 +1852,41 @@ class TypeScriptParser(LanguageParser):
     _POSTGREST_VERBS = frozenset({"select", "insert", "update", "upsert", "delete"})
 
     def _walk_call_arg_refs(self, node: Node, src: bytes, out: list[str]) -> None:
-        if node.type == "call_expression":
-            func_node = node.child_by_field_name("function")
-            args_node = node.child_by_field_name("arguments")
-            if func_node and args_node:
-                arg_idents = self._positional_arg_idents(args_node, src)
-                if arg_idents:
-                    # Prefer the synthetic select-chain name so Drizzle reads carry
-                    # a read verb; otherwise the plain callee name.
-                    call_name = self._select_from_chain_name(func_node, src) or self._resolve_call_name(func_node, src)
-                    if call_name:
-                        out.append(f"{call_name}({','.join(arg_idents)})")
-                supabase_ref = self._supabase_from_descriptor(func_node, src)
-                if supabase_ref:
-                    out.append(supabase_ref)
-                rpc_ref = self._supabase_rpc_descriptor(func_node, args_node, src)
-                if rpc_ref:
-                    out.append(rpc_ref)
-                flag_ref = self._flag_check_descriptor(func_node, args_node, src)
-                if flag_ref:
-                    out.append(flag_ref)
-                flag_eq_ref = self._flag_table_id_descriptor(func_node, args_node, src)
-                if flag_eq_ref:
-                    out.append(flag_eq_ref)
-        if node.type == "member_expression":
-            flag_member = self._flag_member_descriptor(node, src)
-            if flag_member:
-                out.append(flag_member)
-        for child in node.children:
-            self._walk_call_arg_refs(child, src, out)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "call_expression":
+                func_node = cur.child_by_field_name("function")
+                args_node = cur.child_by_field_name("arguments")
+                if func_node and args_node:
+                    arg_idents = self._positional_arg_idents(args_node, src)
+                    if arg_idents:
+                        # Prefer the synthetic select-chain name so Drizzle reads carry
+                        # a read verb; otherwise the plain callee name.
+                        call_name = self._select_from_chain_name(func_node, src) or self._resolve_call_name(
+                            func_node, src
+                        )
+                        if call_name:
+                            out.append(f"{call_name}({','.join(arg_idents)})")
+                    supabase_ref = self._supabase_from_descriptor(func_node, src)
+                    if supabase_ref:
+                        out.append(supabase_ref)
+                    rpc_ref = self._supabase_rpc_descriptor(func_node, args_node, src)
+                    if rpc_ref:
+                        out.append(rpc_ref)
+                    flag_ref = self._flag_check_descriptor(func_node, args_node, src)
+                    if flag_ref:
+                        out.append(flag_ref)
+                    flag_eq_ref = self._flag_table_id_descriptor(func_node, args_node, src)
+                    if flag_eq_ref:
+                        out.append(flag_eq_ref)
+            if cur.type == "member_expression":
+                flag_member = self._flag_member_descriptor(cur, src)
+                if flag_member:
+                    out.append(flag_member)
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _flag_member_descriptor(self, node: Node, src: bytes) -> str | None:
         """For a flag read via member access on a configured accessor symbol —
@@ -2112,16 +2152,20 @@ class TypeScriptParser(LanguageParser):
         return list(dict.fromkeys(raises)), []
 
     def _walk_throws(self, node: Node, src: bytes, raises: list[str]) -> None:
-        if node.type == "throw_statement":
-            for child in node.named_children:
-                if child.type == "new_expression":
-                    ctor = child.child_by_field_name("constructor")
-                    name = self._exception_ctor_name(ctor, src) if ctor is not None else None
-                    if name:
-                        raises.append(name)
-                break  # only the thrown expression
-        for child in node.children:
-            self._walk_throws(child, src, raises)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "throw_statement":
+                for child in cur.named_children:
+                    if child.type == "new_expression":
+                        ctor = child.child_by_field_name("constructor")
+                        name = self._exception_ctor_name(ctor, src) if ctor is not None else None
+                        if name:
+                            raises.append(name)
+                    break  # only the thrown expression
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     def _exception_ctor_name(self, node: Node, src: bytes) -> str | None:
         if node.type == "identifier":
@@ -2133,9 +2177,15 @@ class TypeScriptParser(LanguageParser):
 
     def _has_try(self, node: Node) -> bool:
         """True if the subtree contains a ``try`` statement (any error handling)."""
-        if node.type == "try_statement":
-            return True
-        return any(self._has_try(child) for child in node.children)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "try_statement":
+                return True
+            children = cur.children
+            if children:
+                stack.extend(children)
+        return False
 
     # ------------------------------------------------------------------
     # JSDoc extraction
@@ -2236,15 +2286,19 @@ class TypeScriptParser(LanguageParser):
 
     def _count_decisions(self, node: Node, types: set[str]) -> int:
         count = 0
-        if node.type in types:
-            if node.type == "binary_expression":
-                op = node.child_by_field_name("operator")
-                if op and self._text(op, node.text or b"") in ("&&", "||"):
-                    count = 1
-            else:
-                count = 1
-        for child in node.children:
-            count += self._count_decisions(child, types)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type in types:
+                if cur.type == "binary_expression":
+                    op = cur.child_by_field_name("operator")
+                    if op and self._text(op, cur.text or b"") in ("&&", "||"):
+                        count += 1
+                else:
+                    count += 1
+            children = cur.children
+            if children:
+                stack.extend(children)
         return count
 
     # ------------------------------------------------------------------
@@ -2268,15 +2322,25 @@ class TypeScriptParser(LanguageParser):
 
     @staticmethod
     def _subtree_has_jsx(node: Node) -> bool:
-        if node.type in ("jsx_element", "jsx_self_closing_element", "jsx_fragment"):
-            return True
-        return any(TypeScriptParser._subtree_has_jsx(child) for child in node.children)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type in ("jsx_element", "jsx_self_closing_element", "jsx_fragment"):
+                return True
+            children = cur.children
+            if children:
+                stack.extend(children)
+        return False
 
     @staticmethod
     def _iter_descendants(node: Node):
-        yield node
-        for child in node.children:
-            yield from TypeScriptParser._iter_descendants(child)
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            yield cur
+            children = cur.children
+            if children:
+                stack.extend(reversed(children))
 
     # ------------------------------------------------------------------
     # Entry point detection
@@ -2368,13 +2432,17 @@ class TypeScriptParser(LanguageParser):
 
     @staticmethod
     def _collect_call_names(node: Node, src: bytes, out: set[str]) -> None:
-        """Recursively collect function call names from a subtree."""
-        if node.type == "call_expression":
-            func_node = node.child_by_field_name("function")
-            if func_node and func_node.type == "identifier":
-                out.add(src[func_node.start_byte : func_node.end_byte].decode(errors="replace"))
-        for child in node.children:
-            TypeScriptParser._collect_call_names(child, src, out)
+        """Iteratively collect function call names from a subtree."""
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "call_expression":
+                func_node = cur.child_by_field_name("function")
+                if func_node and func_node.type == "identifier":
+                    out.add(src[func_node.start_byte : func_node.end_byte].decode(errors="replace"))
+            children = cur.children
+            if children:
+                stack.extend(children)
 
     # ------------------------------------------------------------------
     # Supabase edge function handler + route extraction
@@ -2586,27 +2654,34 @@ class TypeScriptParser(LanguageParser):
         named handler reference, ``serve(handleRequest)``). A bare
         identifier/member/shorthand is itself a named handler reference.
         """
-        expr = self._strip_type_wrapper(expr)
-        if expr.type in self._INLINE_HANDLER_TYPES:
-            return (expr, None)
-        if expr.type == "call_expression":
-            args = expr.child_by_field_name("arguments")
-            named = args.named_children if args else []
-            for cand in reversed(named):
-                if cand.type in self._HANDLER_FN_TYPES:
-                    return (cand, None)
-            for cand in reversed(named):
-                if cand.type == "object":
-                    val = self._object_pair_value(cand, "fetch", src)
-                    if val is not None:
-                        return self._unwrap_handler(val, src)
-            for cand in reversed(named):
-                if cand.type in ("identifier", "member_expression"):
-                    return (None, self._text(cand, src))
+        cur = expr
+        while True:
+            cur = self._strip_type_wrapper(cur)
+            if cur.type in self._INLINE_HANDLER_TYPES:
+                return (cur, None)
+            if cur.type == "call_expression":
+                args = cur.child_by_field_name("arguments")
+                named = args.named_children if args else []
+                for cand in reversed(named):
+                    if cand.type in self._HANDLER_FN_TYPES:
+                        return (cand, None)
+                unwrapped: Node | None = None
+                for cand in reversed(named):
+                    if cand.type == "object":
+                        val = self._object_pair_value(cand, "fetch", src)
+                        if val is not None:
+                            unwrapped = val
+                            break
+                if unwrapped is not None:
+                    cur = unwrapped
+                    continue
+                for cand in reversed(named):
+                    if cand.type in ("identifier", "member_expression"):
+                        return (None, self._text(cand, src))
+                return (None, None)
+            if cur.type in ("identifier", "member_expression", "shorthand_property_identifier"):
+                return (None, self._text(cur, src))
             return (None, None)
-        if expr.type in ("identifier", "member_expression", "shorthand_property_identifier"):
-            return (None, self._text(expr, src))
-        return (None, None)
 
     def _object_pair_value(self, obj: Node, key: str, src: bytes) -> Node | None:
         """The handler node for ``<key>`` in an object literal, across the three
@@ -3325,33 +3400,28 @@ class TypeScriptParser(LanguageParser):
     ) -> list[tuple[frozenset[str] | None, list[str] | None] | None]:
         """Disjunction of ``(methods, paths)`` clauses under which *node* is true. ``None``
         stands for a part that is not a path or method test."""
-        if node is None or depth > 4:
-            return [None]
-        if node.type == "parenthesized_expression":
-            return self._exemption_clauses(node.named_children[0] if node.named_children else None, src, locals_, depth)
-        if node.type == "identifier" and self._text(node, src) in locals_:
-            return self._exemption_clauses(locals_[self._text(node, src)], src, locals_, depth + 1)
-        if node.type == "binary_expression":
-            op = node.child_by_field_name("operator")
-            op_text = self._text(op, src) if op is not None else ""
-            left = node.child_by_field_name("left")
-            right = node.child_by_field_name("right")
-            if op_text == "||":
-                clauses: list[tuple[frozenset[str] | None, list[str] | None] | None] = [
-                    c
-                    for c in self._exemption_clauses(left, src, locals_, depth)
-                    + self._exemption_clauses(right, src, locals_, depth)
-                    if c is not None
-                ]
-                return clauses or [None]
-            if op_text == "&&":
-                lhs = self._exemption_clauses(left, src, locals_, depth)
-                rhs = self._exemption_clauses(right, src, locals_, depth)
+        Clause = tuple[frozenset[str] | None, list[str] | None] | None
+        work: list[tuple[str, Node | None, int]] = [("EVAL", node, depth)]
+        values: list[list[Clause]] = []
+
+        while work:
+            tag, cur, cur_depth = work.pop()
+            if tag == "OR":
+                rhs = values.pop()
+                lhs = values.pop()
+                clauses: list[Clause] = [c for c in lhs + rhs if c is not None]
+                values.append(clauses or [None])
+                continue
+            if tag == "AND":
+                rhs = values.pop()
+                lhs = values.pop()
                 if lhs == [None]:
-                    return rhs
+                    values.append(rhs)
+                    continue
                 if rhs == [None]:
-                    return lhs
-                combined: list[tuple[frozenset[str] | None, list[str] | None] | None] = []
+                    values.append(lhs)
+                    continue
+                combined: list[Clause] = []
                 for a in lhs:
                     for b in rhs:
                         if a is None or b is None:
@@ -3365,41 +3435,77 @@ class TypeScriptParser(LanguageParser):
                         if methods == frozenset() or paths == []:
                             continue  # can never be true together
                         combined.append((methods, paths))
-                return combined or [None]
-            if op_text in ("===", "=="):
-                for one, other in ((left, right), (right, left)):
-                    if one is None or other is None or other.type != "string":
+                values.append(combined or [None])
+                continue
+
+            while cur is not None and cur.type == "parenthesized_expression":
+                cur = cur.named_children[0] if cur.named_children else None
+            if cur is None or cur_depth > 4:
+                values.append([None])
+                continue
+            if cur.type == "identifier" and self._text(cur, src) in locals_:
+                work.append(("EVAL", locals_[self._text(cur, src)], cur_depth + 1))
+                continue
+            if cur.type == "binary_expression":
+                op = cur.child_by_field_name("operator")
+                op_text = self._text(op, src) if op is not None else ""
+                left = cur.child_by_field_name("left")
+                right = cur.child_by_field_name("right")
+                if op_text == "||":
+                    work.append(("OR", None, cur_depth))
+                    work.append(("EVAL", right, cur_depth))
+                    work.append(("EVAL", left, cur_depth))
+                    continue
+                if op_text == "&&":
+                    work.append(("AND", None, cur_depth))
+                    work.append(("EVAL", right, cur_depth))
+                    work.append(("EVAL", left, cur_depth))
+                    continue
+                if op_text in ("===", "=="):
+                    matched: list[Clause] | None = None
+                    for one, other in ((left, right), (right, left)):
+                        if one is None or other is None or other.type != "string":
+                            continue
+                        literal = self._text(other, src).strip("'\"`")
+                        text = self._code_text(one, src).lower()
+                        if text.endswith(".method"):
+                            matched = [(frozenset({literal.upper()}), None)]
+                            break
+                        if any(marker in text for marker in self._PATH_READS):
+                            matched = [(None, [literal])]
+                            break
+                    values.append(matched if matched is not None else [None])
+                    continue
+                values.append([None])
+                continue
+            if cur.type == "call_expression":
+                func = cur.child_by_field_name("function")
+                args = cur.child_by_field_name("arguments")
+                arg_vals = [a for a in args.named_children if a.type != "comment"] if args else []
+                if func is None or func.type != "member_expression" or not arg_vals:
+                    values.append([None])
+                    continue
+                prop = func.child_by_field_name("property")
+                obj = func.child_by_field_name("object")
+                method = self._text(prop, src) if prop is not None else ""
+                arg_text = self._code_text(arg_vals[0], src).lower()
+                if method in ("has", "includes") and obj is not None and obj.type == "identifier":
+                    listed = getattr(self, "_string_arrays", {}).get(self._text(obj, src))
+                    if listed and any(marker in arg_text for marker in self._PATH_READS):
+                        values.append([(None, list(listed))])
                         continue
-                    literal = self._text(other, src).strip("'\"`")
-                    text = self._code_text(one, src).lower()
-                    if text.endswith(".method"):
-                        return [(frozenset({literal.upper()}), None)]
-                    if any(marker in text for marker in self._PATH_READS):
-                        return [(None, [literal])]
-            return [None]
-        if node.type == "call_expression":
-            func = node.child_by_field_name("function")
-            args = node.child_by_field_name("arguments")
-            values = [a for a in args.named_children if a.type != "comment"] if args else []
-            if func is None or func.type != "member_expression" or not values:
-                return [None]
-            prop = func.child_by_field_name("property")
-            obj = func.child_by_field_name("object")
-            method = self._text(prop, src) if prop is not None else ""
-            arg_text = self._code_text(values[0], src).lower()
-            if method in ("has", "includes") and obj is not None and obj.type == "identifier":
-                listed = getattr(self, "_string_arrays", {}).get(self._text(obj, src))
-                if listed and any(marker in arg_text for marker in self._PATH_READS):
-                    return [(None, list(listed))]
-            if (
-                method == "startsWith"
-                and obj is not None
-                and values[0].type == "string"
-                and any(marker in self._code_text(obj, src).lower() for marker in self._PATH_READS)
-            ):
-                prefix = self._text(values[0], src).strip("'\"`").rstrip("/")
-                return [(None, [f"{prefix}/*" if prefix else "*"])]
-        return [None]
+                if (
+                    method == "startsWith"
+                    and obj is not None
+                    and arg_vals[0].type == "string"
+                    and any(marker in self._code_text(obj, src).lower() for marker in self._PATH_READS)
+                ):
+                    prefix = self._text(arg_vals[0], src).strip("'\"`").rstrip("/")
+                    values.append([(None, [f"{prefix}/*" if prefix else "*"])])
+                    continue
+            values.append([None])
+
+        return values[-1] if values else [None]
 
     def _detect_auth_guard(self, node: Node, src: bytes) -> bool:
         """True when the code rejects with 401 or 403 in a branch whose condition
@@ -3818,61 +3924,84 @@ class TypeScriptParser(LanguageParser):
         """Whether an argument can be a route handler (see :meth:`_is_route_registration`).
         An array is a handler list (Express ``[requireAuth, listUsers]``) when every
         element is one; an array of literals is request data."""
-        node = self._strip_type_wrapper(node)
-        if node.type == "array":
-            items = [c for c in node.named_children if c.type != "comment"]
-            return bool(items) and all(self._is_handler_value(c, src) for c in items)
-        if node.type in self._DATA_VALUE_TYPES:
-            return False
-        if node.type == "call_expression":
-            return not self._is_data_call(node, src)
-        if node.type == "ternary_expression":
-            consequence = node.child_by_field_name("consequence")
-            alternative = node.child_by_field_name("alternative")
-            return (
-                consequence is not None
-                and alternative is not None
-                and self._is_handler_value(consequence, src)
-                and self._is_handler_value(alternative, src)
-            )
-        if node.type in ("member_expression", "subscript_expression"):
-            root_obj = self._member_root(node)
-            if root_obj.type == "identifier":
-                return not self._bound_to_data(root_obj, src)
-            return not self._is_data_literal(root_obj, src)
-        if node.type == "identifier":
-            return not self._bound_to_data(node, src)
+        stack: list[Node] = [node]
+        while stack:
+            cur = self._strip_type_wrapper(stack.pop())
+            if cur.type == "array":
+                items = [c for c in cur.named_children if c.type != "comment"]
+                if not items:
+                    return False
+                stack.extend(reversed(items))
+                continue
+            if cur.type in self._DATA_VALUE_TYPES:
+                return False
+            if cur.type == "call_expression":
+                if self._is_data_call(cur, src):
+                    return False
+                continue
+            if cur.type == "ternary_expression":
+                consequence = cur.child_by_field_name("consequence")
+                alternative = cur.child_by_field_name("alternative")
+                if consequence is None or alternative is None:
+                    return False
+                stack.append(alternative)
+                stack.append(consequence)
+                continue
+            if cur.type in ("member_expression", "subscript_expression"):
+                root_obj = self._member_root(cur)
+                if root_obj.type == "identifier":
+                    if self._bound_to_data(root_obj, src):
+                        return False
+                elif self._is_data_literal(root_obj, src):
+                    return False
+                continue
+            if cur.type == "identifier":
+                if self._bound_to_data(cur, src):
+                    return False
+                continue
         return True
 
     def _flatten_handler_arrays(self, nodes: list[Node], src: bytes) -> list[Node]:
         """Replace each handler-list array among a route's callbacks with its elements."""
         flat: list[Node] = []
-        for node in nodes:
-            inner = self._strip_type_wrapper(node)
-            if inner.type == "array" and self._is_handler_value(inner, src):
-                flat.extend(self._flatten_handler_arrays([c for c in inner.named_children if c.type != "comment"], src))
+        # Each entry is (node, already_verified_handler_array_element)
+        stack: list[tuple[Node, bool]] = [(n, False) for n in reversed(nodes)]
+        while stack:
+            cur, verified = stack.pop()
+            inner = self._strip_type_wrapper(cur)
+            if inner.type == "array" and (verified or self._is_handler_value(inner, src)):
+                items = [c for c in inner.named_children if c.type != "comment"]
+                for item in reversed(items):
+                    stack.append((item, True))
             else:
-                flat.append(node)
+                flat.append(cur)
         return flat
 
     def _binding_names(self, node: Node | None, src: bytes) -> set[str]:
         """Identifiers bound by a parameter or destructuring pattern."""
+        names: set[str] = set()
         if node is None:
-            return set()
-        if node.type in ("identifier", "shorthand_property_identifier_pattern"):
-            return {self._text(node, src)}
-        if node.type in ("required_parameter", "optional_parameter"):
-            return self._binding_names(node.child_by_field_name("pattern"), src)
-        if node.type in ("assignment_pattern", "object_assignment_pattern"):
-            return self._binding_names(node.child_by_field_name("left"), src)
-        if node.type == "pair_pattern":
-            return self._binding_names(node.child_by_field_name("value"), src)
-        if node.type in ("object_pattern", "array_pattern", "rest_pattern"):
-            names: set[str] = set()
-            for child in node.named_children:
-                names.update(self._binding_names(child, src))
             return names
-        return set()
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type in ("identifier", "shorthand_property_identifier_pattern"):
+                names.add(self._text(cur, src))
+            elif cur.type in ("required_parameter", "optional_parameter"):
+                pat = cur.child_by_field_name("pattern")
+                if pat is not None:
+                    stack.append(pat)
+            elif cur.type in ("assignment_pattern", "object_assignment_pattern"):
+                left = cur.child_by_field_name("left")
+                if left is not None:
+                    stack.append(left)
+            elif cur.type == "pair_pattern":
+                val = cur.child_by_field_name("value")
+                if val is not None:
+                    stack.append(val)
+            elif cur.type in ("object_pattern", "array_pattern", "rest_pattern"):
+                stack.extend(cur.named_children)
+        return names
 
     def _bound_to_data(self, ident: Node, src: bytes) -> bool:
         """Whether a name passed as a route's last argument is bound to data, not a
@@ -3912,21 +4041,61 @@ class TypeScriptParser(LanguageParser):
         data call (``JSON.stringify``), a ternary whose branches both hold data, or an
         array that is empty or holds a data literal. An array of names or functions
         (``const guards = [auth, check]``) may be a handler list, so it does not count."""
-        if node.type == "array":
-            items = [c for c in node.named_children if c.type != "comment"]
-            return not items or any(self._is_data_literal(self._strip_type_wrapper(c), src) for c in items)
-        if node.type == "call_expression":
-            return self._is_data_call(node, src)
-        if node.type == "ternary_expression":
-            consequence = node.child_by_field_name("consequence")
-            alternative = node.child_by_field_name("alternative")
-            return (
-                consequence is not None
-                and alternative is not None
-                and self._is_data_literal(self._strip_type_wrapper(consequence), src)
-                and self._is_data_literal(self._strip_type_wrapper(alternative), src)
-            )
-        return node.type in self._DATA_VALUE_TYPES
+        # Short-circuiting iterative evaluator for mixed ANY (array) / ALL (ternary) trees.
+        frames: list[tuple[str, list[Node], int]] = []
+        cur: Node | None = node
+        result: bool | None = None
+        while True:
+            if cur is not None:
+                if cur.type == "array":
+                    items = [c for c in cur.named_children if c.type != "comment"]
+                    if not items:
+                        result = True
+                    else:
+                        frames.append(("ANY", items, 1))
+                        cur = self._strip_type_wrapper(items[0])
+                        continue
+                elif cur.type == "call_expression":
+                    result = self._is_data_call(cur, src)
+                elif cur.type == "ternary_expression":
+                    consequence = cur.child_by_field_name("consequence")
+                    alternative = cur.child_by_field_name("alternative")
+                    if consequence is None or alternative is None:
+                        result = False
+                    else:
+                        frames.append(("ALL", [consequence, alternative], 1))
+                        cur = self._strip_type_wrapper(consequence)
+                        continue
+                else:
+                    result = cur.type in self._DATA_VALUE_TYPES
+                cur = None
+
+            assert result is not None
+            if not frames:
+                return result
+            mode, items, idx = frames[-1]
+            if mode == "ANY":
+                if result:
+                    frames.pop()
+                    continue
+                if idx < len(items):
+                    frames[-1] = (mode, items, idx + 1)
+                    cur = self._strip_type_wrapper(items[idx])
+                    result = None
+                else:
+                    frames.pop()
+                    result = False
+            else:
+                if not result:
+                    frames.pop()
+                    continue
+                if idx < len(items):
+                    frames[-1] = (mode, items, idx + 1)
+                    cur = self._strip_type_wrapper(items[idx])
+                    result = None
+                else:
+                    frames.pop()
+                    result = True
 
     def _collect_data_bindings(self, root: Node, src: bytes) -> tuple[set[str], set[str]]:
         """``(names bound to data, names bound to anything else)`` across the file, for
@@ -4219,22 +4388,25 @@ class TypeScriptParser(LanguageParser):
         parent_describe: str | None,
         out: list[ParsedTestCase],
     ) -> None:
-        """Recursively walk the AST extracting test blocks."""
-        for child in node.children:
+        """Iteratively walk the AST extracting test blocks."""
+        stack: list[tuple[Node, str | None]] = [(c, parent_describe) for c in reversed(node.children)]
+        while stack:
+            child, cur_describe = stack.pop()
             if child.type == "expression_statement":
                 # The call_expression is a child of the expression_statement
                 expr = child.children[0] if child.children else None
                 if expr and expr.type == "call_expression":
-                    tc = self._try_parse_test_block(expr, src, file_path, parent_describe)
+                    tc = self._try_parse_test_block(expr, src, file_path, cur_describe)
                     if tc:
                         out.append(tc)
-                        # If it's a describe block, recurse into its body
+                        # If it's a describe block, descend into its body
                         if tc.block_type == "describe":
                             body = self._get_test_block_body(expr)
                             if body:
-                                self._walk_test_blocks(body, src, file_path, tc.name, out)
+                                for body_child in reversed(body.children):
+                                    stack.append((body_child, tc.name))
                         continue
-            # Recurse into statement blocks, arrow function bodies, etc.
+            # Descend into statement blocks, arrow function bodies, etc.
             if child.type in (
                 "statement_block",
                 "program",
@@ -4242,7 +4414,8 @@ class TypeScriptParser(LanguageParser):
                 "lexical_declaration",
                 "variable_declarator",
             ):
-                self._walk_test_blocks(child, src, file_path, parent_describe, out)
+                for grand in reversed(child.children):
+                    stack.append((grand, cur_describe))
 
     def _try_parse_test_block(
         self, node: Node, src: bytes, file_path: str, parent_describe: str | None
@@ -4373,36 +4546,37 @@ class TypeScriptParser(LanguageParser):
 
     def _unwrap_env_type_name(self, node: Node | None, src: bytes) -> str | None:
         """Extract the underlying type name from a TS type annotation/expression, if concrete."""
-        if node is None:
-            return None
         cur = node
-        if cur.type == "type_annotation":
-            named = cur.named_children
-            if not named:
-                return None
-            cur = named[0]
-        while cur.type == "parenthesized_type" and cur.named_children:
-            cur = cur.named_children[0]
-        if cur.type in ("type_identifier", "nested_type_identifier", "identifier"):
-            name = self._text(cur, src).strip()
-            base = name.rsplit(".", 1)[-1]
-            if base in _NON_ENV_PARAM_TYPES or base in ("any", "unknown", "object", "Record"):
-                return None
-            return name
-        if cur.type == "generic_type":
-            name_node = cur.child_by_field_name("name")
-            if name_node is None:
-                return None
-            gname = self._text(name_node, src).strip()
-            gbase = gname.rsplit(".", 1)[-1]
-            if gbase in _ENV_TYPE_WRAPPERS:
-                targs = cur.child_by_field_name("type_arguments")
-                if targs is not None and targs.named_children:
-                    return self._unwrap_env_type_name(targs.named_children[0], src)
-                return None
-            if gbase in _NON_ENV_PARAM_TYPES or gbase in ("any", "unknown", "object", "Record"):
-                return None
-            return gname
+        while cur is not None:
+            if cur.type == "type_annotation":
+                named = cur.named_children
+                if not named:
+                    return None
+                cur = named[0]
+            while cur.type == "parenthesized_type" and cur.named_children:
+                cur = cur.named_children[0]
+            if cur.type in ("type_identifier", "nested_type_identifier", "identifier"):
+                name = self._text(cur, src).strip()
+                base = name.rsplit(".", 1)[-1]
+                if base in _NON_ENV_PARAM_TYPES or base in ("any", "unknown", "object", "Record"):
+                    return None
+                return name
+            if cur.type == "generic_type":
+                name_node = cur.child_by_field_name("name")
+                if name_node is None:
+                    return None
+                gname = self._text(name_node, src).strip()
+                gbase = gname.rsplit(".", 1)[-1]
+                if gbase in _ENV_TYPE_WRAPPERS:
+                    targs = cur.child_by_field_name("type_arguments")
+                    if targs is not None and targs.named_children:
+                        cur = targs.named_children[0]
+                        continue
+                    return None
+                if gbase in _NON_ENV_PARAM_TYPES or gbase in ("any", "unknown", "object", "Record"):
+                    return None
+                return gname
+            return None
         return None
 
     def _is_non_env_type(self, type_node: Node | None, src: bytes) -> bool:
@@ -4480,24 +4654,31 @@ class TypeScriptParser(LanguageParser):
         env_shadowed: bool,
     ) -> bool:
         """True when *node* evaluates to a Cloudflare Worker ``env`` bindings object."""
-        if node is None:
-            return False
-        node = self._strip_type_wrapper(node)
-        if node.type == "identifier":
-            name = self._text(node, src)
-            return (name == "env" and not env_shadowed) or (name in env_aliases)
-        if node.type == "member_expression":
-            prop = node.child_by_field_name("property")
-            if prop is None or self._text(prop, src) != "env":
-                return False
-            owner = node.child_by_field_name("object")
-            if owner is None:
-                return False
-            if self._is_non_worker_env_owner(owner, src):
-                return False
-            # Do not treat `c.env.env` (a binding literally named `env`) as another env root.
-            return not self._is_env_root_expr(owner, src, env_aliases, env_shadowed)
-        return False
+        cur = node
+        hops = 0
+        base = False
+        while cur is not None:
+            cur = self._strip_type_wrapper(cur)
+            if cur.type == "identifier":
+                name = self._text(cur, src)
+                base = (name == "env" and not env_shadowed) or (name in env_aliases)
+                break
+            if cur.type == "member_expression":
+                prop = cur.child_by_field_name("property")
+                if prop is None or self._text(prop, src) != "env":
+                    base = False
+                    break
+                owner = cur.child_by_field_name("object")
+                if owner is None or self._is_non_worker_env_owner(owner, src):
+                    base = False
+                    break
+                # Do not treat `c.env.env` (a binding literally named `env`) as another env root.
+                hops += 1
+                cur = owner
+                continue
+            base = False
+            break
+        return (not base) if (hops % 2 == 1) else base
 
     def _is_direct_callee(self, node: Node) -> bool:
         """True when *node* is directly called as a function (``env.toString()`` / ``env.get('k')``).
@@ -4642,106 +4823,117 @@ class TypeScriptParser(LanguageParser):
         out: set[str],
         skip_spans: list[tuple[int, int]] | None,
     ) -> None:
-        if node.type in _TYPE_SUBTREE_NODES:
-            return
-        if self._span_covered(node, skip_spans):
-            return
+        stack: list[tuple[str, Node, list[object], Node | None, bool]] = [("VISIT", node, scope, None, False)]
+        while stack:
+            tag, cur, cur_scope, extra, snap_shadowed = stack.pop()
+            aliases: set[str] = cur_scope[0]  # type: ignore[assignment]
+            shadowed: bool = cur_scope[1]  # type: ignore[assignment]
 
-        aliases: set[str] = scope[0]  # type: ignore[assignment]
-        shadowed: bool = scope[1]  # type: ignore[assignment]
+            if tag == "POST_VAR_DECL":
+                value_node = extra
+                if value_node is not None:
+                    if cur.type == "object_pattern" and self._is_env_root_expr(value_node, src, aliases, snap_shadowed):
+                        out.update(self._extract_destructured_prop_names(cur, src))
+                    elif cur.type == "identifier":
+                        vname = self._text(cur, src)
+                        if self._is_env_root_expr(value_node, src, aliases, snap_shadowed):
+                            if vname == "env":
+                                cur_scope[1] = False
+                            else:
+                                aliases.add(vname)
+                        elif vname == "env" and self._is_non_env_initializer(value_node, src, aliases, snap_shadowed):
+                            cur_scope[1] = True
+                        elif vname in aliases:
+                            aliases.discard(vname)
+                continue
 
-        if node.type in _FUNC_SCOPE_NODES:
-            child_aliases, child_shadowed = self._apply_func_params_to_env_scope(node, src, aliases, shadowed, out)
-            body = node.child_by_field_name("body")
-            if body is not None:
-                self._walk_binding_uses(body, src, [child_aliases, child_shadowed], out, skip_spans)
-            return
+            if tag == "POST_ASSIGN_DESTRUCT":
+                right = extra
+                if right is not None and self._is_env_root_expr(right, src, aliases, snap_shadowed):
+                    out.update(self._extract_destructured_prop_names(cur, src))
+                continue
 
-        if node.type == "statement_block":
-            block_scope: list[object] = [set(aliases), shadowed]
-            for child in node.children:
-                self._walk_binding_uses(child, src, block_scope, out, skip_spans)
-            return
+            if cur.type in _TYPE_SUBTREE_NODES:
+                continue
+            if self._span_covered(cur, skip_spans):
+                continue
 
-        if node.type == "variable_declarator":
-            name_node = node.child_by_field_name("name")
-            value_node = node.child_by_field_name("value")
-            if value_node is not None:
-                self._walk_binding_uses(value_node, src, scope, out, skip_spans)
-            if name_node is not None and value_node is not None:
-                if name_node.type == "object_pattern" and self._is_env_root_expr(value_node, src, aliases, shadowed):
-                    out.update(self._extract_destructured_prop_names(name_node, src))
-                elif name_node.type == "identifier":
-                    vname = self._text(name_node, src)
-                    if self._is_env_root_expr(value_node, src, aliases, shadowed):
-                        if vname == "env":
-                            scope[1] = False
-                        else:
-                            aliases.add(vname)
-                    elif vname == "env" and self._is_non_env_initializer(value_node, src, aliases, shadowed):
-                        scope[1] = True
-                    elif vname in aliases:
-                        aliases.discard(vname)
-            return
+            if cur.type in _FUNC_SCOPE_NODES:
+                child_aliases, child_shadowed = self._apply_func_params_to_env_scope(cur, src, aliases, shadowed, out)
+                body = cur.child_by_field_name("body")
+                if body is not None:
+                    stack.append(("VISIT", body, [child_aliases, child_shadowed], None, False))
+                continue
 
-        if node.type == "assignment_expression":
-            left = node.child_by_field_name("left")
-            right = node.child_by_field_name("right")
-            if right is not None:
-                self._walk_binding_uses(right, src, scope, out, skip_spans)
+            if cur.type == "statement_block":
+                block_scope: list[object] = [set(aliases), shadowed]
+                for child in reversed(cur.children):
+                    stack.append(("VISIT", child, block_scope, None, False))
+                continue
+
+            if cur.type == "variable_declarator":
+                name_node = cur.child_by_field_name("name")
+                value_node = cur.child_by_field_name("value")
+                if name_node is not None and value_node is not None:
+                    stack.append(("POST_VAR_DECL", name_node, cur_scope, value_node, shadowed))
+                if value_node is not None:
+                    stack.append(("VISIT", value_node, cur_scope, None, False))
+                continue
+
+            if cur.type == "assignment_expression":
+                left = cur.child_by_field_name("left")
+                right = cur.child_by_field_name("right")
+                if left is not None and left.type != "object_pattern":
+                    stack.append(("VISIT", left, cur_scope, None, False))
+                if right is not None and left is not None and left.type == "object_pattern":
+                    stack.append(("POST_ASSIGN_DESTRUCT", left, cur_scope, right, shadowed))
+                if right is not None:
+                    stack.append(("VISIT", right, cur_scope, None, False))
+                continue
+
+            if cur.type == "member_expression":
+                obj = cur.child_by_field_name("object")
+                prop = cur.child_by_field_name("property")
                 if (
-                    left is not None
-                    and left.type == "object_pattern"
-                    and self._is_env_root_expr(right, src, aliases, shadowed)
+                    obj is not None
+                    and prop is not None
+                    and self._is_env_root_expr(obj, src, aliases, shadowed)
+                    and not self._is_direct_callee(cur)
                 ):
-                    out.update(self._extract_destructured_prop_names(left, src))
-            if left is not None and left.type != "object_pattern":
-                self._walk_binding_uses(left, src, scope, out, skip_spans)
-            return
+                    pname = self._text(prop, src).strip()
+                    if self._is_valid_binding_name(pname):
+                        out.add(pname)
+                # Still walk object for nested expressions (e.g. getCtx(c.env.A).env.B).
+                if obj is not None:
+                    stack.append(("VISIT", obj, cur_scope, None, False))
+                continue
 
-        if node.type == "member_expression":
-            obj = node.child_by_field_name("object")
-            prop = node.child_by_field_name("property")
-            if (
-                obj is not None
-                and prop is not None
-                and self._is_env_root_expr(obj, src, aliases, shadowed)
-                and not self._is_direct_callee(node)
-            ):
-                pname = self._text(prop, src).strip()
-                if self._is_valid_binding_name(pname):
-                    out.add(pname)
-            # Still walk object for nested expressions (e.g. getCtx(c.env.A).env.B).
-            if obj is not None:
-                self._walk_binding_uses(obj, src, scope, out, skip_spans)
-            return
-
-        if node.type == "subscript_expression":
-            obj = node.child_by_field_name("object")
-            index = node.child_by_field_name("index")
-            if (
-                obj is not None
-                and index is not None
-                and self._is_env_root_expr(obj, src, aliases, shadowed)
-                and not self._is_direct_callee(node)
-            ):
-                key: str | None = None
-                if index.type == "string":
-                    key = self._string_value(index, src)
-                elif index.type == "template_string" and not any(
-                    c.type == "template_substitution" for c in index.children
+            if cur.type == "subscript_expression":
+                obj = cur.child_by_field_name("object")
+                index = cur.child_by_field_name("index")
+                if (
+                    obj is not None
+                    and index is not None
+                    and self._is_env_root_expr(obj, src, aliases, shadowed)
+                    and not self._is_direct_callee(cur)
                 ):
-                    key = self._text(index, src).strip("`")
-                if key and self._is_valid_binding_name(key.strip()):
-                    out.add(key.strip())
-            if obj is not None:
-                self._walk_binding_uses(obj, src, scope, out, skip_spans)
-            if index is not None:
-                self._walk_binding_uses(index, src, scope, out, skip_spans)
-            return
+                    key: str | None = None
+                    if index.type == "string":
+                        key = self._string_value(index, src)
+                    elif index.type == "template_string" and not any(
+                        c.type == "template_substitution" for c in index.children
+                    ):
+                        key = self._text(index, src).strip("`")
+                    if key and self._is_valid_binding_name(key.strip()):
+                        out.add(key.strip())
+                if index is not None:
+                    stack.append(("VISIT", index, cur_scope, None, False))
+                if obj is not None:
+                    stack.append(("VISIT", obj, cur_scope, None, False))
+                continue
 
-        for child in node.children:
-            self._walk_binding_uses(child, src, scope, out, skip_spans)
+            for child in reversed(cur.children):
+                stack.append(("VISIT", child, cur_scope, None, False))
 
     @staticmethod
     def _normalize_type_text(text: str) -> str:
@@ -4787,27 +4979,29 @@ class TypeScriptParser(LanguageParser):
         """Extract ``(base_type_names, inline_fields)`` from a type expression (including intersections)."""
         if node is None:
             return [], []
-        cur = node
-        if cur.type == "type_annotation":
-            named = cur.named_children
-            if not named:
-                return [], []
-            cur = named[0]
-        while cur.type == "parenthesized_type" and cur.named_children:
-            cur = cur.named_children[0]
+        bases: list[str] = []
+        fields: list[ParsedEnvField] = []
+        stack: list[Node] = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.type == "type_annotation":
+                named = cur.named_children
+                if not named:
+                    continue
+                cur = named[0]
+            while cur.type == "parenthesized_type" and cur.named_children:
+                cur = cur.named_children[0]
 
-        if cur.type == "object_type":
-            return [], self._extract_env_fields_from_body(cur, src, file_path)
-        if cur.type == "intersection_type":
-            bases: list[str] = []
-            fields: list[ParsedEnvField] = []
-            for part in cur.named_children:
-                b, f = self._collect_env_type_shape(part, src, file_path)
-                bases.extend(b)
-                fields.extend(f)
-            return bases, fields
-        tname = self._unwrap_env_type_name(cur, src)
-        return ([tname], []) if tname else ([], [])
+            if cur.type == "object_type":
+                fields.extend(self._extract_env_fields_from_body(cur, src, file_path))
+                continue
+            if cur.type == "intersection_type":
+                stack.extend(reversed(cur.named_children))
+                continue
+            tname = self._unwrap_env_type_name(cur, src)
+            if tname:
+                bases.append(tname)
+        return bases, fields
 
     def _extract_bindings_prop_node(self, body: Node | None, src: bytes) -> Node | None:
         """If *body* is a Hono-style env shape containing ``Bindings: ...``, return the ``Bindings`` type node."""
@@ -4932,32 +5126,34 @@ class TypeScriptParser(LanguageParser):
                         )
                     )
 
-        def walk_declarations(container: Node, namespace: str, is_ambient: bool) -> None:
-            for child in container.named_children:
-                if child.type == "interface_declaration":
-                    record_interface(child, namespace, is_ambient)
-                elif child.type == "type_alias_declaration":
-                    record_type_alias(child, is_ambient)
-                elif child.type == "export_statement":
-                    decl = child.child_by_field_name("declaration")
-                    if decl is not None:
-                        if decl.type == "interface_declaration":
-                            record_interface(decl, namespace, is_ambient)
-                        elif decl.type == "type_alias_declaration":
-                            record_type_alias(decl, is_ambient)
-                elif child.type == "ambient_declaration":
-                    walk_declarations(child, namespace, True)
-                elif child.type in ("internal_module", "module"):
-                    ns_node = child.child_by_field_name("name")
-                    ns_name = self._text(ns_node, src).strip().strip("'\"") if ns_node else ""
-                    next_ns = f"{namespace}.{ns_name}" if namespace and ns_name else (ns_name or namespace)
-                    body = child.child_by_field_name("body")
-                    if body is not None:
-                        walk_declarations(body, next_ns, True)
-                elif child.type == "statement_block" and is_ambient:
-                    walk_declarations(child, namespace, True)
-
-        walk_declarations(root, "", False)
+        decl_stack: list[tuple[Node, str, bool]] = [(c, "", False) for c in reversed(root.named_children)]
+        while decl_stack:
+            child, namespace, is_ambient = decl_stack.pop()
+            if child.type == "interface_declaration":
+                record_interface(child, namespace, is_ambient)
+            elif child.type == "type_alias_declaration":
+                record_type_alias(child, is_ambient)
+            elif child.type == "export_statement":
+                decl = child.child_by_field_name("declaration")
+                if decl is not None:
+                    if decl.type == "interface_declaration":
+                        record_interface(decl, namespace, is_ambient)
+                    elif decl.type == "type_alias_declaration":
+                        record_type_alias(decl, is_ambient)
+            elif child.type == "ambient_declaration":
+                for sub in reversed(child.named_children):
+                    decl_stack.append((sub, namespace, True))
+            elif child.type in ("internal_module", "module"):
+                ns_node = child.child_by_field_name("name")
+                ns_name = self._text(ns_node, src).strip().strip("'\"") if ns_node else ""
+                next_ns = f"{namespace}.{ns_name}" if namespace and ns_name else (ns_name or namespace)
+                body = child.child_by_field_name("body")
+                if body is not None:
+                    for sub in reversed(body.named_children):
+                        decl_stack.append((sub, next_ns, True))
+            elif child.type == "statement_block" and is_ambient:
+                for sub in reversed(child.named_children):
+                    decl_stack.append((sub, namespace, True))
 
         def inspect_generic_first_arg(targs: Node | None, is_hono: bool, line: int) -> None:
             if targs is None or not targs.named_children:

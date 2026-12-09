@@ -45,6 +45,9 @@ class IngestionResult:
     repo_path: str
     files_processed: int = 0
     files_skipped: int = 0
+    # Source or doc files that failed to read, parse, or build graph nodes (path + reason)
+    files_unparsed: int = 0
+    unparsed_files: list[dict[str, str]] = field(default_factory=list)
     # Source files left out of the graph because they exceed max_file_size_bytes
     files_too_large: list[str] = field(default_factory=list)
     docs_processed: int = 0
@@ -581,8 +584,9 @@ class IngestionPipeline:
 
         total_timer.__exit__(None, None, None)
         logger.info(
-            "Ingestion complete: %d files, %d docs, %d nodes, %d relationships in %.1fs",
+            "Ingestion complete: %d files (%d unparsed), %d docs, %d nodes, %d relationships in %.1fs",
             result.files_processed,
+            result.files_unparsed,
             result.docs_processed,
             result.nodes_created,
             result.relationships_created,
@@ -592,6 +596,7 @@ class IngestionPipeline:
                 "duration_ms": total_timer.ms,
                 "repo_id": self.graph.repo_id,
                 "files": result.files_processed,
+                "files_unparsed": result.files_unparsed,
                 "nodes": result.nodes_created,
                 "rels": result.relationships_created,
             },
@@ -641,11 +646,30 @@ class IngestionPipeline:
             content = read_text_file(abs_path)
         except OSError as e:
             logger.warning("Cannot read %s for update: %s", relative_path, e)
+            self._record_unparsed(
+                result,
+                relative_path,
+                f"{type(e).__name__}: {e}",
+                error_message=f"Read error {relative_path}: {e}",
+            )
             self._refresh_router_mounts()
             return result
 
-        parsed = self.registry.parse_file(relative_path, content)
+        try:
+            parsed = self.registry.parse_file(relative_path, content)
+        except Exception as e:
+            logger.warning("Parse error %s during update: %s", relative_path, e)
+            self._record_unparsed(
+                result,
+                relative_path,
+                f"{type(e).__name__}: {e}",
+                error_message=f"Parse error {relative_path}: {e}",
+            )
+            self._refresh_router_mounts()
+            return result
+
         if parsed is None:
+            result.files_skipped += 1
             self._refresh_router_mounts()
             return result
 
@@ -662,7 +686,18 @@ class IngestionPipeline:
                 logger.warning("Worker main handler extraction failed for %s: %s", parsed.path, e)
 
         # 3. Rebuild file nodes (populates maps for this file)
-        self._build_file_graph(parsed, result)
+        try:
+            self._build_file_graph(parsed, result)
+        except Exception as e:
+            logger.warning("Graph build error %s during update: %s", relative_path, e)
+            self._record_unparsed(
+                result,
+                relative_path,
+                f"{type(e).__name__}: {e}",
+                error_message=f"Build error {relative_path}: {e}",
+            )
+            self._refresh_router_mounts()
+            return result
         self._parsed_files_by_path[parsed.path] = parsed
 
         # 4. Re-resolve cross-file edges for this file
@@ -940,6 +975,22 @@ class IngestionPipeline:
     # Internal: parse + build
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _record_unparsed(
+        result: IngestionResult,
+        path: str,
+        reason: str,
+        *,
+        error_message: str,
+        count_skipped: bool = True,
+    ) -> None:
+        """Record a file that failed to read, parse, or build without aborting the ingest."""
+        result.files_unparsed += 1
+        result.unparsed_files.append({"path": path, "reason": reason})
+        result.errors.append(error_message)
+        if count_skipped:
+            result.files_skipped += 1
+
     def _parse_and_build(
         self,
         wf: WalkedFile,
@@ -950,16 +1001,25 @@ class IngestionPipeline:
         try:
             content = read_text_file(wf.absolute_path)
         except OSError as e:
-            result.errors.append(f"Read error {wf.relative_path}: {e}")
-            result.files_skipped += 1
+            logger.warning("Read error %s: %s", wf.relative_path, e)
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                f"{type(e).__name__}: {e}",
+                error_message=f"Read error {wf.relative_path}: {e}",
+            )
             return None
 
         try:
             parsed = self.registry.parse_file(wf.relative_path, content)
         except Exception as e:
             logger.warning("Parse error %s: %s", wf.relative_path, e)
-            result.errors.append(f"Parse error {wf.relative_path}: {e}")
-            result.files_skipped += 1
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                f"{type(e).__name__}: {e}",
+                error_message=f"Parse error {wf.relative_path}: {e}",
+            )
             return None
 
         if parsed is None:
@@ -974,7 +1034,17 @@ class IngestionPipeline:
             except Exception as e:
                 logger.warning("Worker main handler extraction failed for %s: %s", wf.relative_path, e)
 
-        self._build_file_graph(parsed, result)
+        try:
+            self._build_file_graph(parsed, result)
+        except Exception as e:
+            logger.warning("Graph build error %s: %s", wf.relative_path, e)
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                f"{type(e).__name__}: {e}",
+                error_message=f"Build error {wf.relative_path}: {e}",
+            )
+            return None
         result.files_processed += 1
         if parsed.is_test_file:
             result.test_files_found += 1
@@ -2848,23 +2918,23 @@ class IngestionPipeline:
     def _resolve_inherited_method(
         self, class_id: str, method_name: str, _visited: set[str] | None = None
     ) -> str | None:
-        """Walk the inheritance chain to find a method defined in a base class."""
-        if _visited is None:
-            _visited = set()
-        if class_id in _visited:
+        """Walk the inheritance chain iteratively to find a method defined in a base class."""
+        visited: set[str] = set() if _visited is None else _visited
+        if class_id in visited:
             return None  # prevent cycles
-        _visited.add(class_id)
+        visited.add(class_id)
 
-        bases = self._class_bases.get(class_id, [])
-        for base_id in bases:
+        stack: list[str] = list(reversed(self._class_bases.get(class_id, [])))
+        while stack:
+            base_id = stack.pop()
             # Check if the base class directly defines this method
             base_methods = self._class_methods.get(base_id, {})
             if method_name in base_methods:
                 return base_methods[method_name]
-            # Recurse into base's bases
-            result = self._resolve_inherited_method(base_id, method_name, _visited)
-            if result:
-                return result
+            if base_id in visited:
+                continue
+            visited.add(base_id)
+            stack.extend(reversed(self._class_bases.get(base_id, [])))
         return None
 
     def _get_imported_entities(self, context_file: ParsedFile) -> dict[str, str]:
@@ -3982,14 +4052,27 @@ class IngestionPipeline:
         try:
             content = read_text_file(wf.absolute_path)
         except OSError as e:
-            result.errors.append(f"Read error {wf.relative_path}: {e}")
+            logger.warning("Doc read error %s: %s", wf.relative_path, e)
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                f"{type(e).__name__}: {e}",
+                error_message=f"Read error {wf.relative_path}: {e}",
+                count_skipped=False,
+            )
             return
 
         try:
             doc = self._md_parser.parse(wf.relative_path, content)
         except Exception as e:
             logger.warning("Doc parse error %s: %s", wf.relative_path, e)
-            result.errors.append(f"Doc parse error {wf.relative_path}: {e}")
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                f"{type(e).__name__}: {e}",
+                error_message=f"Doc parse error {wf.relative_path}: {e}",
+                count_skipped=False,
+            )
             return
 
         doc_id = f"doc::{doc.path}"

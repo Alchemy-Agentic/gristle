@@ -78,6 +78,8 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         f"  {result.routes_found} routes, {result.components_found} components, "
         f"{result.test_cases_found} tests, {result.dependencies_found} dependencies"
     )
+    if result.files_unparsed:
+        print(f"  {result.files_unparsed} file(s) unparsed", file=sys.stderr)
     if result.errors:
         print(f"  {len(result.errors)} non-fatal errors (first: {result.errors[0]})", file=sys.stderr)
     print(f"\nNext: gristle overview --repo-id {rid}")
