@@ -139,15 +139,15 @@ def parse_supabase_db_functions(file_path: str, content: str) -> list[ParsedDBFu
 def _first_object_type(node: Node) -> Node | None:
     """The first ``object_type`` in a (possibly left-nested) union, or the node
     itself if it already is one. A leading-pipe union (``| {A} | {B}``) nests, so
-    the first branch is reached by recursing into the nested union *before* taking
+    the first branch is reached by descending into the nested union *before* taking
     a sibling — a shallow scan would return the second branch."""
-    if node.type == "object_type":
-        return node
-    if node.type == "union_type":
-        for child in node.named_children:
-            found = _first_object_type(child)
-            if found is not None:
-                return found
+    stack: list[Node] = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.type == "object_type":
+            return cur
+        if cur.type == "union_type":
+            stack.extend(reversed(cur.named_children))
     return None
 
 

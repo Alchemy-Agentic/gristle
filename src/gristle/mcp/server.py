@@ -187,6 +187,14 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
     all supported files, extract functions, classes, imports, and call
     relationships, and store them in a queryable graph database.
 
+    The returned ``status`` is:
+    - ``"success"`` when every attempted file parsed and built cleanly;
+    - ``"partial"`` when one or more files failed to read, parse, or build
+      (listed in ``unparsed_files`` with ``files_unparsed``) while other source
+      files succeeded (or only doc files failed); ``"error"`` is not set;
+    - ``"failed"`` when source files were attempted and ``files_processed == 0``;
+      also sets ``"error"`` with a cleaned summary message.
+
     Args:
         repo_path: Absolute path to the repository root directory.
         repo_id: Optional short identifier for this repo. Defaults to a
@@ -232,11 +240,15 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
         },
     )
 
-    return {
-        "status": "success",
+    from gristle.ingestion.pipeline import compute_ingest_status
+
+    status = compute_ingest_status(result)
+    payload: dict[str, Any] = {
+        "status": status,
         "repo_id": rid,
         "files_processed": result.files_processed,
         "files_skipped": result.files_skipped,
+        **_unparsed_report(result.files_unparsed, result.unparsed_files),
         **_too_large_report(result.files_too_large),
         "docs_processed": result.docs_processed,
         "nodes_created": result.nodes_created,
@@ -256,6 +268,9 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
         "duration_ms": duration_ms,
         "errors": result.errors[:10] if result.errors else [],
     }
+    if status == "failed":
+        payload["error"] = f"no files could be parsed ({result.files_unparsed} unparsed)"
+    return payload
 
 
 def _ambiguity(engine: QueryEngine, name: str, shown: str | None = None, cap: int = 10) -> dict[str, Any]:
@@ -275,6 +290,16 @@ def _ambiguity(engine: QueryEngine, name: str, shown: str | None = None, cap: in
     }
     if len(matches) > cap:
         report["ambiguous_matches_omitted"] = len(matches) - cap
+    return report
+
+
+def _unparsed_report(count: int, entries: list[dict[str, Any]], cap: int = 20) -> dict[str, Any]:
+    """Report files that failed to read, parse, or build during ingest (count, path, and reason)."""
+    report: dict[str, Any] = {"files_unparsed": count}
+    if entries:
+        report["unparsed_files"] = entries[:cap]
+        if len(entries) > cap:
+            report["unparsed_files_omitted"] = len(entries) - cap
     return report
 
 
@@ -356,6 +381,14 @@ async def gristle_ingest_github(
     full ingestion, and keeps the clone so source-loading tools (explore,
     impact) work afterward. The code graph persists in FalkorDB; call
     gristle_drop to remove both the graph and the stored clone.
+
+    The returned ``status`` is:
+    - ``"success"`` when every attempted file parsed and built cleanly;
+    - ``"partial"`` when one or more files failed to read, parse, or build
+      (listed in ``unparsed_files`` with ``files_unparsed``) while other source
+      files succeeded (or only doc files failed); ``"error"`` is not set;
+    - ``"failed"`` when source files were attempted and ``files_processed == 0``;
+      also sets ``"error"`` with a cleaned summary message.
 
     Args:
         repo_url: GitHub repository — either "owner/repo" or a full URL
@@ -443,13 +476,17 @@ async def gristle_ingest_github(
             },
         )
 
-        return {
-            "status": "success",
+        from gristle.ingestion.pipeline import compute_ingest_status
+
+        status = compute_ingest_status(result)
+        payload: dict[str, Any] = {
+            "status": status,
             "repo_id": rid,
             "graph_name": graph.graph_name,
             "schema_version": GRAPH_SCHEMA_VERSION,
             "files_processed": result.files_processed,
             "files_skipped": result.files_skipped,
+            **_unparsed_report(result.files_unparsed, result.unparsed_files),
             **_too_large_report(result.files_too_large),
             "docs_processed": result.docs_processed,
             "nodes_created": result.nodes_created,
@@ -466,6 +503,9 @@ async def gristle_ingest_github(
             "duration_ms": clone_ms + ingest_ms,
             "errors": result.errors[:10] if result.errors else [],
         }
+        if status == "failed":
+            payload["error"] = f"no files could be parsed ({result.files_unparsed} unparsed)"
+        return payload
     except Exception as e:
         # A git error can quote the clone URL; never let the token reach a log line
         # or the caller. The traceback is logged only when there is no token to leak.

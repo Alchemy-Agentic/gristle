@@ -201,6 +201,11 @@ Gristle exposes 48 tools and 2 resources via MCP. See the [Integration Guide](do
 
 Key tools: `gristle_ingest`, `gristle_explore`, `gristle_impact`, `gristle_impact_score`, `gristle_change_impact`, `gristle_changeset_impact`, `gristle_trace`, `gristle_subgraph`, `gristle_search`, `gristle_conventions`, `gristle_tests`, `gristle_routes`, `gristle_models`, `gristle_db_functions`, `gristle_config`, `gristle_dead_exports`, `gristle_cycles`, `gristle_data_contract`, `gristle_type_usage`, `gristle_security`, `gristle_unauthenticated_routes`, `gristle_dependency_health`, `gristle_platforms`, `gristle_worker_configs`, `gristle_bindings`, `gristle_binding_usage`, `gristle_worker_entry_points`, `gristle_worker_secrets`, `gristle_durable_objects`, `gristle_d1_queries`, `gristle_d1_tables`. `gristle_subgraph` returns a `{nodes, edges, meta}` subgraph for the `call_hierarchy`, `blast_radius`, `request_trace`, and `component_tree` views — the same data `gristle viz` renders to HTML.
 
+Ingest status (`gristle_ingest`, `gristle_ingest_github`, and `gristle ingest`):
+- `success`: all attempted files parsed and built cleanly (`files_unparsed == 0`).
+- `partial`: one or more files failed to read, parse, or build (reported in `files_unparsed` and `unparsed_files` with sanitized reasons, never aborting the rest of the repo) while other source files succeeded or only doc files failed. Does not set `error`.
+- `failed`: source files were attempted and `files_processed == 0`. MCP ingest tools also set `error` (e.g. `"no files could be parsed (N unparsed)"`) and the CLI `gristle ingest` exits with a nonzero code.
+
 ## Development
 
 ```bash

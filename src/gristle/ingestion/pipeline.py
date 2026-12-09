@@ -38,6 +38,79 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_FILE_URL_RE = re.compile(r"file://[^\s'\"`<>|;,)\]]+", re.IGNORECASE)
+_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"`<>|;,)\]]*")
+_UNC_PATH_RE = re.compile(r"\\\\[^\s'\"`<>|;,)\]]+")
+_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./-])~[\\/][^\s'\"`<>|;,)\]]*")
+_POSIX_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./:-])/(?:[^\s/'\"`<>|;,)\]]+/)+[^\s/'\"`<>|;,)\]]*")
+
+
+def _sanitize_error_reason(exc: Exception, repo_path: str = "", *, max_len: int = 200) -> str:
+    """Format an exception for caller-facing diagnostics without leaking absolute host paths.
+
+    For ``OSError``, uses ``exc.strerror`` (omitting ``exc.filename``). For other errors,
+    strips any forms of *repo_path*, ``file://`` URLs, Windows/UNC paths, home-relative
+    ``~/...`` paths, and any multi-segment POSIX paths (``/seg/seg...``), collapses
+    whitespace, and truncates to *max_len* characters.
+    """
+    exc_type = type(exc).__name__
+    if isinstance(exc, OSError) and exc.strerror:
+        detail = " ".join(exc.strerror.split())
+        if len(detail) > max_len:
+            detail = detail[: max_len - 3].rstrip() + "..."
+        return f"{exc_type}: {detail}"
+
+    msg = str(exc)
+    # Strip file:// URLs whole before repo/drive substitutions so `file:///C:/...` is never mangled.
+    msg = _FILE_URL_RE.sub("<path>", msg)
+    if repo_path:
+        raw_variants: set[str] = set()
+        for candidate in (repo_path, str(Path(repo_path).resolve())):
+            cleaned = candidate.rstrip("/\\")
+            if not cleaned:
+                continue
+            raw_variants.add(cleaned)
+            raw_variants.add(cleaned.replace("\\", "/"))
+            raw_variants.add(cleaned.replace("/", "\\"))
+        for prefix in sorted(raw_variants, key=len, reverse=True):
+            flags = re.IGNORECASE if (os.name == "nt" or (len(prefix) >= 2 and prefix[1] == ":")) else 0
+            # Strip `<repo>/` or `<repo>\` to leave the relative path; replace bare `<repo>` with `<repo>`.
+            msg = re.sub(re.escape(prefix) + r"[\\/]+", "", msg, flags=flags)
+            msg = re.sub(re.escape(prefix), "<repo>", msg, flags=flags)
+
+    msg = _WIN_ABS_PATH_RE.sub("<path>", msg)
+    msg = _UNC_PATH_RE.sub("<path>", msg)
+    msg = _HOME_PATH_RE.sub("<path>", msg)
+    msg = _POSIX_ABS_PATH_RE.sub("<path>", msg)
+    msg = " ".join(msg.split())
+    if len(msg) > max_len:
+        msg = msg[: max_len - 3].rstrip() + "..."
+    return f"{exc_type}: {msg}" if msg else exc_type
+
+
+def compute_ingest_status(result: Any) -> str:
+    """Return ``'success'``, ``'partial'``, or ``'failed'`` for an ingestion result.
+
+    - ``'failed'``: at least one source file failed to read/parse/build
+      (``source_files_unparsed > 0``) and no source files were processed
+      (``files_processed == 0``). Doc-only failures never trigger ``'failed'``.
+    - ``'partial'``: at least one source or doc file failed (``files_unparsed > 0``)
+      without meeting the ``'failed'`` condition.
+    - ``'success'``: no files failed to read/parse/build (``files_unparsed == 0``).
+    """
+    unparsed = getattr(result, "files_unparsed", 0)
+    docs_unparsed = getattr(result, "docs_unparsed", 0)
+    processed = getattr(result, "files_processed", 0)
+    unparsed_count = unparsed if isinstance(unparsed, int) else 0
+    docs_unparsed_count = docs_unparsed if isinstance(docs_unparsed, int) else 0
+    processed_count = processed if isinstance(processed, int) else 0
+    source_unparsed = max(0, unparsed_count - docs_unparsed_count)
+    if source_unparsed > 0 and processed_count == 0:
+        return "failed"
+    if unparsed_count > 0:
+        return "partial"
+    return "success"
+
 
 @dataclass
 class IngestionResult:
@@ -45,6 +118,10 @@ class IngestionResult:
     repo_path: str
     files_processed: int = 0
     files_skipped: int = 0
+    # Source or doc files that failed to read, parse, or build graph nodes (path + reason, optional stale flag)
+    files_unparsed: int = 0
+    docs_unparsed: int = 0
+    unparsed_files: list[dict[str, Any]] = field(default_factory=list)
     # Source files left out of the graph because they exceed max_file_size_bytes
     files_too_large: list[str] = field(default_factory=list)
     docs_processed: int = 0
@@ -78,6 +155,11 @@ class IngestionResult:
     d1_columns_found: int = 0
     d1_queries_found: int = 0
     errors: list[str] = field(default_factory=list)
+
+    @property
+    def status(self) -> str:
+        """Overall ingest outcome: ``'success'``, ``'partial'``, or ``'failed'``."""
+        return compute_ingest_status(self)
 
 
 class IngestionPipeline:
@@ -384,7 +466,7 @@ class IngestionPipeline:
             )
         except Exception as e:
             logger.warning("Config phase failed: %s", e, exc_info=True)
-            result.errors.append(f"Config phase failed: {e}")
+            result.errors.append(f"Config phase failed: {_sanitize_error_reason(e, repo_path)}")
 
         # Schema phase: Detect ORM models, Prisma schemas, Drizzle tables
         try:
@@ -412,7 +494,7 @@ class IngestionPipeline:
             )
         except Exception as e:
             logger.warning("Schema phase failed: %s", e, exc_info=True)
-            result.errors.append(f"Schema phase failed: {e}")
+            result.errors.append(f"Schema phase failed: {_sanitize_error_reason(e, repo_path)}")
 
         # Flag phase: Detect feature flags (registry + DB migrations) and link the
         # code that checks them (Flag-[:GATES]->Function). Runs after the schema
@@ -439,7 +521,7 @@ class IngestionPipeline:
                 )
         except Exception as e:
             logger.warning("Flag phase failed: %s", e, exc_info=True)
-            result.errors.append(f"Flag phase failed: {e}")
+            result.errors.append(f"Flag phase failed: {_sanitize_error_reason(e, repo_path)}")
 
         # Token phase: Detect design tokens (CSS custom properties in :root / Tailwind v4
         # @theme blocks) and create Token nodes. Isolated like the schema/flag phases.
@@ -464,7 +546,7 @@ class IngestionPipeline:
                 )
         except Exception as e:
             logger.warning("Token phase failed: %s", e, exc_info=True)
-            result.errors.append(f"Token phase failed: {e}")
+            result.errors.append(f"Token phase failed: {_sanitize_error_reason(e, repo_path)}")
 
         # Platform phase: Detect what the repository runs on per folder (config files first,
         # then structure, manifests, and imports) and write (Repository)-[:RUNS_ON]->(Platform).
@@ -488,7 +570,7 @@ class IngestionPipeline:
             )
         except Exception as e:
             logger.warning("Platform phase failed: %s", e, exc_info=True)
-            result.errors.append(f"Platform phase failed: {e}")
+            result.errors.append(f"Platform phase failed: {_sanitize_error_reason(e, repo_path)}")
 
         # Wrangler phase: Parse wrangler.toml/json/jsonc files per folder, reconcile
         # declared bindings against TypeScript Env interfaces and code env.X/c.env.X uses,
@@ -542,7 +624,7 @@ class IngestionPipeline:
                 )
         except Exception as e:
             logger.warning("Wrangler phase failed: %s", e, exc_info=True)
-            result.errors.append(f"Wrangler phase failed: {e}")
+            result.errors.append(f"Wrangler phase failed: {_sanitize_error_reason(e, repo_path)}")
 
         # Phase 3: Walk and process documentation files
         try:
@@ -564,7 +646,7 @@ class IngestionPipeline:
             )
         except Exception as e:
             logger.warning("Doc phase failed: %s", e, exc_info=True)
-            result.errors.append(f"Doc phase failed: {e}")
+            result.errors.append(f"Doc phase failed: {_sanitize_error_reason(e, repo_path)}")
 
         # Write snapshots for changelog generation
         try:
@@ -581,8 +663,9 @@ class IngestionPipeline:
 
         total_timer.__exit__(None, None, None)
         logger.info(
-            "Ingestion complete: %d files, %d docs, %d nodes, %d relationships in %.1fs",
+            "Ingestion complete: %d files (%d unparsed), %d docs, %d nodes, %d relationships in %.1fs",
             result.files_processed,
+            result.files_unparsed,
             result.docs_processed,
             result.nodes_created,
             result.relationships_created,
@@ -592,6 +675,7 @@ class IngestionPipeline:
                 "duration_ms": total_timer.ms,
                 "repo_id": self.graph.repo_id,
                 "files": result.files_processed,
+                "files_unparsed": result.files_unparsed,
                 "nodes": result.nodes_created,
                 "rels": result.relationships_created,
             },
@@ -622,30 +706,49 @@ class IngestionPipeline:
 
         abs_path = os.path.join(repo_path, relative_path)
 
-        # 1. Purge old nodes + in-memory map entries for this file. Deleting the
-        # nodes also deletes every edge that OTHER files hold into them (their
-        # callers, tests, importers), so those are captured first and put back
-        # once the file's nodes exist again.
-        incoming = self._capture_incoming_edges(relative_path)
-        self._delete_file_nodes(relative_path)
-        self._purge_maps_for_file(relative_path)
-
+        # 1. File deletion: remove old nodes + maps and refresh router mounts.
         if not os.path.exists(abs_path):
-            # File was deleted. Its mounts and auth may have applied to routes elsewhere.
+            self._delete_file_nodes(relative_path)
+            self._purge_maps_for_file(relative_path)
             logger.info("Deleted from graph: %s", relative_path)
             self._refresh_router_mounts()
             return result
 
-        # 2. Re-parse
+        # 2. Read and parse BEFORE touching existing graph nodes, so a read/parse
+        # failure preserves the file's previous nodes and incoming edges intact.
+        had_existing = relative_path in self._parsed_files_by_path or self._file_exists_in_graph(relative_path)
         try:
             content = read_text_file(abs_path)
         except OSError as e:
             logger.warning("Cannot read %s for update: %s", relative_path, e)
-            self._refresh_router_mounts()
+            reason = _sanitize_error_reason(e, repo_path)
+            self._record_unparsed(
+                result,
+                relative_path,
+                reason,
+                error_message=f"Read error {relative_path}: {reason}",
+                stale=had_existing,
+            )
             return result
 
-        parsed = self.registry.parse_file(relative_path, content)
+        try:
+            parsed = self.registry.parse_file(relative_path, content)
+        except Exception as e:
+            logger.warning("Parse error %s during update: %s", relative_path, e)
+            reason = _sanitize_error_reason(e, repo_path)
+            self._record_unparsed(
+                result,
+                relative_path,
+                reason,
+                error_message=f"Parse error {relative_path}: {reason}",
+                stale=had_existing,
+            )
+            return result
+
         if parsed is None:
+            self._delete_file_nodes(relative_path)
+            self._purge_maps_for_file(relative_path)
+            result.files_skipped += 1
             self._refresh_router_mounts()
             return result
 
@@ -661,11 +764,80 @@ class IngestionPipeline:
             except Exception as e:
                 logger.warning("Worker main handler extraction failed for %s: %s", parsed.path, e)
 
-        # 3. Rebuild file nodes (populates maps for this file)
+        # 3. Swap: capture incoming edges and previous parsed state, delete old nodes,
+        # rebuild from *parsed*, and roll back to previous state if building fails.
+        prev_parsed = self._parsed_files_by_path.get(relative_path)
+        incoming = self._capture_incoming_edges(relative_path)
+        self._delete_file_nodes(relative_path)
+        self._purge_maps_for_file(relative_path)
+
+        try:
+            self._write_parsed_file_and_edges(repo_path, parsed, incoming, result)
+        except Exception as e:
+            logger.warning("Graph build error %s during update: %s", relative_path, e)
+            self._cleanup_partial_file(relative_path)
+            result.nodes_created = 0
+            result.relationships_created = 0
+            restored = False
+            if prev_parsed is not None:
+                try:
+                    rollback_result = IngestionResult(repo_id=self.graph.repo_id, repo_path=repo_path)
+                    self._write_parsed_file_and_edges(repo_path, prev_parsed, incoming, rollback_result)
+                    restored = True
+                except Exception as restore_err:
+                    logger.warning("Failed to restore previous graph state for %s: %s", relative_path, restore_err)
+                    self._cleanup_partial_file(relative_path)
+            reason = _sanitize_error_reason(e, repo_path)
+            self._record_unparsed(
+                result,
+                relative_path,
+                reason,
+                error_message=f"Build error {relative_path}: {reason}",
+                stale=restored,
+            )
+            self._refresh_router_mounts()
+            return result
+
+        result.files_processed += 1
+        self._refresh_router_mounts()
+
+        logger.info(
+            "Updated %s: %d nodes, %d rels",
+            relative_path,
+            result.nodes_created,
+            result.relationships_created,
+        )
+        return result
+
+    def _file_exists_in_graph(self, file_path: str) -> bool:
+        """True when a ``File`` node for *file_path* currently exists in the graph."""
+        try:
+            res = self.graph.execute("MATCH (f:File) WHERE f.path = $fp RETURN f.id LIMIT 1", {"fp": file_path})
+            return bool(res.records)
+        except Exception:
+            return False
+
+    def _cleanup_partial_file(self, file_path: str) -> None:
+        """Remove any half-built graph nodes and in-memory maps for a file whose build failed."""
+        try:
+            self._delete_file_nodes(file_path)
+        except Exception as cleanup_err:
+            logger.warning("Failed to clean up partial graph nodes for %s: %s", file_path, cleanup_err)
+        self._purge_maps_for_file(file_path)
+
+    def _write_parsed_file_and_edges(
+        self,
+        repo_path: str,
+        parsed: ParsedFile,
+        incoming: list[dict[str, Any]],
+        result: IngestionResult,
+    ) -> None:
+        """Build graph nodes, outgoing edges, incoming edges, and D1 queries for one updated file."""
+        relative_path = parsed.path
         self._build_file_graph(parsed, result)
         self._parsed_files_by_path[parsed.path] = parsed
 
-        # 4. Re-resolve cross-file edges for this file
+        # Re-resolve cross-file edges for this file
         self._import_cache.pop(relative_path, None)  # invalidate cache
         # A new/changed file can make another file's import resolvable.
         self._external_names_cache.clear()
@@ -728,16 +900,6 @@ class IngestionPipeline:
 
         # Re-extract and re-link D1Query nodes for this file (stale ones were deleted above).
         self._refresh_d1_queries_for_file(repo_path, parsed, result)
-
-        self._refresh_router_mounts()
-
-        logger.info(
-            "Updated %s: %d nodes, %d rels",
-            relative_path,
-            result.nodes_created,
-            result.relationships_created,
-        )
-        return result
 
     def _is_worker_main_file(self, file_path: str) -> bool:
         """True when *file_path* is a wrangler ``main`` entry file."""
@@ -821,7 +983,11 @@ class IngestionPipeline:
 
     def _purge_maps_for_file(self, file_path: str) -> None:
         """Remove a file's entries from in-memory resolution maps."""
-        # A deleted file must stop taking part in cross-file resolution (router mounts).
+        file_id = f"file::{file_path}"
+        entity_marker = f"::{file_path}::"
+        qn_prefix = f"{file_path}::"
+
+        # A deleted or failed file must stop taking part in cross-file resolution.
         self._parsed_files_by_path.pop(file_path, None)
         route_prefix = f"route::{file_path}::"
         for route_id in [rid for rid in self._route_own_auth if rid.startswith(route_prefix)]:
@@ -835,30 +1001,60 @@ class IngestionPipeline:
 
         # Remove from qualified_map and short_to_candidates
         for local_name, node_id in old_entities.items():
-            # Reconstruct qualified_name from node_id
-            # node_id format: "func::path::Name" or "class::path::Name"
             qn = node_id.split("::", 1)[1] if "::" in node_id else None
             if qn and qn in self._qualified_map:
                 del self._qualified_map[qn]
-            # Remove from candidates list
             candidates = self._short_to_candidates.get(local_name)
             if candidates and node_id in candidates:
                 candidates.remove(node_id)
                 if not candidates:
                     del self._short_to_candidates[local_name]
-            # Drop any renderable-class membership so a class refactored into an
-            # interface/type/enum (same id, kind!='class') can't stay a render target.
             self._renderable_class_ids.discard(node_id)
 
-        # Remove test file tracking
-        self._test_file_paths.discard(file_path)
+        for qn in [k for k in self._qualified_map if k.startswith(qn_prefix)]:
+            del self._qualified_map[qn]
+        for short, cands in list(self._short_to_candidates.items()):
+            remaining = [nid for nid in cands if entity_marker not in nid]
+            if remaining:
+                self._short_to_candidates[short] = remaining
+            else:
+                del self._short_to_candidates[short]
+        self._renderable_class_ids = {cid for cid in self._renderable_class_ids if entity_marker not in cid}
 
-        # Drop type annotations recorded for this file's functions; the rebuild
-        # re-records the ones that still exist.
-        prefix = f"func::{file_path}::"
-        for recorded in (self._func_return_types, self._func_typed_params):
-            for func_id in [fid for fid in recorded if fid.startswith(prefix)]:
+        # Remove path, name, and ID lookup entries pointing to this file or its entities
+        for path_map in (self._path_to_id, self._stem_to_id, self._dir_index_to_id, self._pymodule_to_id):
+            for k in [k for k, v in path_map.items() if v == file_id]:
+                del path_map[k]
+        for lookup_map in (self._id_map, self._name_to_id, self._name_lower_to_id):
+            for k in [k for k, v in lookup_map.items() if v == file_id or entity_marker in v]:
+                del lookup_map[k]
+
+        # Remove class, fixture, auth, route, and test tracking for this file
+        class_prefix = f"class::{file_path}::"
+        for class_map in (self._class_methods, self._class_bases):
+            for cid in [k for k in class_map if k.startswith(class_prefix)]:
+                del class_map[cid]
+        for qn in [k for k in self._class_field_types if k.startswith(qn_prefix)]:
+            del self._class_field_types[qn]
+
+        func_prefix = f"func::{file_path}::"
+        for fname in [k for k, v in self._fixture_map.items() if v.startswith(func_prefix)]:
+            del self._fixture_map[fname]
+        self._test_file_paths.discard(file_path)
+        self._test_func_ids = {fid for fid in self._test_func_ids if not fid.startswith(func_prefix)}
+
+        for recorded in (self._func_return_types, self._func_typed_params, self._func_decorators):
+            for func_id in [fid for fid in recorded if fid.startswith(func_prefix)]:
                 del recorded[func_id]
+
+        var_prefix = f"var::{file_path}::"
+        self._auth_guard_ids = {gid for gid in self._auth_guard_ids if not gid.startswith((func_prefix, var_prefix))}
+        for gid in [k for k in self._auth_exemptions if k.startswith((func_prefix, var_prefix))]:
+            del self._auth_exemptions[gid]
+
+        self._auth_middleware_paths = [(p, fp) for p, fp in self._auth_middleware_paths if fp != file_path]
+        self._unlinked_routes = [entry for entry in self._unlinked_routes if entry[2] != file_path]
+        self._unlinked_middleware = [entry for entry in self._unlinked_middleware if entry[2] != file_path]
 
     def _capture_incoming_edges(self, file_path: str) -> list[dict[str, Any]]:
         """Snapshot every edge that points INTO this file's nodes from outside it.
@@ -940,6 +1136,29 @@ class IngestionPipeline:
     # Internal: parse + build
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _record_unparsed(
+        result: IngestionResult,
+        path: str,
+        reason: str,
+        *,
+        error_message: str,
+        count_skipped: bool = True,
+        stale: bool = False,
+        is_doc: bool = False,
+    ) -> None:
+        """Record a file that failed to read, parse, or build without aborting the ingest."""
+        result.files_unparsed += 1
+        if is_doc:
+            result.docs_unparsed += 1
+        entry: dict[str, Any] = {"path": path, "reason": reason}
+        if stale:
+            entry["stale"] = True
+        result.unparsed_files.append(entry)
+        result.errors.append(error_message)
+        if count_skipped:
+            result.files_skipped += 1
+
     def _parse_and_build(
         self,
         wf: WalkedFile,
@@ -950,16 +1169,27 @@ class IngestionPipeline:
         try:
             content = read_text_file(wf.absolute_path)
         except OSError as e:
-            result.errors.append(f"Read error {wf.relative_path}: {e}")
-            result.files_skipped += 1
+            logger.warning("Read error %s: %s", wf.relative_path, e)
+            reason = _sanitize_error_reason(e, result.repo_path)
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                reason,
+                error_message=f"Read error {wf.relative_path}: {reason}",
+            )
             return None
 
         try:
             parsed = self.registry.parse_file(wf.relative_path, content)
         except Exception as e:
             logger.warning("Parse error %s: %s", wf.relative_path, e)
-            result.errors.append(f"Parse error {wf.relative_path}: {e}")
-            result.files_skipped += 1
+            reason = _sanitize_error_reason(e, result.repo_path)
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                reason,
+                error_message=f"Parse error {wf.relative_path}: {reason}",
+            )
             return None
 
         if parsed is None:
@@ -974,7 +1204,19 @@ class IngestionPipeline:
             except Exception as e:
                 logger.warning("Worker main handler extraction failed for %s: %s", wf.relative_path, e)
 
-        self._build_file_graph(parsed, result)
+        try:
+            self._build_file_graph(parsed, result)
+        except Exception as e:
+            logger.warning("Graph build error %s: %s", wf.relative_path, e)
+            self._cleanup_partial_file(wf.relative_path)
+            reason = _sanitize_error_reason(e, result.repo_path)
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                reason,
+                error_message=f"Build error {wf.relative_path}: {reason}",
+            )
+            return None
         result.files_processed += 1
         if parsed.is_test_file:
             result.test_files_found += 1
@@ -2848,23 +3090,23 @@ class IngestionPipeline:
     def _resolve_inherited_method(
         self, class_id: str, method_name: str, _visited: set[str] | None = None
     ) -> str | None:
-        """Walk the inheritance chain to find a method defined in a base class."""
-        if _visited is None:
-            _visited = set()
-        if class_id in _visited:
+        """Walk the inheritance chain iteratively to find a method defined in a base class."""
+        visited: set[str] = set() if _visited is None else _visited
+        if class_id in visited:
             return None  # prevent cycles
-        _visited.add(class_id)
+        visited.add(class_id)
 
-        bases = self._class_bases.get(class_id, [])
-        for base_id in bases:
+        stack: list[str] = list(reversed(self._class_bases.get(class_id, [])))
+        while stack:
+            base_id = stack.pop()
             # Check if the base class directly defines this method
             base_methods = self._class_methods.get(base_id, {})
             if method_name in base_methods:
                 return base_methods[method_name]
-            # Recurse into base's bases
-            result = self._resolve_inherited_method(base_id, method_name, _visited)
-            if result:
-                return result
+            if base_id in visited:
+                continue
+            visited.add(base_id)
+            stack.extend(reversed(self._class_bases.get(base_id, [])))
         return None
 
     def _get_imported_entities(self, context_file: ParsedFile) -> dict[str, str]:
@@ -3982,14 +4224,31 @@ class IngestionPipeline:
         try:
             content = read_text_file(wf.absolute_path)
         except OSError as e:
-            result.errors.append(f"Read error {wf.relative_path}: {e}")
+            logger.warning("Doc read error %s: %s", wf.relative_path, e)
+            reason = _sanitize_error_reason(e, result.repo_path)
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                reason,
+                error_message=f"Read error {wf.relative_path}: {reason}",
+                count_skipped=False,
+                is_doc=True,
+            )
             return
 
         try:
             doc = self._md_parser.parse(wf.relative_path, content)
         except Exception as e:
             logger.warning("Doc parse error %s: %s", wf.relative_path, e)
-            result.errors.append(f"Doc parse error {wf.relative_path}: {e}")
+            reason = _sanitize_error_reason(e, result.repo_path)
+            self._record_unparsed(
+                result,
+                wf.relative_path,
+                reason,
+                error_message=f"Doc parse error {wf.relative_path}: {reason}",
+                count_skipped=False,
+                is_doc=True,
+            )
             return
 
         doc_id = f"doc::{doc.path}"

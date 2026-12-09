@@ -496,3 +496,140 @@ def test_editing_adding_and_deleting_d1_migrations_updates_tables_and_query_link
         assert t3["unverified_tables"] == []
     finally:
         graph.drop()  # never leave test graphs in the shared instance
+
+
+def _file_node_count(graph: GraphClient, rel_path: str) -> int:
+    rows = graph.execute(
+        "MATCH (n) WHERE n.file_path = $fp OR n.path = $fp RETURN count(n) AS n",
+        {"fp": rel_path},
+    ).records
+    return int(rows[0]["n"]) if rows else 0
+
+
+def test_failed_parse_on_update_keeps_old_nodes_and_incoming_edges_marked_stale(repo: Any) -> None:
+    """When update_file hits a parse or read failure, the file's previous nodes and
+    incoming edges stay intact and the file is reported in unparsed_files as stale."""
+    from unittest.mock import patch
+
+    root, graph, pipeline = repo
+    before_incoming = _incoming(graph)
+    before_nodes = _file_node_count(graph, "src/util.ts")
+    assert before_nodes >= 2  # File + Function `helper`
+    assert before_incoming["callers"] == [("src/api.ts::handler", "import")]
+    assert before_incoming["tests"] >= 1
+    assert "src/api.ts" in before_incoming["importers"]
+
+    (root / "src" / "util.ts").write_text(_UTIL + "// broken edit\n", encoding="utf-8")
+    with patch.object(
+        pipeline.registry,
+        "parse_file",
+        side_effect=RuntimeError(f"parser crash at {(root / 'src' / 'util.ts').resolve()}"),
+    ):
+        upd = pipeline.update_file(str(root), "src/util.ts")
+
+    # Old nodes and incoming edges remain completely untouched.
+    assert _file_node_count(graph, "src/util.ts") == before_nodes
+    assert _incoming(graph) == before_incoming
+    assert upd.files_unparsed == 1
+    assert upd.status == "failed"
+    assert len(upd.unparsed_files) == 1
+    entry = upd.unparsed_files[0]
+    assert entry["path"] == "src/util.ts"
+    assert entry["stale"] is True
+    assert str(root.resolve()) not in entry["reason"]
+    assert all(str(root.resolve()) not in err for err in upd.errors)
+
+
+def test_failed_build_on_update_rolls_back_to_previous_nodes_and_edges(tmp_path: Path) -> None:
+    """When _build_file_graph fails partway through update_file after deleting old nodes,
+    half-built nodes are cleaned up and previous nodes + incoming edges are restored."""
+    from unittest.mock import patch
+
+    (tmp_path / "src" / "__tests__").mkdir(parents=True)
+    (tmp_path / "src" / "util.ts").write_text(_UTIL, encoding="utf-8")
+    (tmp_path / "src" / "api.ts").write_text(_API, encoding="utf-8")
+    (tmp_path / "src" / "__tests__" / "util.test.ts").write_text(_TEST, encoding="utf-8")
+
+    graph = GraphClient(
+        host=settings.falkordb_host,
+        port=settings.falkordb_port,
+        password=settings.falkordb_password,
+        repo_id=f"incr_{uuid.uuid4().hex[:8]}",
+    )
+    # batch_size=1 forces BatchCollector to flush the File node before _build_function runs.
+    pipeline = IngestionPipeline(graph, ParserRegistry().build_default(), batch_size=1)
+    try:
+        pipeline.ingest_repo(str(tmp_path))
+        before_incoming = _incoming(graph)
+        before_nodes = _file_node_count(graph, "src/util.ts")
+        assert before_nodes >= 2
+
+        (tmp_path / "src" / "util.ts").write_text(
+            "export function halfBuiltFn(x: number): number {\n  return x * 2;\n}\n",
+            encoding="utf-8",
+        )
+        real_build_fn = pipeline._build_function
+
+        def fail_new_fn(file_id, class_id, func, batch) -> None:
+            if func.name == "halfBuiltFn":
+                raise RuntimeError("mid-build failure")
+            real_build_fn(file_id, class_id, func, batch)
+
+        with patch.object(pipeline, "_build_function", side_effect=fail_new_fn):
+            upd = pipeline.update_file(str(tmp_path), "src/util.ts")
+
+        # Half-built node must be gone; previous `helper` + incoming edges must be restored.
+        assert graph.execute("MATCH (f:Function {name: 'halfBuiltFn'}) RETURN count(f) AS n").records[0]["n"] == 0
+        assert graph.execute("MATCH (f:Function {name: 'helper'}) RETURN count(f) AS n").records[0]["n"] == 1
+        assert _file_node_count(graph, "src/util.ts") == before_nodes
+        assert _incoming(graph) == before_incoming
+        assert upd.files_unparsed == 1
+        assert upd.nodes_created == 0
+        assert upd.unparsed_files == [
+            {"path": "src/util.ts", "reason": "RuntimeError: mid-build failure", "stale": True}
+        ]
+    finally:
+        graph.drop()
+
+
+def test_failed_build_on_full_ingest_leaves_no_partial_nodes(tmp_path: Path) -> None:
+    """When _build_file_graph fails partway through ingest_repo (after flushing initial nodes),
+    every partial node and in-memory map entry for that file is removed."""
+    from unittest.mock import patch
+
+    (tmp_path / "ok.ts").write_text("export function okFn() { return 1; }\n", encoding="utf-8")
+    (tmp_path / "bad_build.ts").write_text(
+        "export const C = 1;\nexport function badFn() { return C; }\n",
+        encoding="utf-8",
+    )
+
+    graph = GraphClient(
+        host=settings.falkordb_host,
+        port=settings.falkordb_port,
+        password=settings.falkordb_password,
+        repo_id=f"incr_{uuid.uuid4().hex[:8]}",
+    )
+    # batch_size=1 ensures File node is already committed to FalkorDB before _build_function fails.
+    pipeline = IngestionPipeline(graph, ParserRegistry().build_default(), batch_size=1)
+    try:
+        real_build_fn = pipeline._build_function
+
+        def fail_bad_file(file_id, class_id, func, batch) -> None:
+            if func.file_path == "bad_build.ts":
+                raise RuntimeError("mid-ingest build failure")
+            real_build_fn(file_id, class_id, func, batch)
+
+        with patch.object(pipeline, "_build_function", side_effect=fail_bad_file):
+            res = pipeline.ingest_repo(str(tmp_path))
+
+        assert res.status == "partial"
+        assert res.files_processed == 1
+        assert res.files_unparsed == 1
+        assert res.unparsed_files == [{"path": "bad_build.ts", "reason": "RuntimeError: mid-ingest build failure"}]
+        # Zero nodes for bad_build.ts in FalkorDB; ok.ts nodes present.
+        assert _file_node_count(graph, "bad_build.ts") == 0
+        assert _file_node_count(graph, "ok.ts") >= 2
+        assert "bad_build.ts" not in pipeline._path_to_id
+        assert "bad_build.ts" not in pipeline._file_entities
+    finally:
+        graph.drop()
