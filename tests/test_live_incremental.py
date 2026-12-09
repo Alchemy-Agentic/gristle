@@ -404,3 +404,95 @@ def test_update_file_keeps_object_literal_worker_fetch_handler_attribution(tmp_p
         assert after_reload["queries"][0]["caller"] == "src/index.ts::fetch"
     finally:
         graph.drop()  # never leave test graphs in the shared instance
+
+
+def test_editing_adding_and_deleting_d1_migrations_updates_tables_and_query_links(tmp_path: Path) -> None:
+    """Incremental `update_file` on a D1 `.sql` migration file must replay the binding's
+    migrations in filename order, replace stale D1Table/D1Column nodes, update unresolved
+    status, and re-link existing D1Query nodes (including clearing/raising missing_tables)."""
+    from gristle.query.engine import QueryEngine
+
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "migrations").mkdir(parents=True)
+    (tmp_path / "wrangler.toml").write_text(
+        'name = "mig-worker"\nmain = "src/index.ts"\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "app-db"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "migrations" / "0001_init.sql").write_text(
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY, old_title TEXT NOT NULL, old_flag INTEGER);\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "index.ts").write_text(
+        "export async function run(env: any, id: string) {\n"
+        "  await env.DB.prepare('SELECT id FROM tasks WHERE id = ?').bind(id).first();\n"
+        "  await env.DB.prepare('SELECT id FROM tags WHERE id = ?').bind(id).first();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    graph = GraphClient(
+        host=settings.falkordb_host,
+        port=settings.falkordb_port,
+        password=settings.falkordb_password,
+        repo_id=f"incr_{uuid.uuid4().hex[:8]}",
+    )
+    pipeline = IngestionPipeline(graph, ParserRegistry().build_default())
+    try:
+        pipeline.ingest_repo(str(tmp_path))
+        engine = QueryEngine(graph)
+
+        # Initial state: `tasks` exists, `tags` is missing.
+        t0 = engine.get_d1_tables()
+        assert [t["name"] for t in t0["tables"]] == ["tasks"]
+        assert [c["name"] for c in t0["tables"][0]["columns"]] == ["id", "old_title", "old_flag"]
+        assert len(t0["tables"][0]["readers"]) == 1
+        assert [m["table_name"] for m in t0["missing_tables"]] == ["tags"]
+        assert t0["unresolved_migrations"] == []
+
+        # 1. Add 0002_alter.sql: rename old_title -> title, drop old_flag, create `tags` table!
+        (tmp_path / "migrations" / "0002_alter.sql").write_text(
+            "ALTER TABLE tasks RENAME COLUMN old_title TO title;\n"
+            "ALTER TABLE tasks DROP COLUMN old_flag;\n"
+            "CREATE TABLE tags (id TEXT PRIMARY KEY, label TEXT NOT NULL);\n",
+            encoding="utf-8",
+        )
+        pipeline.update_file(str(tmp_path), "migrations/0002_alter.sql")
+
+        t1 = engine.get_d1_tables()
+        assert [t["name"] for t in t1["tables"]] == ["tags", "tasks"]
+        tags_t, tasks_t = t1["tables"]
+        assert [c["name"] for c in tasks_t["columns"]] == ["id", "title"]
+        assert tasks_t["columns"][1]["renamed_from"] == "old_title"
+        assert len(tags_t["readers"]) == 1  # existing D1Query auto-linked to new `tags` table!
+        assert t1["missing_tables"] == []  # `tags` is no longer missing!
+
+        # 2. Edit 0002_alter.sql to introduce an unparseable statement -> marked unresolved!
+        (tmp_path / "migrations" / "0002_alter.sql").write_text(
+            "ALTER TABLE tasks RENAME COLUMN old_title TO title;\nALTER TABLE tasks MODIFY COLUMN title INTEGER;\n",
+            encoding="utf-8",
+        )
+        # Also clear in-memory cache to verify the FalkorDB fallback path.
+        pipeline._reconciled_worker_configs.clear()
+        pipeline.update_file(str(tmp_path), "migrations/0002_alter.sql")
+
+        t2 = engine.get_d1_tables()
+        assert [t["name"] for t in t2["tables"]] == ["tasks"]
+        assert t2["tables"][0]["sql_resolved"] is False
+        assert len(t2["unresolved_migrations"]) == 1
+        # Because migration replay is incomplete, `tags` MUST move to unverified_tables, never missing_tables!
+        assert t2["missing_tables"] == []
+        assert [u["table_name"] for u in t2["unverified_tables"]] == ["tags"]
+
+        # 3. Delete 0002_alter.sql -> reverts cleanly back to 0001_init.sql schema!
+        (tmp_path / "migrations" / "0002_alter.sql").unlink()
+        pipeline.update_file(str(tmp_path), "migrations/0002_alter.sql")
+
+        t3 = engine.get_d1_tables()
+        assert [t["name"] for t in t3["tables"]] == ["tasks"]
+        assert [c["name"] for c in t3["tables"][0]["columns"]] == ["id", "old_title", "old_flag"]
+        assert t3["tables"][0]["sql_resolved"] is True
+        assert t3["unresolved_migrations"] == []
+        assert [m["table_name"] for m in t3["missing_tables"]] == ["tags"]
+        assert t3["unverified_tables"] == []
+    finally:
+        graph.drop()  # never leave test graphs in the shared instance

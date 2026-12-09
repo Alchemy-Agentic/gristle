@@ -6,23 +6,49 @@ All notable changes to Gristle are documented here. This file is intended for co
 
 ## [Unreleased]
 
-**Graph schema version 9 -> 21. Existing graphs should be re-ingested** — they hold false call
+**Graph schema version 9 -> 22. Existing graphs should be re-ingested** — they hold false call
 edges, routes and unauthenticated-route flags that this release stops producing, and lack the new
 `Repository`, `Platform`, `WorkerConfig`, `Binding`, `USES_BINDING`, `WorkerEntryPoint`,
-`WorkerSecret`, `DurableObject`, `DurableObjectMigration`, and `D1Query` graph facts. A consumer
-that keys re-ingestion on `schema_version` will refresh on its next access. (10 brought the
-call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones; 12 the
-type-only import flag and the ingested commit below; 13 drops API-client calls from routes; 14
-drops routes from test files and remaining API-client call patterns; 15 adds per-folder platform
+`WorkerSecret`, `DurableObject`, `DurableObjectMigration`, `D1Query`, `D1Table`, and `D1Column`
+graph facts. A consumer that keys re-ingestion on `schema_version` will refresh on its next access.
+(10 brought the call-edge, route, and dependency fixes; 11 the auth, dispatch, and test-file ones;
+12 the type-only import flag and the ingested commit below; 13 drops API-client calls from routes;
+14 drops routes from test files and remaining API-client call patterns; 15 adds per-folder platform
 facts; 16 adds Cloudflare `WorkerConfig` and `Binding` nodes; 17 adds `USES_BINDING` edges,
 `REFERENCES_BINDING`, and `Env` interface reconciliation; 18 adds `WorkerEntryPoint` nodes from
 wrangler `main` including `scheduled`, `queue`, `email`, and `tail` handlers; 19 adds
 `WorkerSecret` nodes reconciling declared vs referenced secret names; 20 adds `DurableObject` and
 `DurableObjectMigration` nodes reconciling Durable Object classes against wrangler `[[migrations]]`;
-21 adds `D1Query` nodes with SQL interpolation classification, `.bind()` facts, table access,
-`LIMIT`, and loop detection.)
+21 adds `D1Query` nodes with SQL interpolation classification, `sql_resolved`, `.bind()` facts,
+table access, `LIMIT`, and loop detection; 22 adds `D1Table` and `D1Column` nodes replayed from D1
+SQL migrations and links `D1Query` table reads/writes to `D1Table` nodes with explicit missing and
+unknown table facts.)
 
 ### Added
+- **Cloudflare D1 tables from migrations (`(WorkerConfig)-[:HAS_D1_TABLE]->(D1Table)`, `(Binding)-[:DEFINES_D1_TABLE]->(D1Table)`, `(D1Table)-[:HAS_D1_COLUMN]->(D1Column)`, `(D1Query)-[:READS_D1_TABLE]->(D1Table)`, `(D1Query)-[:WRITES_D1_TABLE]->(D1Table)`).**
+  Gristle now parses `migrations_dir` (defaulting to `migrations/` relative to the declaring
+  wrangler config folder, rejecting path traversals outside the repo) and optional
+  `migrations_pattern` on `[[d1_databases]]` (one canonical binding per name per `WorkerConfig`,
+  preferring top-level over `[env.<name>]`) and replays case-sensitive `.sql` migration files in
+  Cloudflare Wrangler's exact numeric-then-lexical order (`compareMigrationPaths` from
+  `@cloudflare/workers-utils@0.63.0` / `wrangler@4.172.1`: `CREATE TABLE`,
+  `ALTER TABLE ADD/RENAME/DROP COLUMN`, `ALTER TABLE RENAME TO`, `CREATE [UNIQUE] INDEX`,
+  `DROP INDEX`, `DROP TABLE`) to produce the final `D1Table` and `D1Column` schema linked to its
+  D1 `Binding` and database. Unknown, oversized (`> max_file_size_bytes`), rolled-back
+  (`ROLLBACK` / `ROLLBACK TO`), or unparseable SQL (such as `CREATE TABLE ... AS SELECT`,
+  `CREATE VIRTUAL TABLE`, `CREATE VIEW`, unsupported `ALTER TABLE` clauses, invalid
+  `migrations_pattern`, missing target tables/columns, or syntax errors) is never guessed — it is
+  recorded explicitly in `unresolved_migrations` with `migrations_resolved = false` (and
+  `sql_resolved = false` on any affected `D1Table`). Each `D1Query`'s `tables_read` and
+  `tables_written` are linked via `READS_D1_TABLE` / `WRITES_D1_TABLE`, while interpolated table
+  names set `has_unknown_table = true`, concrete tables absent from a complete replay
+  (`migrations_resolved = true`) are recorded in `missing_tables_read` / `missing_tables_written`
+  (grouped case-insensitively in `get_d1_tables`), and unmatched names under incomplete replay or
+  unresolved `CREATE` statements are recorded in `unverified_tables` rather than reported missing.
+  Incremental `update_file` (and `watcher.py`) handles edited, added, and deleted `.sql`
+  migration files, replacing stale `D1Table`/`D1Column` nodes and re-linking existing `D1Query`
+  edges. Exposed via `QueryEngine.get_d1_tables()`, MCP tool `gristle_d1_tables`, and the
+  `[d1_tables]` precision check.
 - **Cloudflare D1 SQL queries as facts (`(WorkerConfig)-[:HAS_D1_QUERY]->(D1Query)`, `(Function|File)-[:EXECUTES_D1_QUERY]->(D1Query)`, `(D1Query)-[:RUNS_ON_BINDING]->(Binding)`).**
   Gristle now extracts Cloudflare D1 `.prepare()`, `.exec()`, and `.batch()` queries from
   production JS/TS ASTs (including `env.<BINDING>`, `c.env.<BINDING>`, `context.env`, `this.env`,

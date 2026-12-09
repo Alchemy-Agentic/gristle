@@ -74,6 +74,8 @@ class IngestionResult:
     worker_secrets_found: int = 0
     durable_objects_found: int = 0
     do_migrations_found: int = 0
+    d1_tables_found: int = 0
+    d1_columns_found: int = 0
     d1_queries_found: int = 0
     errors: list[str] = field(default_factory=list)
 
@@ -510,6 +512,8 @@ class IngestionPipeline:
                 result.worker_secrets_found = wrangler_result.secrets_found
                 result.durable_objects_found = wrangler_result.durable_objects_found
                 result.do_migrations_found = wrangler_result.do_migrations_found
+                result.d1_tables_found = wrangler_result.d1_tables_found
+                result.d1_columns_found = wrangler_result.d1_columns_found
                 result.d1_queries_found = wrangler_result.d1_queries_found
                 result.nodes_created += wrangler_result.nodes_created
                 result.relationships_created += wrangler_result.relationships_created
@@ -518,7 +522,7 @@ class IngestionPipeline:
                 logger.info(
                     "Wrangler phase complete: %d worker config(s), %d binding(s), %d undeclared, "
                     "%d use(s), %d entry point(s), %d secret(s), %d durable object(s), "
-                    "%d migration(s), %d d1 quer(ies)",
+                    "%d migration(s), %d d1 table(s), %d d1 column(s), %d d1 quer(ies)",
                     wrangler_result.worker_configs_found,
                     wrangler_result.bindings_found,
                     wrangler_result.undeclared_bindings_found,
@@ -527,6 +531,8 @@ class IngestionPipeline:
                     wrangler_result.secrets_found,
                     wrangler_result.durable_objects_found,
                     wrangler_result.do_migrations_found,
+                    wrangler_result.d1_tables_found,
+                    wrangler_result.d1_columns_found,
                     wrangler_result.d1_queries_found,
                     extra={
                         "event": "wrangler_phase_done",
@@ -606,6 +612,14 @@ class IngestionPipeline:
         later phases add (env vars, models, flags, tokens).
         """
         result = IngestionResult(repo_id=self.graph.repo_id, repo_path=repo_path)
+        norm_rel = relative_path.replace("\\", "/")
+
+        # D1 SQL migration file edits/additions/deletions replay the owning D1 binding's
+        # migrations_dir, replace its D1Table/D1Column nodes, and re-link D1Query edges.
+        if norm_rel.lower().endswith(".sql"):
+            self._refresh_d1_tables_for_migration(repo_path, norm_rel, result)
+            return result
+
         abs_path = os.path.join(repo_path, relative_path)
 
         # 1. Purge old nodes + in-memory map entries for this file. Deleting the
@@ -744,6 +758,25 @@ class IngestionPipeline:
         except Exception:
             return False
         return False
+
+    def _refresh_d1_tables_for_migration(
+        self,
+        repo_path: str,
+        migration_path: str,
+        result: IngestionResult,
+    ) -> None:
+        """Replay D1 migrations and re-link ``D1Query`` edges when a ``.sql`` file changes."""
+        try:
+            from gristle.ingestion.wrangler_extractor import WranglerExtractor
+
+            counts = WranglerExtractor(self.graph, repo_path).refresh_d1_tables_for_migration(
+                migration_path,
+                reconciled_configs=self._reconciled_worker_configs or None,
+            )
+            result.nodes_created += counts["nodes_created"]
+            result.relationships_created += counts["relationships_created"]
+        except Exception as e:
+            logger.warning("Failed to refresh D1 tables for %s: %s", migration_path, e)
 
     def _refresh_d1_queries_for_file(
         self,

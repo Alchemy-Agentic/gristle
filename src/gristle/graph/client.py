@@ -44,6 +44,8 @@ _ID_PREFIX_TO_LABEL: dict[str, str] = {
     "durable_object": "DurableObject",
     "do_migration": "DurableObjectMigration",
     "d1_query": "D1Query",
+    "d1_table": "D1Table",
+    "d1_column": "D1Column",
 }
 
 

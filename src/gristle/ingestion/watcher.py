@@ -34,7 +34,7 @@ async def watch_repo(
     """
     repo_path = str(Path(repo_path).resolve())
     registry = registry or pipeline.registry
-    supported = registry.supported_extensions
+    supported = registry.supported_extensions | {"sql"}
     debounce_ms = int(settings.watcher_debounce_seconds * 1000)
 
     logger.info("Watching %s for changes (debounce=%dms)", repo_path, debounce_ms)

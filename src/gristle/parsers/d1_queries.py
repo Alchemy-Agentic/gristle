@@ -245,6 +245,14 @@ class ReconciledD1Query:
     placeholder_count: int
     has_limit: bool
     in_loop: bool
+    table_read_ids: list[str] = field(default_factory=list)
+    table_write_ids: list[str] = field(default_factory=list)
+    missing_tables_read: list[str] = field(default_factory=list)
+    missing_tables_written: list[str] = field(default_factory=list)
+    unverified_tables: list[str] = field(default_factory=list)
+    unverified_tables_read: list[str] = field(default_factory=list)
+    unverified_tables_written: list[str] = field(default_factory=list)
+    has_unknown_table: bool = False
 
 
 @dataclass(slots=True)
@@ -3198,12 +3206,24 @@ def reconcile_d1_queries(
         d1_bindings: dict[str, ReconciledBinding] = {}
         for b in item.bindings:
             existing = bindings_by_name.get(b.name)
-            if existing is None or (b.in_wrangler and not existing.in_wrangler) or (not b.env and existing.env):
+            if (
+                existing is None
+                or (b.in_wrangler and not existing.in_wrangler)
+                or (b.in_wrangler == existing.in_wrangler and not b.env and existing.env)
+                or (
+                    b.in_wrangler == existing.in_wrangler and bool(b.env) == bool(existing.env) and b.env < existing.env
+                )
+            ):
                 bindings_by_name[b.name] = b
             is_d1 = b.kind == "d1" or (b.kind == "undeclared" and "D1Database" in b.env_type)
             if is_d1:
                 cur_d1 = d1_bindings.get(b.name)
-                if cur_d1 is None or (b.in_wrangler and not cur_d1.in_wrangler) or (not b.env and cur_d1.env):
+                if (
+                    cur_d1 is None
+                    or (b.in_wrangler and not cur_d1.in_wrangler)
+                    or (b.in_wrangler == cur_d1.in_wrangler and not b.env and cur_d1.env)
+                    or (b.in_wrangler == cur_d1.in_wrangler and bool(b.env) == bool(cur_d1.env) and b.env < cur_d1.env)
+                ):
                     d1_bindings[b.name] = b
 
         single_d1: ReconciledBinding | None = next(iter(d1_bindings.values())) if len(d1_bindings) == 1 else None
@@ -3268,6 +3288,7 @@ def reconcile_d1_queries(
                         placeholder_count=q.placeholder_count,
                         has_limit=q.has_limit,
                         in_loop=q.in_loop,
+                        has_unknown_table=("unknown" in q.tables_read or "unknown" in q.tables_written),
                     )
                 )
 

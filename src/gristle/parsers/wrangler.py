@@ -93,6 +93,21 @@ def _resolve_main_path(scope: str, main: str) -> str:
     return "" if resolved in (".", "") else resolved.lstrip("/")
 
 
+def _resolve_migrations_dir(scope: str, raw_dir: str) -> str:
+    """Resolve a D1 ``migrations_dir`` (defaulting to ``migrations``) relative to *scope*.
+
+    Rejects absolute paths and path traversals that escape the repository root.
+    """
+    cleaned = raw_dir.strip().replace("\\", "/") or "migrations"
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        return ""
+    joined = cleaned if scope == "." else f"{scope}/{cleaned}"
+    resolved = posixpath.normpath(joined)
+    if resolved == ".." or resolved.startswith("../"):
+        return ""
+    return "." if resolved in (".", "") else resolved.lstrip("/")
+
+
 def _var_has_value(value: Any) -> bool:
     """Whether a ``[vars]`` entry carries a non-empty value (without returning the value)."""
     if value is None:
@@ -264,6 +279,8 @@ def _collect_bindings_from_table(
         *,
         has_value: bool = False,
         looks_secret: bool = False,
+        migrations_dir: str = "",
+        migrations_pattern: str = "",
     ) -> None:
         cleaned = name.strip()
         if not cleaned:
@@ -278,6 +295,8 @@ def _collect_bindings_from_table(
                 env=env,
                 has_value=has_value,
                 looks_secret=looks_secret,
+                migrations_dir=migrations_dir,
+                migrations_pattern=migrations_pattern,
             )
         )
 
@@ -289,7 +308,17 @@ def _collect_bindings_from_table(
                 add(kind, _str_field(item, *name_keys), _str_field(item, *resource_keys))
 
     # D1, KV, R2
-    from_list(table.get("d1_databases"), "d1", ("binding",), ("database_name", "database_id"))
+    raw_d1 = table.get("d1_databases")
+    if isinstance(raw_d1, list):
+        for item in raw_d1:
+            if isinstance(item, dict):
+                add(
+                    "d1",
+                    _str_field(item, "binding"),
+                    _str_field(item, "database_name", "database_id"),
+                    migrations_dir=_resolve_migrations_dir(scope, _str_field(item, "migrations_dir")),
+                    migrations_pattern=_str_field(item, "migrations_pattern"),
+                )
     from_list(table.get("kv_namespaces"), "kv", ("binding",), ("id", "preview_id"))
     from_list(table.get("r2_buckets"), "r2", ("binding",), ("bucket_name", "preview_bucket_name"))
 

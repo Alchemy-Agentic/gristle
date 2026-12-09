@@ -188,3 +188,9 @@ export async function arrayAliasReturnedQuery(db: D1Database, col: string) {
   return db.prepare(`SELECT ${cols.join(', ')} FROM tasks LIMIT 10`).all();
 }
 
+// Query targeting a concrete table that does not exist in apps/worker/migrations/.
+export async function readMissingTable(db: D1Database, id: string) {
+  return db.prepare('SELECT id FROM missing_metrics WHERE id = ? LIMIT 1').bind(id).first();
+}
+
+

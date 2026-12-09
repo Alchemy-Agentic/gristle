@@ -1885,6 +1885,50 @@ async def gristle_d1_queries(
 
 
 @mcp.tool()
+async def gristle_d1_tables(
+    scope: str | None = None,
+    binding_name: str | None = None,
+    table: str | None = None,
+    unresolved: bool | None = None,
+    repo_id: str | None = None,
+) -> dict:
+    """Inspect Cloudflare D1 database tables, columns, indexes, and query links replayed from SQL migrations.
+
+    Replays migration files in each canonical D1 binding's ``migrations_dir`` (defaulting to
+    ``migrations/``, with optional ``migrations_pattern`` support) using Wrangler's numeric-then-lexical
+    migration ordering and case-sensitive ``.sql`` matching (``CREATE TABLE``,
+    ``ALTER TABLE ADD/RENAME/DROP COLUMN``, ``ALTER TABLE RENAME TO``, ``CREATE INDEX``,
+    ``DROP INDEX``, ``DROP TABLE``). Replays one canonical binding per name per ``WorkerConfig``
+    (preferring top-level ``[[d1_databases]]``; env-specific ``migrations_dir`` overrides on
+    ``[env.<name>].d1_databases`` are not separately replayed when a top-level binding with the
+    same name exists).
+
+    Also reports ``dropped_tables``, ``unresolved_migrations`` (unknown, oversized, or unparseable
+    SQL — never guessed), ``missing_tables`` (concrete tables referenced by ``D1Query`` nodes when
+    ``migrations_resolved`` is ``true``), ``unverified_tables`` (concrete table names referenced
+    when migration replay is incomplete or matching an unresolved ``CREATE``), and
+    ``unknown_table_queries`` (queries with interpolated table names).
+
+    Args:
+        scope: Optional folder scope filter (e.g. ".", "apps/worker").
+        binding_name: Optional D1 binding name filter (e.g. "DB").
+        table: Optional case-insensitive table name filter.
+        unresolved: Optional boolean filter for tables with ``sql_resolved = false``.
+        repo_id: Repository identifier (optional, uses most recent if omitted).
+    """
+    engine = _resolve_engine(repo_id)
+    if engine is None:
+        return {"error": "No repository ingested. Call gristle_ingest first."}
+
+    return engine.get_d1_tables(
+        scope=scope,
+        binding_name=binding_name,
+        table=table,
+        unresolved=unresolved,
+    )
+
+
+@mcp.tool()
 async def gristle_subgraph(
     view: Literal["call_hierarchy", "blast_radius", "request_trace", "component_tree"],
     center: str | None = None,

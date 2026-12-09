@@ -639,6 +639,10 @@ class ParsedBinding:
     env: str = ""  # "" for top-level, or named environment from [env.<name>]
     has_value: bool = False  # For kind == "var": whether a non-empty value is present
     looks_secret: bool = False  # For kind == "var": True when name/value looks key- or secret-like
+    migrations_dir: str = (
+        ""  # For kind == "d1": repo-relative resolved migrations directory (default: <scope>/migrations)
+    )
+    migrations_pattern: str = ""  # For kind == "d1": raw configured migrations_pattern glob (if set)
 
 
 @dataclass(slots=True)
@@ -762,7 +766,7 @@ class ParsedD1Query:
 
 @dataclass(slots=True)
 class WranglerExtractionResult:
-    """Result of the wrangler config, Binding, binding-use, entry-point, secret, Durable Object, and D1 query phase."""
+    """Result of the wrangler config, Binding, binding-use, entry-point, secret, Durable Object, D1 table, and D1 query phase."""
 
     worker_configs_found: int = 0
     bindings_found: int = 0
@@ -773,6 +777,8 @@ class WranglerExtractionResult:
     secret_uses_created: int = 0
     durable_objects_found: int = 0
     do_migrations_found: int = 0
+    d1_tables_found: int = 0
+    d1_columns_found: int = 0
     d1_queries_found: int = 0
     nodes_created: int = 0
     relationships_created: int = 0

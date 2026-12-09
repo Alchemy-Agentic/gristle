@@ -113,7 +113,12 @@ logger = logging.getLogger(__name__)
 # interpolation_kinds, interpolation_exprs, is_injectable, has_bind, bind_count,
 # placeholder_count, has_limit, in_loop}) linked via (WorkerConfig)-[:HAS_D1_QUERY]->(D1Query),
 # (Function|File)-[:EXECUTES_D1_QUERY]->(D1Query), and (D1Query)-[:RUNS_ON_BINDING]->(Binding).
-GRAPH_SCHEMA_VERSION = 21
+# 22 = Cloudflare D1 tables from migrations: D1Table and D1Column nodes linked via
+# (WorkerConfig)-[:HAS_D1_TABLE]->(D1Table), (Binding)-[:DEFINES_D1_TABLE]->(D1Table),
+# (D1Table)-[:HAS_D1_COLUMN]->(D1Column), (D1Query)-[:READS_D1_TABLE]->(D1Table), and
+# (D1Query)-[:WRITES_D1_TABLE]->(D1Table); Binding gains D1 migration metadata and D1Query gains
+# missing_tables_read, missing_tables_written, and has_unknown_table.
+GRAPH_SCHEMA_VERSION = 22
 
 # Indexes to create for efficient lookups.
 # Each entry is (NodeLabel, property_name).
@@ -193,6 +198,13 @@ _INDEXES: list[tuple[str, str]] = [
     ("D1Query", "file_path"),
     ("D1Query", "operation"),
     ("D1Query", "binding_name"),
+    ("D1Table", "id"),
+    ("D1Table", "name"),
+    ("D1Table", "scope"),
+    ("D1Table", "binding_name"),
+    ("D1Column", "id"),
+    ("D1Column", "name"),
+    ("D1Column", "table_name"),
 ]
 
 # Full-text indexes for docstring search.

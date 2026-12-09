@@ -26,7 +26,17 @@ from gristle.ingestion.walker import _is_gitignored, _load_gitignore
 from gristle.models import ParsedWorkerConfig, WranglerExtractionResult
 from gristle.parsers.binding_uses import ReconciledBinding, ReconciledWorkerConfig, reconcile_worker_bindings
 from gristle.parsers.d1_queries import ReconciledWorkerD1Queries, reconcile_d1_queries
-from gristle.parsers.platforms import normalize_scope
+from gristle.parsers.d1_tables import (
+    SQLITE_SYSTEM_TABLES,
+    ReconciledBindingD1Schema,
+    ReconciledWorkerD1Tables,
+    _select_primary_d1_bindings,
+    link_d1_queries_to_tables,
+    link_single_d1_query_to_tables,
+    reconcile_d1_tables,
+    reconcile_d1_tables_for_binding,
+)
+from gristle.parsers.platforms import normalize_path, normalize_scope
 from gristle.parsers.worker_durable_objects import reconcile_worker_durable_objects
 from gristle.parsers.worker_entry_points import reconcile_worker_entry_points
 from gristle.parsers.worker_secrets import collect_dev_vars_templates, reconcile_worker_secrets
@@ -109,8 +119,75 @@ def collect_wrangler_configs(repo_path: str | Path) -> list[ParsedWorkerConfig]:
     return configs
 
 
+def _write_d1_tables_to_batch(
+    batch: BatchCollector,
+    bundles: list[ReconciledWorkerD1Tables],
+) -> tuple[int, int]:
+    """Queue ``D1Table`` and ``D1Column`` nodes plus ``HAS_D1_TABLE``, ``DEFINES_D1_TABLE``,
+    and ``HAS_D1_COLUMN`` edges."""
+    tables_total = 0
+    columns_total = 0
+    for bundle in bundles:
+        wc_id = bundle.worker_config_id
+        for bs in bundle.bindings:
+            for tbl in bs.tables:
+                batch.add_node(
+                    "D1Table",
+                    {
+                        "id": tbl.id,
+                        "name": tbl.name,
+                        "scope": tbl.scope,
+                        "config_file_path": tbl.config_file_path,
+                        "binding_name": tbl.binding_name,
+                        "database_name": tbl.database_name,
+                        "migrations_dir": tbl.migrations_dir,
+                        "file_path": tbl.file_path,
+                        "created_in": tbl.created_in,
+                        "last_modified_in": tbl.last_modified_in,
+                        "migration_files": tbl.migration_files,
+                        "primary_key": tbl.primary_key,
+                        "indexes": tbl.indexes,
+                        "index_names": tbl.index_names,
+                        "column_count": len(tbl.columns),
+                        "without_rowid": tbl.without_rowid,
+                        "strict": tbl.strict,
+                        "sql_resolved": tbl.sql_resolved,
+                    },
+                )
+                batch.add_relationship("HAS_D1_TABLE", wc_id, tbl.id)
+                if tbl.binding_node_id:
+                    batch.add_relationship("DEFINES_D1_TABLE", tbl.binding_node_id, tbl.id)
+                tables_total += 1
+                for col in tbl.columns:
+                    batch.add_node(
+                        "D1Column",
+                        {
+                            "id": col.id,
+                            "name": col.name,
+                            "table_name": col.table_name,
+                            "scope": col.scope,
+                            "binding_name": col.binding_name,
+                            "file_path": col.file_path,
+                            "type": col.col_type,
+                            "nullable": col.nullable,
+                            "primary_key": col.primary_key,
+                            "unique": col.unique,
+                            "indexed": col.indexed,
+                            "has_default": col.has_default,
+                            "default_value": col.default_value,
+                            "references": col.references,
+                            "ordinal": col.ordinal,
+                            "renamed_from": col.renamed_from,
+                        },
+                    )
+                    batch.add_relationship("HAS_D1_COLUMN", tbl.id, col.id)
+                    columns_total += 1
+    return tables_total, columns_total
+
+
 def _write_d1_queries_to_batch(batch: BatchCollector, bundles: list[ReconciledWorkerD1Queries]) -> int:
-    """Queue ``D1Query`` nodes and ``HAS_D1_QUERY``/``EXECUTES_D1_QUERY``/``RUNS_ON_BINDING`` edges."""
+    """Queue ``D1Query`` nodes and ``HAS_D1_QUERY``/``EXECUTES_D1_QUERY``/``RUNS_ON_BINDING``/
+    ``READS_D1_TABLE``/``WRITES_D1_TABLE`` edges."""
     total = 0
     for d1_bundle in bundles:
         wc_id = d1_bundle.worker_config_id
@@ -133,6 +210,12 @@ def _write_d1_queries_to_batch(batch: BatchCollector, bundles: list[ReconciledWo
                     "operation": dq.operation,
                     "tables_read": dq.tables_read,
                     "tables_written": dq.tables_written,
+                    "missing_tables_read": dq.missing_tables_read,
+                    "missing_tables_written": dq.missing_tables_written,
+                    "unverified_tables": dq.unverified_tables,
+                    "unverified_tables_read": dq.unverified_tables_read,
+                    "unverified_tables_written": dq.unverified_tables_written,
+                    "has_unknown_table": dq.has_unknown_table,
                     "interpolates": dq.interpolates,
                     "interpolation_kinds": dq.interpolation_kinds,
                     "interpolation_exprs": dq.interpolation_exprs,
@@ -148,6 +231,10 @@ def _write_d1_queries_to_batch(batch: BatchCollector, bundles: list[ReconciledWo
             batch.add_relationship("EXECUTES_D1_QUERY", dq.caller_node_id, dq.id)
             if dq.binding_node_id:
                 batch.add_relationship("RUNS_ON_BINDING", dq.id, dq.binding_node_id)
+            for tid in dq.table_read_ids:
+                batch.add_relationship("READS_D1_TABLE", dq.id, tid)
+            for tid in dq.table_write_ids:
+                batch.add_relationship("WRITES_D1_TABLE", dq.id, tid)
             total += 1
     return total
 
@@ -192,7 +279,16 @@ class WranglerExtractor:
                 import_resolver=import_resolver,
             )
         }
-        d1_by_wc = {d1.worker_config_id: d1 for d1 in reconcile_d1_queries(reconciled, files_list)}
+        d1_table_bundles = reconcile_d1_tables(reconciled, self._repo_path)
+        d1_tables_by_wc = {tb.worker_config_id: tb for tb in d1_table_bundles}
+        d1_schema_by_binding_id: dict[str, ReconciledBindingD1Schema] = {}
+        for tb in d1_table_bundles:
+            for bs in tb.bindings:
+                d1_schema_by_binding_id[bs.binding_id] = bs
+
+        d1_query_bundles = reconcile_d1_queries(reconciled, files_list)
+        link_d1_queries_to_tables(d1_query_bundles, d1_table_bundles)
+        d1_by_wc = {d1.worker_config_id: d1 for d1 in d1_query_bundles}
 
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         repo_node_id = f"repo::{self.graph.repo_id}"
@@ -204,6 +300,8 @@ class WranglerExtractor:
         secret_uses_total = 0
         durable_objects_total = 0
         do_migrations_total = 0
+        d1_tables_total = 0
+        d1_columns_total = 0
         d1_queries_total = 0
         promoted_funcs: list[dict[str, str]] = []
         seen_promoted: set[str] = set()
@@ -244,6 +342,7 @@ class WranglerExtractor:
             batch.add_relationship("HAS_WORKER_CONFIG", repo_node_id, wc_id)
 
             for b in item.bindings:
+                d1_schema = d1_schema_by_binding_id.get(b.id)
                 batch.add_node(
                     "Binding",
                     {
@@ -261,6 +360,15 @@ class WranglerExtractor:
                         "env_type": b.env_type,
                         "env_file_path": b.env_file_path,
                         "used_by_count": b.used_by_count,
+                        "migrations_dir": b.migrations_dir,
+                        "migrations_pattern": b.migrations_pattern,
+                        "migration_files": d1_schema.migration_files if d1_schema else [],
+                        "dropped_d1_tables": d1_schema.dropped_tables if d1_schema else [],
+                        "unresolved_migrations": (
+                            [u.format_entry() for u in d1_schema.unresolved_migrations] if d1_schema else []
+                        ),
+                        "unresolved_created_tables": (d1_schema.unresolved_created_tables if d1_schema else []),
+                        "migrations_resolved": d1_schema.migrations_resolved if d1_schema else True,
                     },
                 )
                 if b.in_wrangler:
@@ -385,6 +493,12 @@ class WranglerExtractor:
                     batch.add_relationship("HAS_DO_MIGRATION", wc_id, mig.id)
                     do_migrations_total += 1
 
+            d1_table_bundle = d1_tables_by_wc.get(wc_id)
+            if d1_table_bundle is not None:
+                t_cnt, c_cnt = _write_d1_tables_to_batch(batch, [d1_table_bundle])
+                d1_tables_total += t_cnt
+                d1_columns_total += c_cnt
+
             d1_bundle = d1_by_wc.get(wc_id)
             if d1_bundle is not None:
                 d1_queries_total += _write_d1_queries_to_batch(batch, [d1_bundle])
@@ -393,15 +507,15 @@ class WranglerExtractor:
 
         # Promote cross-file Worker handler functions to entry points in one batched update.
         if promoted_funcs:
-            bs = settings.ingestion_batch_size
-            for i in range(0, len(promoted_funcs), bs):
+            batch_size = settings.ingestion_batch_size
+            for i in range(0, len(promoted_funcs), batch_size):
                 self.graph.execute(
                     "UNWIND $items AS item "
                     "MATCH (f:Function) WHERE f.id = item.id "
                     "SET f.is_entry_point = true, "
                     "    f.entry_point_reason = CASE WHEN coalesce(f.entry_point_reason, '') = '' "
                     "        THEN item.reason ELSE f.entry_point_reason END",
-                    {"items": promoted_funcs[i : i + bs]},
+                    {"items": promoted_funcs[i : i + batch_size]},
                 )
 
         return WranglerExtractionResult(
@@ -414,6 +528,8 @@ class WranglerExtractor:
             secret_uses_created=secret_uses_total,
             durable_objects_found=durable_objects_total,
             do_migrations_found=do_migrations_total,
+            d1_tables_found=d1_tables_total,
+            d1_columns_found=d1_columns_total,
             d1_queries_found=d1_queries_total,
             nodes_created=counts["nodes_created"],
             relationships_created=counts["relationships_created"],
@@ -429,8 +545,11 @@ class WranglerExtractor:
             "RETURN w.id AS wc_id, w.file_path AS wc_file_path, w.scope AS scope, "
             "coalesce(w.parse_error, false) AS parse_error, "
             "b.id AS b_id, b.name AS b_name, b.kind AS b_kind, "
+            "coalesce(b.resource, '') AS b_resource, "
             "coalesce(b.in_wrangler, true) AS in_wrangler, "
-            "coalesce(b.env, '') AS b_env, coalesce(b.env_type, '') AS env_type"
+            "coalesce(b.env, '') AS b_env, coalesce(b.env_type, '') AS env_type, "
+            "coalesce(b.migrations_dir, '') AS migrations_dir, "
+            "coalesce(b.migrations_pattern, '') AS migrations_pattern"
         ).records
         by_wc: dict[str, ReconciledWorkerConfig] = {}
         for row in rows:
@@ -455,30 +574,254 @@ class WranglerExtractor:
                         id=b_id,
                         name=row.get("b_name") or "",
                         kind=row.get("b_kind") or "",
+                        resource=row.get("b_resource") or "",
                         scope=rc.config.scope,
                         in_wrangler=bool(row.get("in_wrangler")),
                         env=row.get("b_env") or "",
                         env_type=row.get("env_type") or "",
+                        migrations_dir=row.get("migrations_dir") or "",
+                        migrations_pattern=row.get("migrations_pattern") or "",
                     )
                 )
         return list(by_wc.values())
+
+    def _load_d1_table_maps_from_graph(
+        self,
+        binding_ids: set[str],
+    ) -> dict[str, tuple[dict[str, str], bool, bool, frozenset[str]]]:
+        """Load ``binding_id -> ({table_name_lower: table_id}, has_migrations, migrations_resolved,
+        unresolved_created_tables)`` from FalkorDB."""
+        if not binding_ids:
+            return {}
+        out: dict[str, tuple[dict[str, str], bool, bool, frozenset[str]]] = {}
+        rows = self.graph.execute(
+            "UNWIND $bids AS bid "
+            "MATCH (b:Binding {id: bid}) "
+            "OPTIONAL MATCH (b)-[:DEFINES_D1_TABLE]->(t:D1Table) "
+            "RETURN b.id AS bid, coalesce(b.migration_files, []) AS migration_files, "
+            "coalesce(b.migrations_resolved, false) AS migrations_resolved, "
+            "coalesce(b.unresolved_created_tables, []) AS unresolved_created_tables, "
+            "t.id AS tid, t.name AS tname",
+            {"bids": sorted(binding_ids)},
+        ).records
+        for row in rows:
+            bid = row.get("bid")
+            if not bid:
+                continue
+            m_resolved = bool(row.get("migrations_resolved", False))
+            has_migs_row = bool(row.get("migration_files")) or not m_resolved
+            unres_created = frozenset(str(x).lower() for x in (row.get("unresolved_created_tables") or []))
+            tmap, has_migs, prev_resolved, prev_unres = out.get(
+                bid,
+                ({}, has_migs_row, m_resolved, unres_created),
+            )
+            tid = row.get("tid")
+            tname = row.get("tname")
+            if tid and tname:
+                tmap[str(tname).lower()] = str(tid)
+            out[bid] = (tmap, has_migs or has_migs_row, prev_resolved and m_resolved, prev_unres | unres_created)
+        return out
 
     def refresh_d1_queries_for_file(
         self,
         parsed: ParsedFile,
         reconciled_configs: list[ReconciledWorkerConfig] | None = None,
     ) -> dict[str, int]:
-        """Re-extract and link ``D1Query`` nodes for one incrementally updated file.
-
-        Assumes stale ``D1Query`` nodes for ``parsed.path`` were already deleted by
-        ``IngestionPipeline._delete_file_nodes``.
-        """
+        """Re-extract and link ``D1Query`` nodes (including ``READS_D1_TABLE`` / ``WRITES_D1_TABLE``)
+        for one incrementally updated code file."""
         if parsed.is_test_file or not parsed.d1_queries:
             return {"nodes_created": 0, "relationships_created": 0}
         configs = reconciled_configs if reconciled_configs else self._load_worker_configs_from_graph()
         if not configs:
             return {"nodes_created": 0, "relationships_created": 0}
         bundles = reconcile_d1_queries(configs, [parsed])
+        binding_ids = {q.binding_node_id for b in bundles for q in b.queries if q.binding_node_id}
+        table_maps = self._load_d1_table_maps_from_graph(binding_ids)
+        for bundle in bundles:
+            for q in bundle.queries:
+                if q.binding_node_id and q.binding_node_id in table_maps:
+                    tmap, has_migs, m_resolved, unres_created = table_maps[q.binding_node_id]
+                    link_single_d1_query_to_tables(
+                        q,
+                        table_id_by_lower_name=tmap,
+                        has_migrations=has_migs,
+                        migrations_resolved=m_resolved,
+                        unresolved_created_tables=unres_created,
+                    )
         batch = BatchCollector(self.graph, settings.ingestion_batch_size)
         _write_d1_queries_to_batch(batch, bundles)
         return batch.flush()
+
+    def refresh_d1_tables_for_migration(
+        self,
+        migration_path: str,
+        reconciled_configs: list[ReconciledWorkerConfig] | None = None,
+    ) -> dict[str, int]:
+        """Replay D1 migrations for any D1 binding whose ``migrations_dir`` contains *migration_path*,
+        replacing its ``D1Table`` / ``D1Column`` nodes and re-linking existing ``D1Query`` nodes."""
+        norm_fp = normalize_path(migration_path)
+        parent_dir = "." if "/" not in norm_fp else norm_fp.rsplit("/", 1)[0]
+        configs = reconciled_configs if reconciled_configs else self._load_worker_configs_from_graph()
+        if not configs:
+            return {"nodes_created": 0, "relationships_created": 0}
+
+        targets: list[tuple[ReconciledWorkerConfig, ReconciledBinding]] = []
+        for rc in configs:
+            if rc.config.parse_error:
+                continue
+            for b in _select_primary_d1_bindings(rc.bindings):
+                if not b.migrations_dir:
+                    continue
+                norm_dir = normalize_path(b.migrations_dir)
+                if norm_dir == parent_dir or (
+                    b.migrations_pattern and (norm_dir == "." or norm_fp.startswith(norm_dir + "/"))
+                ):
+                    targets.append((rc, b))
+        if not targets:
+            return {"nodes_created": 0, "relationships_created": 0}
+
+        batch = BatchCollector(self.graph, settings.ingestion_batch_size)
+        query_prop_updates: list[dict[str, object]] = []
+
+        for rc, binding in targets:
+            # 1. Remove old D1Column and D1Table nodes for this binding (two non-nullable FalkorDB deletes).
+            self.graph.execute(
+                "MATCH (b:Binding {id: $bid})-[:DEFINES_D1_TABLE]->(t:D1Table)-[:HAS_D1_COLUMN]->(c:D1Column) "
+                "DETACH DELETE c",
+                {"bid": binding.id},
+            )
+            self.graph.execute(
+                "MATCH (b:Binding {id: $bid})-[:DEFINES_D1_TABLE]->(t:D1Table) DETACH DELETE t",
+                {"bid": binding.id},
+            )
+
+            # 2. Replay all current *.sql migrations in Wrangler migration order from disk.
+            schema = reconcile_d1_tables_for_binding(
+                binding,
+                config_file_path=rc.config.file_path,
+                repo_path=self._repo_path,
+            )
+
+            # 3. Refresh migration metadata on the Binding node.
+            self.graph.execute(
+                "MATCH (b:Binding {id: $bid}) "
+                "SET b.migration_files = $migration_files, "
+                "    b.dropped_d1_tables = $dropped_tables, "
+                "    b.unresolved_migrations = $unresolved_migrations, "
+                "    b.unresolved_created_tables = $unresolved_created_tables, "
+                "    b.migrations_resolved = $migrations_resolved",
+                {
+                    "bid": binding.id,
+                    "migration_files": schema.migration_files,
+                    "dropped_tables": schema.dropped_tables,
+                    "unresolved_migrations": [u.format_entry() for u in schema.unresolved_migrations],
+                    "unresolved_created_tables": schema.unresolved_created_tables,
+                    "migrations_resolved": schema.migrations_resolved,
+                },
+            )
+
+            # 4. Queue recreated D1Table & D1Column nodes and edges.
+            _write_d1_tables_to_batch(
+                batch, [ReconciledWorkerD1Tables(worker_config_id=rc.worker_config_id, bindings=[schema])]
+            )
+
+            # 5. Re-link existing D1Query nodes on this binding against the new D1Table schema.
+            table_map = {t.name.lower(): t.id for t in schema.tables}
+            has_migrations = bool(schema.migration_files) or not schema.migrations_resolved
+            m_resolved = schema.migrations_resolved
+            unres_created_lower = {n.lower() for n in schema.unresolved_created_tables}
+            q_rows = self.graph.execute(
+                "MATCH (q:D1Query)-[:RUNS_ON_BINDING]->(b:Binding {id: $bid}) "
+                "RETURN q.id AS id, coalesce(q.tables_read, []) AS tables_read, "
+                "coalesce(q.tables_written, []) AS tables_written",
+                {"bid": binding.id},
+            ).records
+
+            def _record_ci(bucket: dict[str, str], name: str) -> None:
+                key = name.lower()
+                existing = bucket.get(key)
+                if existing is None or (name.islower() and not existing.islower()):
+                    bucket[key] = name
+
+            for row in q_rows:
+                qid = row.get("id")
+                if not qid:
+                    continue
+                reads = list(row.get("tables_read") or [])
+                writes = list(row.get("tables_written") or [])
+                read_ids: list[str] = []
+                write_ids: list[str] = []
+                missing_r: dict[str, str] = {}
+                missing_w: dict[str, str] = {}
+                unverified_r: dict[str, str] = {}
+                unverified_w: dict[str, str] = {}
+                unverified_all: dict[str, str] = {}
+                has_unk = False
+                for tname in reads:
+                    if tname == "unknown":
+                        has_unk = True
+                        continue
+                    t_str = str(tname)
+                    lower = t_str.lower()
+                    tid = table_map.get(lower)
+                    if tid is not None:
+                        if tid not in read_ids:
+                            read_ids.append(tid)
+                    elif lower in SQLITE_SYSTEM_TABLES:
+                        continue
+                    elif has_migrations:
+                        if m_resolved and lower not in unres_created_lower:
+                            _record_ci(missing_r, t_str)
+                        else:
+                            _record_ci(unverified_r, t_str)
+                            _record_ci(unverified_all, t_str)
+                for tname in writes:
+                    if tname == "unknown":
+                        has_unk = True
+                        continue
+                    t_str = str(tname)
+                    lower = t_str.lower()
+                    tid = table_map.get(lower)
+                    if tid is not None:
+                        if tid not in write_ids:
+                            write_ids.append(tid)
+                    elif lower in SQLITE_SYSTEM_TABLES:
+                        continue
+                    elif has_migrations:
+                        if m_resolved and lower not in unres_created_lower:
+                            _record_ci(missing_w, t_str)
+                        else:
+                            _record_ci(unverified_w, t_str)
+                            _record_ci(unverified_all, t_str)
+                for tid in sorted(read_ids):
+                    batch.add_relationship("READS_D1_TABLE", str(qid), tid)
+                for tid in sorted(write_ids):
+                    batch.add_relationship("WRITES_D1_TABLE", str(qid), tid)
+                query_prop_updates.append(
+                    {
+                        "id": str(qid),
+                        "missing_tables_read": sorted(missing_r.values(), key=str.lower),
+                        "missing_tables_written": sorted(missing_w.values(), key=str.lower),
+                        "unverified_tables": sorted(unverified_all.values(), key=str.lower),
+                        "unverified_tables_read": sorted(unverified_r.values(), key=str.lower),
+                        "unverified_tables_written": sorted(unverified_w.values(), key=str.lower),
+                        "has_unknown_table": has_unk,
+                    }
+                )
+
+        counts = batch.flush()
+        if query_prop_updates:
+            batch_size = settings.ingestion_batch_size
+            for i in range(0, len(query_prop_updates), batch_size):
+                self.graph.execute(
+                    "UNWIND $items AS item "
+                    "MATCH (q:D1Query {id: item.id}) "
+                    "SET q.missing_tables_read = item.missing_tables_read, "
+                    "    q.missing_tables_written = item.missing_tables_written, "
+                    "    q.unverified_tables = item.unverified_tables, "
+                    "    q.unverified_tables_read = item.unverified_tables_read, "
+                    "    q.unverified_tables_written = item.unverified_tables_written, "
+                    "    q.has_unknown_table = item.has_unknown_table",
+                    {"items": query_prop_updates[i : i + batch_size]},
+                )
+        return counts
