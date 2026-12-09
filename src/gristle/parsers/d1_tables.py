@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import stat
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -1937,6 +1938,40 @@ def resolve_d1_migration_pattern(
 # ------------------------------------------------------------------
 
 
+def _is_link_or_junction(path: Path | os.DirEntry[str]) -> bool:
+    """Return ``True`` when *path* is a symlink or a Windows directory junction.
+
+    Checks ``is_symlink()``, Python 3.12+'s ``is_junction()``, and (for Python <3.12 on
+    Windows) ``FILE_ATTRIBUTE_REPARSE_POINT`` via ``lstat``. Returns ``False`` if *path*
+    does not exist.
+    """
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return False
+
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            return False
+        return False
+
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_flag:
+        try:
+            st = path.stat(follow_symlinks=False) if isinstance(path, os.DirEntry) else os.lstat(path)
+            return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+    return False
+
+
 def _collect_d1_migration_files_with_status(
     repo_path: str | Path,
     migrations_dir: str,
@@ -1948,7 +1983,7 @@ def _collect_d1_migration_files_with_status(
 ) -> tuple[list[tuple[str, str]], list[str], list[UnresolvedMigrationStmt]]:
     """Discover and read D1 migration files in Wrangler's exact ``compareMigrationPaths``
     order, honoring case-sensitive ``.sql``, ``migrations_pattern``, repo-root containment,
-    and ``settings.max_file_size_bytes``.
+    no symlink/junction traversal, and ``settings.max_file_size_bytes``.
 
     Returns ``(loaded_files, all_matched_file_paths, unresolved_errors)``.
     """
@@ -1984,7 +2019,32 @@ def _collect_d1_migration_files_with_status(
         )
 
     root = Path(repo_path).resolve()
-    target = (root / migrations_dir).resolve()
+    norm_dir = normalize_path(migrations_dir)
+    raw_target = root if norm_dir == "." else root / norm_dir
+
+    # Reject symlinks or Windows junctions anywhere along the migrations_dir path itself.
+    if norm_dir != ".":
+        probe = root
+        for seg in norm_dir.split("/"):
+            probe = probe / seg
+            if _is_link_or_junction(probe):
+                rel_probe = normalize_path(str(probe.relative_to(root)))
+                return (
+                    [],
+                    [],
+                    [
+                        UnresolvedMigrationStmt(
+                            rel_probe,
+                            1,
+                            "",
+                            f"Symlink or junction '{rel_probe}' in migrations_dir is not followed",
+                        )
+                    ],
+                )
+            if not probe.exists():
+                return [], [], []
+
+    target = raw_target.resolve()
     try:
         target.relative_to(root)
     except ValueError:
@@ -1993,40 +2053,85 @@ def _collect_d1_migration_files_with_status(
         return [], [], []
 
     matched: list[tuple[str, Path]] = []
+    errors: list[UnresolvedMigrationStmt] = []
     stack: list[tuple[Path, str]] = [(target, "")]
+    visited_dirs: set[tuple[int, int]] = set()
+    try:
+        root_st = os.lstat(target)
+        if root_st.st_ino:
+            visited_dirs.add((root_st.st_dev, root_st.st_ino))
+    except OSError:
+        pass
+
     while stack:
         cur_dir, rel_prefix = stack.pop()
         try:
-            entries = list(cur_dir.iterdir())
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
         except OSError:
             continue
         for entry in entries:
             child_rel = entry.name if not rel_prefix else f"{rel_prefix}/{entry.name}"
-            if entry.is_dir():
-                if entry.name in settings.excluded_dirs:
-                    continue
+            entry_path = Path(entry.path)
+            if _is_link_or_junction(entry):
+                # Wrangler's listFilesRelative uses Dirent.isDirectory()/isFile(), which are
+                # false for symlinks/junctions. Never follow links (prevents directory-link
+                # cycles and duplicate DDL replays) and mark matching links unresolved.
+                if (
+                    _match_migration_glob(child_rel, dir_rel_pattern)
+                    or _dir_prefix_could_match(child_rel, dir_rel_pattern)
+                    or entry.name.endswith(".sql")
+                ):
+                    try:
+                        rel_entry = normalize_path(str(entry_path.relative_to(root)))
+                    except ValueError:
+                        rel_entry = normalize_path(f"{norm_dir}/{child_rel}" if norm_dir != "." else child_rel)
+                    errors.append(
+                        UnresolvedMigrationStmt(
+                            rel_entry,
+                            1,
+                            "",
+                            f"Symlink or junction '{rel_entry}' inside migrations_dir is not followed",
+                        )
+                    )
+                continue
+
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+
+            if is_dir:
+                # Do NOT skip settings.excluded_dirs inside migrations_dir (Wrangler walks them).
                 if _dir_prefix_could_match(child_rel, dir_rel_pattern):
                     try:
-                        entry.resolve().relative_to(root)
-                    except (OSError, ValueError):
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_ino:
+                            dir_key = (st.st_dev, st.st_ino)
+                            if dir_key in visited_dirs:
+                                continue
+                            visited_dirs.add(dir_key)
+                    except OSError:
                         continue
-                    stack.append((entry, child_rel))
-            elif entry.is_file() and _match_migration_glob(child_rel, dir_rel_pattern):
-                matched.append((child_rel, entry))
+                    stack.append((entry_path, child_rel))
+            elif is_file and _match_migration_glob(child_rel, dir_rel_pattern):
+                matched.append((child_rel, entry_path))
 
     matched.sort(key=lambda pair: migration_path_sort_key(pair[0]))
 
     size_limit = settings.max_file_size_bytes if max_file_size_bytes is None else max_file_size_bytes
     loaded: list[tuple[str, str]] = []
     all_paths: list[str] = []
-    errors: list[UnresolvedMigrationStmt] = []
-    for _, entry in matched:
+    for _, entry_path in matched:
         try:
-            # Verify symlinks cannot escape repository root.
-            resolved_entry = entry.resolve()
+            # Belt-and-suspenders: confirm regular file stays inside repo root.
+            if _is_link_or_junction(entry_path):
+                continue
+            resolved_entry = entry_path.resolve()
             resolved_entry.relative_to(root)
-            rel = normalize_path(str(entry.relative_to(root)))
-            file_size = os.path.getsize(resolved_entry)
+            rel = normalize_path(str(entry_path.relative_to(root)))
+            file_size = os.lstat(entry_path).st_size
         except (OSError, ValueError):
             continue
         all_paths.append(rel)
@@ -2041,9 +2146,10 @@ def _collect_d1_migration_files_with_status(
             )
             continue
         try:
-            loaded.append((rel, read_text_file(str(entry))))
+            loaded.append((rel, read_text_file(str(entry_path))))
         except OSError as exc:
             errors.append(UnresolvedMigrationStmt(rel, 1, "", f"Failed to read migration file: {exc}"))
+    errors.sort(key=lambda u: (u.file_path, u.line, u.reason))
     return loaded, all_paths, errors
 
 

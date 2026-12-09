@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -892,3 +895,211 @@ export async function queries(env: Env) {
         q = query_bundles[0].queries[0]
         assert q.missing_tables_read == []
         assert q.unverified_tables == ["skipped_tbl"]
+
+    def test_directory_link_loop_and_linked_migrations_dir_not_followed_and_marked_unresolved(self, tmp_path: Path):
+        # 1. Directory link loop inside migrations_dir with migrations_pattern = "migrations/**/*.sql":
+        #    migrations/a/back -> migrations. Must NOT loop or duplicate 1_x.sql, and MUST mark unresolved.
+        migs = tmp_path / "migrations"
+        sub_a = migs / "a"
+        sub_a.mkdir(parents=True)
+        (migs / "1_x.sql").write_text("CREATE TABLE items (id TEXT PRIMARY KEY);\n", encoding="utf-8")
+
+        back_link = sub_a / "back"
+        created_junction = False
+        if sys.platform == "win32":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(back_link), str(migs)],
+                check=True,
+                capture_output=True,
+            )
+            created_junction = True
+        else:
+            back_link.symlink_to(migs, target_is_directory=True)
+
+        try:
+            cfg = parse_wrangler_config(
+                "wrangler.toml",
+                """
+name = "loop-worker"
+main = "src/index.ts"
+[[d1_databases]]
+binding = "DB"
+database_name = "loop-db"
+migrations_dir = "migrations"
+migrations_pattern = "migrations/**/*.sql"
+""",
+            )
+            reconciled_cfgs = reconcile_worker_bindings([cfg], [])
+            bundles = reconcile_d1_tables(reconciled_cfgs, tmp_path)
+            bs = bundles[0].bindings[0]
+
+            assert bs.migration_files == ["migrations/1_x.sql"]
+            assert [t.name for t in bs.tables] == ["items"]
+            assert bs.migrations_resolved is False
+            assert len(bs.unresolved_migrations) == 1
+            assert bs.unresolved_migrations[0].file_path == "migrations/a/back"
+            assert "Symlink or junction" in bs.unresolved_migrations[0].reason
+            assert "not followed" in bs.unresolved_migrations[0].reason
+        finally:
+            if created_junction:
+                os.rmdir(back_link)
+            elif back_link.is_symlink():
+                back_link.unlink()
+
+        # 2. A symlink/junction at migrations_dir itself must not be followed and must be marked unresolved.
+        real_dir = tmp_path / "real_migs"
+        real_dir.mkdir()
+        (real_dir / "0001_init.sql").write_text("CREATE TABLE secret_tbl (id TEXT PRIMARY KEY);\n", encoding="utf-8")
+        linked_migs = tmp_path / "linked_migs"
+        created_dir_junction = False
+        if sys.platform == "win32":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(linked_migs), str(real_dir)],
+                check=True,
+                capture_output=True,
+            )
+            created_dir_junction = True
+        else:
+            linked_migs.symlink_to(real_dir, target_is_directory=True)
+
+        try:
+            cfg2 = parse_wrangler_config(
+                "wrangler.toml",
+                """
+name = "linked-dir-worker"
+main = "src/index.ts"
+[[d1_databases]]
+binding = "DB"
+database_name = "linked-db"
+migrations_dir = "linked_migs"
+""",
+            )
+            reconciled_cfgs2 = reconcile_worker_bindings([cfg2], [])
+            bundles2 = reconcile_d1_tables(reconciled_cfgs2, tmp_path)
+            bs2 = bundles2[0].bindings[0]
+
+            assert bs2.migration_files == []
+            assert bs2.tables == []
+            assert bs2.migrations_resolved is False
+            assert len(bs2.unresolved_migrations) == 1
+            assert bs2.unresolved_migrations[0].file_path == "linked_migs"
+            assert "Symlink or junction" in bs2.unresolved_migrations[0].reason
+        finally:
+            if created_dir_junction:
+                os.rmdir(linked_migs)
+            elif linked_migs.is_symlink():
+                linked_migs.unlink()
+
+    def test_symlinked_sql_file_is_not_followed_and_marked_unresolved(self, tmp_path: Path, monkeypatch):
+        migs = tmp_path / "migrations"
+        migs.mkdir()
+        (migs / "0001_real.sql").write_text("CREATE TABLE real_tbl (id TEXT PRIMARY KEY);\n", encoding="utf-8")
+        outside = tmp_path / "other.sql"
+        outside.write_text("CREATE TABLE linked_tbl (id TEXT PRIMARY KEY);\n", encoding="utf-8")
+
+        link_sql = migs / "0002_link.sql"
+        created_real_symlink = False
+        try:
+            link_sql.symlink_to(outside)
+            created_real_symlink = True
+        except OSError:
+            # Windows hosts without Developer Mode / SeCreateSymbolicLinkPrivilege reject file
+            # symlinks (WinError 1314). Keep a real file in place and wrap os.scandir so the
+            # exact DirEntry.is_symlink() / follow_symlinks=False branch is still exercised live.
+            link_sql.write_text("CREATE TABLE linked_tbl (id TEXT PRIMARY KEY);\n", encoding="utf-8")
+            real_scandir = os.scandir
+
+            class _SymlinkDirEntry:
+                def __init__(self, inner: os.DirEntry[str]) -> None:
+                    self._inner = inner
+                    self.name = inner.name
+                    self.path = inner.path
+
+                def is_symlink(self) -> bool:
+                    return True
+
+                def is_junction(self) -> bool:
+                    return False
+
+                def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                    return False
+
+                def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                    return follow_symlinks
+
+                def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                    return self._inner.stat(follow_symlinks=follow_symlinks)
+
+            class _WrappedScandir:
+                def __init__(self, path: os.PathLike[str] | str) -> None:
+                    self._cm = real_scandir(path)
+
+                def __enter__(self) -> list[object]:
+                    return [_SymlinkDirEntry(e) if e.name == "0002_link.sql" else e for e in self._cm.__enter__()]
+
+                def __exit__(self, *args: object) -> None:
+                    self._cm.__exit__(*args)
+
+            monkeypatch.setattr("gristle.parsers.d1_tables.os.scandir", lambda p: _WrappedScandir(p))
+
+        try:
+            cfg = parse_wrangler_config(
+                "wrangler.toml",
+                'name = "symlink-sql"\nmain = "src/index.ts"\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "app-db"\n',
+            )
+            pf = TypeScriptParser().parse_file(
+                "src/index.ts",
+                "export async function q(env: Env) {\n"
+                "  await env.DB.prepare('SELECT id FROM real_tbl').all();\n"
+                "  await env.DB.prepare('SELECT id FROM linked_tbl').all();\n"
+                "}\n",
+            )
+            reconciled_cfgs = reconcile_worker_bindings([cfg], [pf])
+            table_bundles = reconcile_d1_tables(reconciled_cfgs, tmp_path)
+            query_bundles = reconcile_d1_queries(reconciled_cfgs, [pf])
+            link_d1_queries_to_tables(query_bundles, table_bundles)
+
+            bs = table_bundles[0].bindings[0]
+            assert bs.migration_files == ["migrations/0001_real.sql"]
+            assert [t.name for t in bs.tables] == ["real_tbl"]
+            assert bs.migrations_resolved is False
+            assert len(bs.unresolved_migrations) == 1
+            assert bs.unresolved_migrations[0].file_path == "migrations/0002_link.sql"
+            assert "Symlink or junction" in bs.unresolved_migrations[0].reason
+            assert "not followed" in bs.unresolved_migrations[0].reason
+
+            # Because migration replay is incomplete, query on linked_tbl is unverified, NEVER missing.
+            qs = query_bundles[0].queries
+            assert qs[0].table_read_ids == ["d1_table::wrangler.toml::DB::real_tbl"]
+            assert qs[1].missing_tables_read == []
+            assert qs[1].unverified_tables == ["linked_tbl"]
+        finally:
+            if created_real_symlink and link_sql.is_symlink():
+                link_sql.unlink()
+
+    def test_excluded_dirs_like_build_are_not_skipped_inside_migrations_dir(self, tmp_path: Path):
+        build_sub = tmp_path / "migrations" / "build"
+        build_sub.mkdir(parents=True)
+        (build_sub / "0001_init.sql").write_text(
+            "CREATE TABLE built_tbl (id TEXT PRIMARY KEY, label TEXT NOT NULL);\n",
+            encoding="utf-8",
+        )
+        cfg = parse_wrangler_config(
+            "wrangler.toml",
+            """
+name = "build-dir-worker"
+main = "src/index.ts"
+[[d1_databases]]
+binding = "DB"
+database_name = "app-db"
+migrations_dir = "migrations"
+migrations_pattern = "migrations/**/*.sql"
+""",
+        )
+        reconciled_cfgs = reconcile_worker_bindings([cfg], [])
+        bundles = reconcile_d1_tables(reconciled_cfgs, tmp_path)
+        bs = bundles[0].bindings[0]
+
+        assert bs.migrations_resolved is True
+        assert bs.migration_files == ["migrations/build/0001_init.sql"]
+        assert [t.name for t in bs.tables] == ["built_tbl"]
