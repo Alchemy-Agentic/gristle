@@ -190,9 +190,10 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
     The returned ``status`` is:
     - ``"success"`` when every attempted file parsed and built cleanly;
     - ``"partial"`` when one or more files failed to read, parse, or build
-      (listed in ``unparsed_files`` with ``files_unparsed``) while other files
-      succeeded;
-    - ``"failed"`` when files were attempted and ``files_processed == 0``.
+      (listed in ``unparsed_files`` with ``files_unparsed``) while other source
+      files succeeded (or only doc files failed); ``"error"`` is not set;
+    - ``"failed"`` when source files were attempted and ``files_processed == 0``;
+      also sets ``"error"`` with a cleaned summary message.
 
     Args:
         repo_path: Absolute path to the repository root directory.
@@ -241,8 +242,9 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
 
     from gristle.ingestion.pipeline import compute_ingest_status
 
-    return {
-        "status": compute_ingest_status(result),
+    status = compute_ingest_status(result)
+    payload: dict[str, Any] = {
+        "status": status,
         "repo_id": rid,
         "files_processed": result.files_processed,
         "files_skipped": result.files_skipped,
@@ -266,6 +268,9 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
         "duration_ms": duration_ms,
         "errors": result.errors[:10] if result.errors else [],
     }
+    if status == "failed":
+        payload["error"] = f"no files could be parsed ({result.files_unparsed} unparsed)"
+    return payload
 
 
 def _ambiguity(engine: QueryEngine, name: str, shown: str | None = None, cap: int = 10) -> dict[str, Any]:
@@ -380,9 +385,10 @@ async def gristle_ingest_github(
     The returned ``status`` is:
     - ``"success"`` when every attempted file parsed and built cleanly;
     - ``"partial"`` when one or more files failed to read, parse, or build
-      (listed in ``unparsed_files`` with ``files_unparsed``) while other files
-      succeeded;
-    - ``"failed"`` when files were attempted and ``files_processed == 0``.
+      (listed in ``unparsed_files`` with ``files_unparsed``) while other source
+      files succeeded (or only doc files failed); ``"error"`` is not set;
+    - ``"failed"`` when source files were attempted and ``files_processed == 0``;
+      also sets ``"error"`` with a cleaned summary message.
 
     Args:
         repo_url: GitHub repository — either "owner/repo" or a full URL
@@ -472,8 +478,9 @@ async def gristle_ingest_github(
 
         from gristle.ingestion.pipeline import compute_ingest_status
 
-        return {
-            "status": compute_ingest_status(result),
+        status = compute_ingest_status(result)
+        payload: dict[str, Any] = {
+            "status": status,
             "repo_id": rid,
             "graph_name": graph.graph_name,
             "schema_version": GRAPH_SCHEMA_VERSION,
@@ -496,6 +503,9 @@ async def gristle_ingest_github(
             "duration_ms": clone_ms + ingest_ms,
             "errors": result.errors[:10] if result.errors else [],
         }
+        if status == "failed":
+            payload["error"] = f"no files could be parsed ({result.files_unparsed} unparsed)"
+        return payload
     except Exception as e:
         # A git error can quote the clone URL; never let the token reach a log line
         # or the caller. The traceback is logged only when there is no token to leak.

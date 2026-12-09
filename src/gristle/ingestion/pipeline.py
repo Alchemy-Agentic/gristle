@@ -38,19 +38,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_WIN_ABS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\"`<>|;,)\]]*")
+_FILE_URL_RE = re.compile(r"file://[^\s'\"`<>|;,)\]]+", re.IGNORECASE)
+_WIN_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"`<>|;,)\]]*")
 _UNC_PATH_RE = re.compile(r"\\\\[^\s'\"`<>|;,)\]]+")
-_POSIX_HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])/(?:Users|home|tmp|var|private|etc|opt|usr|root|mnt|srv|proc|sys|app|workspace|workspaces|runner|github)/[^\s'\"`<>|;,)\]]*"
-)
+_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./-])~[\\/][^\s'\"`<>|;,)\]]*")
+_POSIX_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./:-])/(?:[^\s/'\"`<>|;,)\]]+/)+[^\s/'\"`<>|;,)\]]*")
 
 
 def _sanitize_error_reason(exc: Exception, repo_path: str = "", *, max_len: int = 200) -> str:
     """Format an exception for caller-facing diagnostics without leaking absolute host paths.
 
     For ``OSError``, uses ``exc.strerror`` (omitting ``exc.filename``). For other errors,
-    strips any forms of *repo_path* and remaining host absolute paths, collapses whitespace,
-    and truncates to *max_len* characters.
+    strips any forms of *repo_path*, ``file://`` URLs, Windows/UNC paths, home-relative
+    ``~/...`` paths, and any multi-segment POSIX paths (``/seg/seg...``), collapses
+    whitespace, and truncates to *max_len* characters.
     """
     exc_type = type(exc).__name__
     if isinstance(exc, OSError) and exc.strerror:
@@ -60,6 +61,8 @@ def _sanitize_error_reason(exc: Exception, repo_path: str = "", *, max_len: int 
         return f"{exc_type}: {detail}"
 
     msg = str(exc)
+    # Strip file:// URLs whole before repo/drive substitutions so `file:///C:/...` is never mangled.
+    msg = _FILE_URL_RE.sub("<path>", msg)
     if repo_path:
         raw_variants: set[str] = set()
         for candidate in (repo_path, str(Path(repo_path).resolve())):
@@ -77,7 +80,8 @@ def _sanitize_error_reason(exc: Exception, repo_path: str = "", *, max_len: int 
 
     msg = _WIN_ABS_PATH_RE.sub("<path>", msg)
     msg = _UNC_PATH_RE.sub("<path>", msg)
-    msg = _POSIX_HOST_PATH_RE.sub("<path>", msg)
+    msg = _HOME_PATH_RE.sub("<path>", msg)
+    msg = _POSIX_ABS_PATH_RE.sub("<path>", msg)
     msg = " ".join(msg.split())
     if len(msg) > max_len:
         msg = msg[: max_len - 3].rstrip() + "..."
@@ -87,18 +91,24 @@ def _sanitize_error_reason(exc: Exception, repo_path: str = "", *, max_len: int 
 def compute_ingest_status(result: Any) -> str:
     """Return ``'success'``, ``'partial'``, or ``'failed'`` for an ingestion result.
 
-    - ``'failed'``: at least one file failed to read/parse/build (``files_unparsed > 0``)
-      and no source files were processed (``files_processed == 0``).
-    - ``'partial'``: at least one file failed (``files_unparsed > 0``), while one or
-      more source files were processed.
+    - ``'failed'``: at least one source file failed to read/parse/build
+      (``source_files_unparsed > 0``) and no source files were processed
+      (``files_processed == 0``). Doc-only failures never trigger ``'failed'``.
+    - ``'partial'``: at least one source or doc file failed (``files_unparsed > 0``)
+      without meeting the ``'failed'`` condition.
     - ``'success'``: no files failed to read/parse/build (``files_unparsed == 0``).
     """
     unparsed = getattr(result, "files_unparsed", 0)
+    docs_unparsed = getattr(result, "docs_unparsed", 0)
     processed = getattr(result, "files_processed", 0)
     unparsed_count = unparsed if isinstance(unparsed, int) else 0
+    docs_unparsed_count = docs_unparsed if isinstance(docs_unparsed, int) else 0
     processed_count = processed if isinstance(processed, int) else 0
+    source_unparsed = max(0, unparsed_count - docs_unparsed_count)
+    if source_unparsed > 0 and processed_count == 0:
+        return "failed"
     if unparsed_count > 0:
-        return "failed" if processed_count == 0 else "partial"
+        return "partial"
     return "success"
 
 
@@ -110,6 +120,7 @@ class IngestionResult:
     files_skipped: int = 0
     # Source or doc files that failed to read, parse, or build graph nodes (path + reason, optional stale flag)
     files_unparsed: int = 0
+    docs_unparsed: int = 0
     unparsed_files: list[dict[str, Any]] = field(default_factory=list)
     # Source files left out of the graph because they exceed max_file_size_bytes
     files_too_large: list[str] = field(default_factory=list)
@@ -1134,9 +1145,12 @@ class IngestionPipeline:
         error_message: str,
         count_skipped: bool = True,
         stale: bool = False,
+        is_doc: bool = False,
     ) -> None:
         """Record a file that failed to read, parse, or build without aborting the ingest."""
         result.files_unparsed += 1
+        if is_doc:
+            result.docs_unparsed += 1
         entry: dict[str, Any] = {"path": path, "reason": reason}
         if stale:
             entry["stale"] = True
@@ -4218,6 +4232,7 @@ class IngestionPipeline:
                 reason,
                 error_message=f"Read error {wf.relative_path}: {reason}",
                 count_skipped=False,
+                is_doc=True,
             )
             return
 
@@ -4232,6 +4247,7 @@ class IngestionPipeline:
                 reason,
                 error_message=f"Doc parse error {wf.relative_path}: {reason}",
                 count_skipped=False,
+                is_doc=True,
             )
             return
 

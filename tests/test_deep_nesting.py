@@ -266,6 +266,19 @@ class TestDeepNestingAllParsers:
         assert len(pf_with_d1.d1_queries) == 1
         assert pf_with_d1.d1_queries[0].tables_read == ["tasks"]
 
+    def test_d1_comment_between_dot_and_prepare_is_not_skipped(self) -> None:
+        code = (
+            "export async function run(env: any, u: string) {\n"
+            "  return env.DB./*x*/prepare(`SELECT id FROM tasks WHERE owner = '${u}'`).all();\n"
+            "}\n"
+        )
+        parsed = TypeScriptParser().parse_file("src/commented_d1.ts", code)
+        assert len(parsed.d1_queries) == 1
+        q = parsed.d1_queries[0]
+        assert q.is_injectable is True
+        assert q.interpolation_kinds == ["raw_variable"]
+        assert q.tables_read == ["tasks"]
+
     def test_ts_deep_exemption_clauses_types_and_describe_blocks(self) -> None:
         # 450-term `||` exemption condition inside auth middleware
         or_chain = " || ".join(f"req.path === '/p{i}'" for i in range(450))
@@ -498,8 +511,8 @@ class TestPerFileFailureIsolation:
         def flaky_parse(file_path: str, content: str) -> ParsedFile | None:
             if file_path.endswith("bad_parse.ts"):
                 raise RuntimeError(
-                    f"failed on {abs_bad_parse} and /Users/alice/secret/file.ts and C:\\Users\\bob\\priv.ts "
-                    + ("z" * 300)
+                    f"failed on {abs_bad_parse} and /data/build/app/x.ts and ~/proj/x.ts "
+                    f"and file:///C:/x/y.ts and C:\\Users\\bob\\priv.ts " + ("z" * 300)
                 )
             return real_parse(file_path, content)
 
@@ -522,13 +535,44 @@ class TestPerFileFailureIsolation:
         by_path = {e["path"]: e["reason"] for e in result.unparsed_files}
         assert by_path["unreadable.ts"] == "PermissionError: Permission denied"
         assert len(by_path["bad_parse.ts"]) <= 220
+        assert "fil<path>" not in by_path["bad_parse.ts"]
 
         all_texts = [e["reason"] for e in result.unparsed_files] + list(result.errors)
         for text in all_texts:
             assert repo_str not in text, f"Leaked repo_str in: {text}"
             assert repo_posix not in text, f"Leaked repo_posix in: {text}"
-            assert "/Users/alice" not in text, f"Leaked POSIX host path in: {text}"
+            assert "/data/build/app/x.ts" not in text, f"Leaked POSIX host path in: {text}"
+            assert "~/proj/x.ts" not in text, f"Leaked home path in: {text}"
+            assert "file:///" not in text, f"Leaked file:// URL in: {text}"
             assert "C:\\Users\\bob" not in text, f"Leaked Windows host path in: {text}"
+
+        # Direct check on _sanitize_error_reason for file://, ~/..., and arbitrary /seg/seg paths.
+        from gristle.ingestion.pipeline import _sanitize_error_reason
+
+        cleaned = _sanitize_error_reason(
+            RuntimeError("bad /data/build/app/x.ts, ~/proj/x.ts, file:///C:/x/y.ts, file:///srv/a/b.ts")
+        )
+        assert cleaned == "RuntimeError: bad <path>, <path>, <path>, <path>"
+
+    def test_docs_only_repo_with_failed_doc_reports_partial_not_failed(self, tmp_path: Path) -> None:
+        from gristle.mcp import server as mcp_server
+
+        (tmp_path / "README.md").write_text("# Broken\n", encoding="utf-8")
+        graph = _make_mock_graph()
+        registry = ParserRegistry().build_default()
+
+        with (
+            patch.object(mcp_server, "GraphClient", return_value=graph),
+            patch.object(mcp_server, "_registry", registry),
+            patch("gristle.ingestion.pipeline.MarkdownParser.parse", side_effect=RuntimeError("bad md")),
+        ):
+            payload = asyncio.run(mcp_server.gristle_ingest(str(tmp_path), repo_id="docs-only"))
+
+        assert payload["status"] == "partial"
+        assert "error" not in payload
+        assert payload["files_processed"] == 0
+        assert payload["files_unparsed"] == 1
+        assert payload["unparsed_files"] == [{"path": "README.md", "reason": "RuntimeError: bad md"}]
 
     def test_mcp_gristle_ingest_reports_partial_failed_and_success_statuses(self, tmp_path: Path) -> None:
         from gristle.mcp import server as mcp_server
@@ -540,7 +584,7 @@ class TestPerFileFailureIsolation:
         registry = ParserRegistry().build_default()
         real_parse = registry.parse_file
 
-        # 1. Partial: 1 good, 1 failed
+        # 1. Partial: 1 good, 1 failed — must NOT set `error`
         def flaky_parse(file_path: str, content: str) -> ParsedFile | None:
             if file_path.endswith("bad.ts"):
                 raise RuntimeError("broken file")
@@ -554,11 +598,12 @@ class TestPerFileFailureIsolation:
             partial = asyncio.run(mcp_server.gristle_ingest(str(tmp_path), repo_id="iso-partial"))
 
         assert partial["status"] == "partial"
+        assert "error" not in partial
         assert partial["files_processed"] == 1
         assert partial["files_unparsed"] == 1
         assert partial["unparsed_files"] == [{"path": "bad.ts", "reason": "RuntimeError: broken file"}]
 
-        # 2. Failed: every attempted file fails (files_processed == 0)
+        # 2. Failed: every attempted source file fails (files_processed == 0) — MUST set `error`
         with (
             patch.object(mcp_server, "GraphClient", return_value=graph),
             patch.object(mcp_server, "_registry", registry),
@@ -567,10 +612,11 @@ class TestPerFileFailureIsolation:
             failed = asyncio.run(mcp_server.gristle_ingest(str(tmp_path), repo_id="iso-failed"))
 
         assert failed["status"] == "failed"
+        assert failed["error"] == "no files could be parsed (2 unparsed)"
         assert failed["files_processed"] == 0
         assert failed["files_unparsed"] == 2
 
-        # 3. Success: every file succeeds
+        # 3. Success: every file succeeds — must NOT set `error`
         with (
             patch.object(mcp_server, "GraphClient", return_value=graph),
             patch.object(mcp_server, "_registry", registry),
@@ -578,6 +624,7 @@ class TestPerFileFailureIsolation:
             ok = asyncio.run(mcp_server.gristle_ingest(str(tmp_path), repo_id="iso-ok"))
 
         assert ok["status"] == "success"
+        assert "error" not in ok
         assert ok["files_processed"] == 2
         assert ok["files_unparsed"] == 0
 
@@ -618,11 +665,13 @@ class TestPerFileFailureIsolation:
             pipeline_cls.return_value.ingest_repo.return_value = failed_res
             out_fail = asyncio.run(mcp_server.gristle_ingest_github("owner/repo", repo_id="gh-fail"))
             assert out_fail["status"] == "failed"
+            assert out_fail["error"] == "no files could be parsed (2 unparsed)"
             assert out_fail["files_unparsed"] == 2
 
             pipeline_cls.return_value.ingest_repo.return_value = partial_res
             out_part = asyncio.run(mcp_server.gristle_ingest_github("owner/repo", repo_id="gh-part"))
             assert out_part["status"] == "partial"
+            assert "error" not in out_part
             assert out_part["files_unparsed"] == 1
 
     def test_cli_ingest_exits_nonzero_on_failed_and_zero_on_partial(self, tmp_path: Path) -> None:

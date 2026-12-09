@@ -203,8 +203,8 @@ Key tools: `gristle_ingest`, `gristle_explore`, `gristle_impact`, `gristle_impac
 
 Ingest status (`gristle_ingest`, `gristle_ingest_github`, and `gristle ingest`):
 - `success`: all attempted files parsed and built cleanly (`files_unparsed == 0`).
-- `partial`: one or more files failed to read, parse, or build (reported in `files_unparsed` and `unparsed_files` with sanitized reasons, never aborting the rest of the repo) while other source files succeeded.
-- `failed`: files were attempted and `files_processed == 0` (the CLI `gristle ingest` exits with a nonzero code).
+- `partial`: one or more files failed to read, parse, or build (reported in `files_unparsed` and `unparsed_files` with sanitized reasons, never aborting the rest of the repo) while other source files succeeded or only doc files failed. Does not set `error`.
+- `failed`: source files were attempted and `files_processed == 0`. MCP ingest tools also set `error` (e.g. `"no files could be parsed (N unparsed)"`) and the CLI `gristle ingest` exits with a nonzero code.
 
 ## Development
 

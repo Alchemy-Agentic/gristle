@@ -3051,7 +3051,7 @@ def _find_enclosing_function_qname(
     return best_qname
 
 
-_D1_CALL_HINT_RE = re.compile(rb"\.\s*(?:prepare|exec|batch)\b")
+_D1_CALL_HINT_RE = re.compile(rb"\b(?:prepare|exec|batch)\b")
 
 
 def extract_d1_queries_from_ast(
