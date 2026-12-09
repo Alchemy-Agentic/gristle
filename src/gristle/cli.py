@@ -57,7 +57,7 @@ def _dump(obj: Any) -> None:
 
 def _cmd_ingest(args: argparse.Namespace) -> int:
     from gristle.graph.client import GraphClient
-    from gristle.ingestion.pipeline import IngestionPipeline
+    from gristle.ingestion.pipeline import IngestionPipeline, compute_ingest_status
     from gristle.parsers.registry import ParserRegistry
 
     # Canonicalize before hashing: the raw string would give `gristle ingest .`
@@ -71,17 +71,22 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
 
     pipeline = IngestionPipeline(graph, ParserRegistry().build_default())
     result = pipeline.ingest_repo(args.path)
+    status = compute_ingest_status(result)
+    unparsed = result.files_unparsed if isinstance(result.files_unparsed, int) else 0
 
-    print(f"Indexed {result.files_processed} files into graph '{graph.graph_name}' (repo_id={rid})")
+    print(f"Indexed {result.files_processed} files into graph '{graph.graph_name}' (repo_id={rid}, status={status})")
     print(f"  {result.nodes_created} nodes, {result.relationships_created} relationships")
     print(
         f"  {result.routes_found} routes, {result.components_found} components, "
         f"{result.test_cases_found} tests, {result.dependencies_found} dependencies"
     )
-    if result.files_unparsed:
-        print(f"  {result.files_unparsed} file(s) unparsed", file=sys.stderr)
+    if unparsed:
+        print(f"  {unparsed} file(s) unparsed", file=sys.stderr)
     if result.errors:
         print(f"  {len(result.errors)} non-fatal errors (first: {result.errors[0]})", file=sys.stderr)
+    if status == "failed":
+        print("error: ingest failed — no source files could be parsed", file=sys.stderr)
+        return 1
     print(f"\nNext: gristle overview --repo-id {rid}")
     return 0
 

@@ -3051,6 +3051,9 @@ def _find_enclosing_function_qname(
     return best_qname
 
 
+_D1_CALL_HINT_RE = re.compile(rb"\.\s*(?:prepare|exec|batch)\b")
+
+
 def extract_d1_queries_from_ast(
     root: Node,
     src: bytes,
@@ -3059,6 +3062,9 @@ def extract_d1_queries_from_ast(
     classes: list[ParsedClass],
 ) -> list[ParsedD1Query]:
     """Extract all Cloudflare D1 queries from one production JS/TS AST."""
+    if not _D1_CALL_HINT_RE.search(src):
+        return []
+
     module_consts, module_func_nodes, module_tainted = _collect_module_consts_and_funcs(root, src)
     results: list[ParsedD1Query] = []
 
@@ -3069,6 +3075,13 @@ def extract_d1_queries_from_ast(
         for m in cls.methods:
             parsed_func_lines[(m.start_line, m.end_line)] = m.qualified_name
 
+    def get_scope_ctx(scope_node: Node, ctx_box: list[_ScopeContext | None]) -> _ScopeContext:
+        cached = ctx_box[0]
+        if cached is None:
+            cached = _collect_function_scope_bindings(scope_node, src, module_consts, module_func_nodes, module_tainted)
+            ctx_box[0] = cached
+        return cached
+
     # Explicit stack for both function-scope entry and AST traversal (zero recursion).
     work: list[tuple[str, Any]] = [("ENTER_SCOPE", (root, "", set(), False, {}, set(), {}))]
 
@@ -3077,12 +3090,12 @@ def extract_d1_queries_from_ast(
 
         if tag == "ENTER_SCOPE":
             scope_node, scope_qname, env_aliases, env_shadowed, binding_aliases, d1_typed_vars, d1_this_props = payload
-            ctx = _collect_function_scope_bindings(scope_node, src, module_consts, module_func_nodes, module_tainted)
+            ctx_box: list[_ScopeContext | None] = [None]
             stmt_vars: dict[str, ParsedD1Query] = {}
             batch_array_vars: dict[str, list[ParsedD1Query]] = {}
             body = scope_node.child_by_field_name("body") if scope_node != root else root
             if body is not None:
-                scope_info = (scope_node, scope_qname, ctx, stmt_vars, batch_array_vars)
+                scope_info = (scope_node, scope_qname, ctx_box, stmt_vars, batch_array_vars)
                 work.append(
                     (
                         "VISIT",
@@ -3171,7 +3184,7 @@ def extract_d1_queries_from_ast(
 
         # ("VISIT", ...)
         node, scope_info, cur_env, cur_shadow, cur_bind, cur_d1, cur_this = payload
-        scope_node, scope_qname, ctx, stmt_vars, batch_array_vars = scope_info
+        scope_node, scope_qname, ctx_box, stmt_vars, batch_array_vars = scope_info
 
         if node.type in ("class_declaration", "abstract_class_declaration", "class"):
             cls_props = _extract_class_d1_props(node, src)
@@ -3242,6 +3255,7 @@ def extract_d1_queries_from_ast(
                 if mname in ("prepare", "exec") and arg_nodes:
                     resolved_b = _extract_binding_from_expr(obj, src, cur_env, cur_shadow, cur_bind, cur_d1, cur_this)
                     if resolved_b is not None:
+                        ctx = get_scope_ctx(scope_node, ctx_box)
                         bname, is_d1_typed = resolved_b
                         if mname == "prepare":
                             has_bind, bind_count, terminal, chain_node = _inspect_prepare_chain(node, src, ctx)
@@ -3355,6 +3369,7 @@ def extract_d1_queries_from_ast(
                     if obj_s is not None and obj_s.type == "identifier" and _text(obj_s, src) in stmt_vars:
                         q = stmt_vars[_text(obj_s, src)]
                         if mname == "bind":
+                            ctx = get_scope_ctx(scope_node, ctx_box)
                             q.has_bind = True
                             q.bind_count = _count_bind_args(node, src, ctx)
                             _, _, chained_term, chain_node = _inspect_prepare_chain(node, src, ctx)

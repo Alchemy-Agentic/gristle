@@ -187,6 +187,13 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
     all supported files, extract functions, classes, imports, and call
     relationships, and store them in a queryable graph database.
 
+    The returned ``status`` is:
+    - ``"success"`` when every attempted file parsed and built cleanly;
+    - ``"partial"`` when one or more files failed to read, parse, or build
+      (listed in ``unparsed_files`` with ``files_unparsed``) while other files
+      succeeded;
+    - ``"failed"`` when files were attempted and ``files_processed == 0``.
+
     Args:
         repo_path: Absolute path to the repository root directory.
         repo_id: Optional short identifier for this repo. Defaults to a
@@ -232,8 +239,10 @@ async def gristle_ingest(repo_path: str, repo_id: str | None = None) -> dict:
         },
     )
 
+    from gristle.ingestion.pipeline import compute_ingest_status
+
     return {
-        "status": "success",
+        "status": compute_ingest_status(result),
         "repo_id": rid,
         "files_processed": result.files_processed,
         "files_skipped": result.files_skipped,
@@ -279,7 +288,7 @@ def _ambiguity(engine: QueryEngine, name: str, shown: str | None = None, cap: in
     return report
 
 
-def _unparsed_report(count: int, entries: list[dict[str, str]], cap: int = 20) -> dict[str, Any]:
+def _unparsed_report(count: int, entries: list[dict[str, Any]], cap: int = 20) -> dict[str, Any]:
     """Report files that failed to read, parse, or build during ingest (count, path, and reason)."""
     report: dict[str, Any] = {"files_unparsed": count}
     if entries:
@@ -368,6 +377,13 @@ async def gristle_ingest_github(
     impact) work afterward. The code graph persists in FalkorDB; call
     gristle_drop to remove both the graph and the stored clone.
 
+    The returned ``status`` is:
+    - ``"success"`` when every attempted file parsed and built cleanly;
+    - ``"partial"`` when one or more files failed to read, parse, or build
+      (listed in ``unparsed_files`` with ``files_unparsed``) while other files
+      succeeded;
+    - ``"failed"`` when files were attempted and ``files_processed == 0``.
+
     Args:
         repo_url: GitHub repository — either "owner/repo" or a full URL
                   like "https://github.com/owner/repo".
@@ -454,8 +470,10 @@ async def gristle_ingest_github(
             },
         )
 
+        from gristle.ingestion.pipeline import compute_ingest_status
+
         return {
-            "status": "success",
+            "status": compute_ingest_status(result),
             "repo_id": rid,
             "graph_name": graph.graph_name,
             "schema_version": GRAPH_SCHEMA_VERSION,

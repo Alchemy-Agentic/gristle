@@ -243,6 +243,29 @@ class TestDeepNestingAllParsers:
             nested_agg = f"COALESCE(CAST({nested_agg} AS INTEGER), 0)"
         assert is_aggregate_only_select(f"SELECT {nested_agg} FROM tasks") is True
 
+    def test_3000_nested_arrows_linear_without_and_with_d1(self) -> None:
+        import time
+
+        parser = TypeScriptParser()
+        # No D1 calls: D1 extractor skips early without scanning nested closures.
+        code_no_d1 = "const f = " + "() => " * 3000 + "1;\n"
+        t0 = time.perf_counter()
+        pf_no_d1 = parser.parse_file("src/arrows_no_d1.ts", code_no_d1)
+        assert time.perf_counter() - t0 < 3.0
+        assert pf_no_d1.d1_queries == []
+
+        # With a D1 call at depth 3,000: lazy scope-binding computation stays linear.
+        code_with_d1 = (
+            "export function run(env: any) { const f = "
+            + "() => " * 3000
+            + "env.DB.prepare('SELECT id FROM tasks WHERE id = ?').bind(1).first(); return f; }\n"
+        )
+        t1 = time.perf_counter()
+        pf_with_d1 = parser.parse_file("src/arrows_with_d1.ts", code_with_d1)
+        assert time.perf_counter() - t1 < 3.0
+        assert len(pf_with_d1.d1_queries) == 1
+        assert pf_with_d1.d1_queries[0].tables_read == ["tasks"]
+
     def test_ts_deep_exemption_clauses_types_and_describe_blocks(self) -> None:
         # 450-term `||` exemption condition inside auth middleware
         or_chain = " || ".join(f"req.path === '/p{i}'" for i in range(450))
@@ -398,28 +421,38 @@ class TestPerFileFailureIsolation:
         assert "good_b.ts" in pipeline._parsed_files_by_path
         assert "bad_runtime.ts" not in pipeline._parsed_files_by_path
 
-    def test_ingest_repo_isolates_build_graph_crash(self, tmp_path: Path) -> None:
+    def test_ingest_repo_isolates_build_graph_crash_and_cleans_partial_maps(self, tmp_path: Path) -> None:
         (tmp_path / "ok.ts").write_text("export function okFn() { return 1; }\n", encoding="utf-8")
         (tmp_path / "bad_build.ts").write_text("export function badFn() { return 2; }\n", encoding="utf-8")
 
         graph = _make_mock_graph()
         pipeline = IngestionPipeline(graph, ParserRegistry().build_default())
-        real_build = pipeline._build_file_graph
+        real_build_fn = pipeline._build_function
 
-        def flaky_build(parsed: ParsedFile, res) -> None:
-            if parsed.path.endswith("bad_build.ts"):
+        def flaky_build_fn(file_id, class_id, func, batch) -> None:
+            if func.file_path.endswith("bad_build.ts"):
                 raise ValueError("corrupted AST metadata")
-            real_build(parsed, res)
+            real_build_fn(file_id, class_id, func, batch)
 
-        with patch.object(pipeline, "_build_file_graph", side_effect=flaky_build):
+        with (
+            patch.object(pipeline, "_build_function", side_effect=flaky_build_fn),
+            patch.object(pipeline, "_delete_file_nodes", wraps=pipeline._delete_file_nodes) as del_spy,
+        ):
             result = pipeline.ingest_repo(str(tmp_path))
 
+        assert result.status == "partial"
         assert result.files_processed == 1
         assert result.files_unparsed == 1
         assert result.unparsed_files == [{"path": "bad_build.ts", "reason": "ValueError: corrupted AST metadata"}]
         assert "ok.ts" in pipeline._parsed_files_by_path
+        # Partial nodes deleted and all in-memory maps purged for bad_build.ts.
+        del_spy.assert_called_with("bad_build.ts")
+        assert "bad_build.ts" not in pipeline._path_to_id
+        assert "bad_build.ts" not in pipeline._file_entities
+        assert all("bad_build.ts" not in v for v in pipeline._id_map.values())
+        assert all("bad_build.ts" not in v for v in pipeline._name_to_id.values())
 
-    def test_update_file_isolates_parser_crash(self, tmp_path: Path) -> None:
+    def test_update_file_isolates_parser_crash_without_deleting_old_nodes(self, tmp_path: Path) -> None:
         (tmp_path / "app.ts").write_text("export function main() { return 1; }\n", encoding="utf-8")
 
         registry = ParserRegistry().build_default()
@@ -427,15 +460,77 @@ class TestPerFileFailureIsolation:
         pipeline = IngestionPipeline(graph, registry)
         pipeline.ingest_repo(str(tmp_path))
 
-        with patch.object(registry, "parse_file", side_effect=RuntimeError("boom on edit")):
+        with (
+            patch.object(registry, "parse_file", side_effect=RuntimeError("boom on edit")),
+            patch.object(pipeline, "_delete_file_nodes") as del_spy,
+        ):
             upd = pipeline.update_file(str(tmp_path), "app.ts")
 
+        del_spy.assert_not_called()
+        assert "app.ts" in pipeline._parsed_files_by_path
         assert upd.files_processed == 0
         assert upd.files_unparsed == 1
-        assert upd.unparsed_files == [{"path": "app.ts", "reason": "RuntimeError: boom on edit"}]
+        assert upd.status == "failed"
+        assert upd.unparsed_files == [{"path": "app.ts", "reason": "RuntimeError: boom on edit", "stale": True}]
         assert any("Parse error app.ts" in e for e in upd.errors)
 
-    def test_mcp_gristle_ingest_reports_unparsed_count_and_reasons(self, tmp_path: Path) -> None:
+    def test_unparsed_reasons_and_errors_never_leak_absolute_paths(self, tmp_path: Path) -> None:
+        (tmp_path / "ok.ts").write_text("export function ok() { return 1; }\n", encoding="utf-8")
+        (tmp_path / "unreadable.ts").write_text("export function a() { return 1; }\n", encoding="utf-8")
+        (tmp_path / "bad_parse.ts").write_text("export function b() { return 2; }\n", encoding="utf-8")
+
+        registry = ParserRegistry().build_default()
+        real_parse = registry.parse_file
+        repo_str = str(tmp_path.resolve())
+        repo_posix = repo_str.replace("\\", "/")
+        abs_unreadable = str((tmp_path / "unreadable.ts").resolve())
+        abs_bad_parse = str((tmp_path / "bad_parse.ts").resolve())
+
+        from gristle.ingestion import pipeline as pipeline_mod
+
+        real_read = pipeline_mod.read_text_file
+
+        def flaky_read(path: str) -> str:
+            if path.replace("\\", "/").endswith("unreadable.ts"):
+                raise PermissionError(13, "Permission denied", abs_unreadable)
+            return real_read(path)
+
+        def flaky_parse(file_path: str, content: str) -> ParsedFile | None:
+            if file_path.endswith("bad_parse.ts"):
+                raise RuntimeError(
+                    f"failed on {abs_bad_parse} and /Users/alice/secret/file.ts and C:\\Users\\bob\\priv.ts "
+                    + ("z" * 300)
+                )
+            return real_parse(file_path, content)
+
+        graph = _make_mock_graph()
+        pipeline = IngestionPipeline(graph, registry)
+
+        with (
+            patch.object(pipeline_mod, "read_text_file", side_effect=flaky_read),
+            patch.object(registry, "parse_file", side_effect=flaky_parse),
+            patch.object(
+                pipeline,
+                "_process_config_files",
+                side_effect=RuntimeError(f"config failure at {repo_str}/wrangler.toml"),
+            ),
+        ):
+            result = pipeline.ingest_repo(str(tmp_path))
+
+        assert result.files_processed == 1
+        assert result.files_unparsed == 2
+        by_path = {e["path"]: e["reason"] for e in result.unparsed_files}
+        assert by_path["unreadable.ts"] == "PermissionError: Permission denied"
+        assert len(by_path["bad_parse.ts"]) <= 220
+
+        all_texts = [e["reason"] for e in result.unparsed_files] + list(result.errors)
+        for text in all_texts:
+            assert repo_str not in text, f"Leaked repo_str in: {text}"
+            assert repo_posix not in text, f"Leaked repo_posix in: {text}"
+            assert "/Users/alice" not in text, f"Leaked POSIX host path in: {text}"
+            assert "C:\\Users\\bob" not in text, f"Leaked Windows host path in: {text}"
+
+    def test_mcp_gristle_ingest_reports_partial_failed_and_success_statuses(self, tmp_path: Path) -> None:
         from gristle.mcp import server as mcp_server
 
         (tmp_path / "good.ts").write_text("export function ok() { return 1; }\n", encoding="utf-8")
@@ -445,6 +540,7 @@ class TestPerFileFailureIsolation:
         registry = ParserRegistry().build_default()
         real_parse = registry.parse_file
 
+        # 1. Partial: 1 good, 1 failed
         def flaky_parse(file_path: str, content: str) -> ParsedFile | None:
             if file_path.endswith("bad.ts"):
                 raise RuntimeError("broken file")
@@ -455,9 +551,111 @@ class TestPerFileFailureIsolation:
             patch.object(mcp_server, "_registry", registry),
             patch.object(registry, "parse_file", side_effect=flaky_parse),
         ):
-            payload = asyncio.run(mcp_server.gristle_ingest(str(tmp_path), repo_id="iso"))
+            partial = asyncio.run(mcp_server.gristle_ingest(str(tmp_path), repo_id="iso-partial"))
 
-        assert payload["status"] == "success"
-        assert payload["files_processed"] == 1
-        assert payload["files_unparsed"] == 1
-        assert payload["unparsed_files"] == [{"path": "bad.ts", "reason": "RuntimeError: broken file"}]
+        assert partial["status"] == "partial"
+        assert partial["files_processed"] == 1
+        assert partial["files_unparsed"] == 1
+        assert partial["unparsed_files"] == [{"path": "bad.ts", "reason": "RuntimeError: broken file"}]
+
+        # 2. Failed: every attempted file fails (files_processed == 0)
+        with (
+            patch.object(mcp_server, "GraphClient", return_value=graph),
+            patch.object(mcp_server, "_registry", registry),
+            patch.object(registry, "parse_file", side_effect=RuntimeError("total crash")),
+        ):
+            failed = asyncio.run(mcp_server.gristle_ingest(str(tmp_path), repo_id="iso-failed"))
+
+        assert failed["status"] == "failed"
+        assert failed["files_processed"] == 0
+        assert failed["files_unparsed"] == 2
+
+        # 3. Success: every file succeeds
+        with (
+            patch.object(mcp_server, "GraphClient", return_value=graph),
+            patch.object(mcp_server, "_registry", registry),
+        ):
+            ok = asyncio.run(mcp_server.gristle_ingest(str(tmp_path), repo_id="iso-ok"))
+
+        assert ok["status"] == "success"
+        assert ok["files_processed"] == 2
+        assert ok["files_unparsed"] == 0
+
+    def test_mcp_gristle_ingest_github_reports_partial_and_failed_statuses(self, tmp_path: Path) -> None:
+        from gristle.ingestion.pipeline import IngestionResult
+        from gristle.mcp import server as mcp_server
+
+        graph = _make_mock_graph()
+
+        def fake_clone(_clone_url: str, _public_url: str, clone_dir: str, _ref: str | None) -> None:
+            from pathlib import Path as _Path
+
+            _Path(clone_dir).mkdir(parents=True, exist_ok=True)
+
+        failed_res = IngestionResult(
+            repo_id="gh-fail",
+            repo_path=str(tmp_path),
+            files_processed=0,
+            files_unparsed=2,
+            unparsed_files=[{"path": "a.ts", "reason": "RuntimeError: boom"}],
+            errors=["Parse error a.ts: RuntimeError: boom"],
+        )
+        partial_res = IngestionResult(
+            repo_id="gh-part",
+            repo_path=str(tmp_path),
+            files_processed=1,
+            files_unparsed=1,
+            unparsed_files=[{"path": "b.ts", "reason": "RuntimeError: boom"}],
+            errors=["Parse error b.ts: RuntimeError: boom"],
+        )
+
+        with (
+            patch.object(mcp_server, "_repo_storage_dir", return_value=tmp_path / "clone"),
+            patch.object(mcp_server, "_clone_repo", side_effect=fake_clone),
+            patch.object(mcp_server, "GraphClient", return_value=graph),
+            patch.object(mcp_server, "IngestionPipeline") as pipeline_cls,
+        ):
+            pipeline_cls.return_value.ingest_repo.return_value = failed_res
+            out_fail = asyncio.run(mcp_server.gristle_ingest_github("owner/repo", repo_id="gh-fail"))
+            assert out_fail["status"] == "failed"
+            assert out_fail["files_unparsed"] == 2
+
+            pipeline_cls.return_value.ingest_repo.return_value = partial_res
+            out_part = asyncio.run(mcp_server.gristle_ingest_github("owner/repo", repo_id="gh-part"))
+            assert out_part["status"] == "partial"
+            assert out_part["files_unparsed"] == 1
+
+    def test_cli_ingest_exits_nonzero_on_failed_and_zero_on_partial(self, tmp_path: Path) -> None:
+        from gristle import cli
+        from gristle.ingestion.pipeline import IngestionResult
+
+        graph = _make_mock_graph()
+        graph.ping.return_value = True
+
+        failed_res = IngestionResult(
+            repo_id="demo",
+            repo_path=str(tmp_path),
+            files_processed=0,
+            files_unparsed=2,
+            unparsed_files=[{"path": "a.ts", "reason": "RuntimeError: boom"}],
+            errors=["Parse error a.ts: RuntimeError: boom"],
+        )
+        partial_res = IngestionResult(
+            repo_id="demo",
+            repo_path=str(tmp_path),
+            files_processed=1,
+            files_unparsed=1,
+            unparsed_files=[{"path": "b.ts", "reason": "RuntimeError: boom"}],
+            errors=["Parse error b.ts: RuntimeError: boom"],
+        )
+
+        with (
+            patch("gristle.cli._build_graph", return_value=graph),
+            patch("gristle.ingestion.pipeline.IngestionPipeline") as pipeline_cls,
+            patch("gristle.parsers.registry.ParserRegistry"),
+        ):
+            pipeline_cls.return_value.ingest_repo.return_value = failed_res
+            assert cli.main(["ingest", str(tmp_path), "--repo-id", "demo"]) == 1
+
+            pipeline_cls.return_value.ingest_repo.return_value = partial_res
+            assert cli.main(["ingest", str(tmp_path), "--repo-id", "demo"]) == 0

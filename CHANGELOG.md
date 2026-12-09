@@ -154,14 +154,19 @@ unknown table facts.)
   `confidence`), and `RUNS_ON`.
 
 ### Fixed
-- **Eliminated `RecursionError` on deeply nested ASTs and isolated per-file parse failures (no schema change).**
+- **Eliminated `RecursionError` on deeply nested ASTs and hardened per-file ingest failure isolation (no schema change).**
   Converted all unbounded input-controlled recursive AST and tree walks in `typescript.py`, `python.py`,
   `d1_queries.py`, `d1_tables.py`, `worker_entry_points.py`, `binding_uses.py`, `supabase.py`,
   `worker_durable_objects.py`, and `IngestionPipeline._resolve_inherited_method` to explicit iterative
-  stacks or iterative DP (without raising Python's recursion limit). Hardened `IngestionPipeline`
-  (`ingest_repo`, `update_file`, and doc parsing) so a failure on one file never aborts ingestion —
-  the file is recorded in `files_unparsed` / `unparsed_files` (with path and reason) and reported by
-  `gristle_ingest`, `gristle_ingest_github`, and the CLI.
+  stacks or iterative DP (without raising Python's recursion limit), and skipped D1 extraction /
+  scope-binding walks when no `.prepare`/`.exec`/`.batch` call is present. Hardened `IngestionPipeline`
+  so a failure on one file never aborts ingestion: failed files are recorded in `files_unparsed` /
+  `unparsed_files` with sanitized host-path-free reasons, partial nodes/maps from a failed build are
+  cleaned up, and a failed `update_file` preserves (or rolls back to) the file's previous graph nodes
+  and incoming edges (marking the `unparsed_files` entry `stale: true`). `gristle_ingest` and
+  `gristle_ingest_github` now return `status: "partial"` when any file is unparsed and
+  `status: "failed"` when files were attempted and `files_processed == 0` (and `gristle ingest` exits
+  nonzero on `"failed"`).
 - **Test files no longer create routes, and remaining browser API-client calls are dropped.**
   Route extraction, synthetic inline route-handler functions, and router wiring are now skipped
   for test files in TypeScript, JavaScript, and Python (and the pipeline ignores test-file
